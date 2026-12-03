@@ -32,7 +32,7 @@ from subtitle_quality import timing_parts, context_groups
 from long_audio import LongAudio
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
-from runtime_safety import public_url_syntax
+from runtime_safety import public_url_syntax, read_env_int
 from storage_paths import default_memory_path
 
 logger = logging.getLogger(__name__)
@@ -76,13 +76,10 @@ class SubtitleService:
         cache_ttl: int = 10800,
     ):
         self.whisper_model_name = whisper_model
-        self.whisper_threads = max(1, int(os.getenv("WHISPER_CPU_THREADS", "2")))
-        self.whisper_beam = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "5")))
+        self.whisper_threads = max(1, read_env_int("WHISPER_CPU_THREADS", 2))
+        self.whisper_beam = max(1, read_env_int("WHISPER_BEAM_SIZE", 5))
         # Batched inference is opt-in: it changes context behaviour and memory use.
-        try:
-            self.whisper_batch_size = int(os.getenv("WHISPER_BATCH_SIZE", "0"))
-        except ValueError:
-            self.whisper_batch_size = 0
+        self.whisper_batch_size = read_env_int("WHISPER_BATCH_SIZE", 0)
         if not 0 <= self.whisper_batch_size <= 8:
             self.whisper_batch_size = 0
         self.context_translation = os.getenv("CONTEXT_TRANSLATION", "1") != "0"
