@@ -7,6 +7,7 @@ for recoverable network, authentication, quota, or malformed-response failures.
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 from typing import Optional, Sequence
 import pycountry
@@ -70,6 +71,23 @@ class Language:
         return f"{self.arabic_name} ({self.name})" if self.arabic_name else self.name
 
 
+@lru_cache(maxsize=1)
+def _alternate_language_names():
+    """Index optional names without assuming pycountry provides those indices."""
+    names = {}
+    for item in pycountry.languages:
+        for field in ("common_name", "inverted_name"):
+            name = getattr(item, field, None)
+            if not name:
+                continue
+            key = " ".join(name.casefold().split())
+            if key not in names:
+                names[key] = item
+            elif names[key] is not None and names[key].alpha_3 != item.alpha_3:
+                names[key] = None  # Ambiguous alias: do not guess.
+    return names
+
+
 def normalize_language(raw: str) -> Optional[Language]:
     """Resolve ISO aliases and regional codes; never invent a name for an unknown code."""
     if not isinstance(raw, str) or not raw.strip() or len(raw) > 120:
@@ -88,10 +106,11 @@ def normalize_language(raw: str) -> Optional[Language]:
         item = (pycountry.languages.get(alpha_3=value)
                 or pycountry.languages.get(bibliographic=value))
     else:
-        # Full names only: use an exact name match, not arbitrary code fallback.
-        item = (pycountry.languages.get(name=value)
-                or pycountry.languages.get(common_name=value)
-                or pycountry.languages.get(inverted_name=value))
+        # Canonical names have an index; optional names are not indexed in
+        # pycountry 24.6.1. Avoid KeyError for unknown language names.
+        item = pycountry.languages.get(name=value)
+        if item is None:
+            item = _alternate_language_names().get(value)
     if item is None:
         return None
     if item.alpha_3 in {"und", "mul", "zxx", "mis"}:

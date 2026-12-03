@@ -79,6 +79,25 @@ class SearchFoundationTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(normalize_language(name).code, code)
 
+    def test_optional_language_names_without_index(self):
+        self.assertEqual(normalize_language("Bangla").code, "bn")
+        self.assertEqual(normalize_language("Greek, Modern (1453-)").code, "el")
+
+    def test_unknown_language_inputs_are_safe(self):
+        for raw in ("not-a-language", "unknown language", "zz", "zzz",
+                    "und", "mul", "zxx", "mis", "", None, 123, "   "):
+            with self.subTest(raw=raw):
+                self.assertIsNone(normalize_language(raw))
+
+    def test_unknown_language_does_not_abort_registry(self):
+        first = FakeProvider("first", [candidate("unknown language", "bad")])
+        second = FakeProvider("second", [candidate("en", "good")])
+        result = ProviderRegistry([first, second]).search(MOVIE)
+        self.assertEqual([x.candidate.subtitle_id for x in result.candidates], ["good"])
+        self.assertEqual(result.candidates[0].language.code, "en")
+        self.assertEqual(first.calls, 1)
+        self.assertEqual(second.calls, 1)
+
     def test_other_language_has_full_name(self):
         self.assertEqual(normalize_language("eo").name, "Esperanto")
         self.assertEqual(normalize_language("epo").name, "Esperanto")
