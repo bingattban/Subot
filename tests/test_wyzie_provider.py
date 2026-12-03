@@ -113,7 +113,7 @@ class WyzieTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             p.search(MOVIE)
 
-    def test_download_still_disabled(self):
+    def test_invalid_download_candidate_rejected(self):
         p=self.make([])
         with self.assertRaises(ProviderError):
             p.download(None)
