@@ -156,6 +156,7 @@ class SubtitleCandidate:
     release: str = ""
     downloads: int = 0
     hearing_impaired: bool = False
+    upstream_source: str = ""
 
 
 class ProviderError(RuntimeError):

@@ -1,4 +1,4 @@
-"""Metadata-only adapters for Subdl v1 and SubSource v1.
+"""Metadata-only adapters for Subdl v1, SubSource v1 and Wyzie.
 
 The download method is intentionally disabled until the secure subtitle
 validation stage. Never connect these adapters to Telegram before that stage.
@@ -8,24 +8,31 @@ import json
 import os
 import re
 import ssl
+import unicodedata
 from urllib.parse import urlencode
 
 from providers import (
     LANGUAGE_PRIORITY, MovieIdentity, ProviderAuthError, ProviderBatch,
     ProviderConfigError, ProviderError, ProviderRateLimitError,
-    SubtitleCandidate, SubtitleProvider, normalize_language,
+    SubtitleCandidate, SubtitleProvider, ProviderRegistry, normalize_language,
 )
 
 MAX_JSON = 4 * 1024 * 1024
 MAX_PAGES = 5
 SUBDL_LIMIT = 30
-HOSTS = {"api.subdl.com", "api.subsource.net"}
+# Bind each path to its own fixed host; credentials never follow redirects.
+API_ENDPOINTS = {
+    ("api.subdl.com", "/api/v1/subtitles"),
+    ("api.subsource.net", "/api/v1/movies/search"),
+    ("api.subsource.net", "/api/v1/subtitles"),
+    ("sub.wyzie.io", "/search"),
+}
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SUBDL_PATH = re.compile(r"/subtitle/[A-Za-z0-9_-]{1,128}\.zip")
 
 
 def request_json(host, path, params, headers):
-    if host not in HOSTS or not re.fullmatch(r"/api/v1/(?:subtitles|movies/search)", path):
+    if (host, path) not in API_ENDPOINTS:
         raise ProviderError("Unapproved API endpoint")
     conn = http.client.HTTPSConnection(host, timeout=10, context=ssl.create_default_context())
     try:
@@ -272,3 +279,106 @@ class SubSourceProvider(_MetadataProvider):
             if not rows or not new:
                 return ProviderBatch(tuple(output), True)
         return ProviderBatch(tuple(output), True)
+
+
+def _title_key(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+class WyzieProvider(_MetadataProvider):
+    """Ready-made SRT metadata from the documented /search ID endpoint.
+
+    Wyzie's response does not always echo a movie ID. Its ID-scoped request
+    binds results to a canonical movie; require matching media title too.
+    If explicit identity fields exist, reject contradictions.
+    Signed download URLs are intentionally not persisted or returned.
+    The secure-download stage must revalidate the selected source and ID.
+    """
+    key = "wyzie"
+    env_key = "WYZIE_API_KEY"
+    host = "sub.wyzie.io"
+
+    def __init__(self, api_key=None, transport=request_json, all_sources=None):
+        super().__init__(api_key, transport)
+        self._all_sources = (os.environ.get("WYZIE_ALL_SOURCES", "0") == "1"
+                             if all_sources is None else all_sources is True)
+
+    def search(self, movie):
+        if not self.configured():
+            raise ProviderConfigError("Provider not configured")
+        params = {"id": movie.imdb_id or str(movie.tmdb_id),
+                  "format": "srt", "key": self._key}
+        # No language or limit parameter: return all languages in one search.
+        # "all" can charge one request per upstream source; explicitly opt in.
+        if self._all_sources:
+            params["source"] = "all"
+        rows = self._transport(self.host, "/search", params, {"Accept": "application/json"})
+        if not isinstance(rows, list):
+            raise ProviderError("Invalid Wyzie response")
+        candidates = {}
+        partial = False
+        for row in rows:
+            if not isinstance(row, dict):
+                partial = True
+                continue
+            # Do not request Wyzie translation/fix endpoints or AI subtitles.
+            if row.get("ai") is True:
+                continue
+            if "ai" in row and row["ai"] is not False:
+                partial = True
+                continue
+            if str(row.get("format", "")).lower() != "srt":
+                partial = True
+                continue
+            if _title_key(row.get("media")) != _title_key(movie.title) or not _title_key(movie.title):
+                partial = True
+                continue
+            identity_fields = ("tmdb_id", "tmdbId", "imdb_id", "imdbId", "imdb")
+            if any(row.get(k) not in (None, "") for k in identity_fields):
+                identity = _identity(row, movie)
+                if identity is None:
+                    partial = True
+                    continue
+            else:
+                identity = movie
+            year = row.get("year", row.get("releaseYear"))
+            if year not in (None, "") and (_number(year) is None or
+                    (movie.year is not None and _number(year) != movie.year)):
+                partial = True
+                continue
+            if row.get("type") not in (None, "movie", "film") or any(
+                row.get(k) not in (None, "", 0) for k in ("season", "episode")
+            ):
+                partial = True
+                continue
+            upstream = _id(row.get("source"))
+            sub_id = _id(row.get("id"))
+            raw = row.get("language") or row.get("display")
+            lang = normalize_language(raw)
+            if not upstream or not sub_id or not lang:
+                partial = True
+                continue
+            release = next((value for value in (row.get("release"), row.get("fileName"))
+                            if isinstance(value, str) and value.strip()), "")
+            if not release and isinstance(row.get("releases"), list):
+                release = next((r for r in row["releases"] if isinstance(r, str) and r.strip()), "")
+            key = upstream + ":" + sub_id
+            candidate = SubtitleCandidate(identity, raw, key, " ".join(release.split())[:300],
+                                          _number(row.get("downloadCount")) or 0,
+                                          row.get("isHearingImpaired") is True, upstream)
+            if key in candidates and normalize_language(candidates[key].language).code != lang.code:
+                raise ProviderError("Conflicting Wyzie subtitle identity")
+            candidates.setdefault(key, candidate)
+        return ProviderBatch(tuple(candidates.values()), partial)
+
+
+def build_provider_registry():
+    """Instantiate configured providers only when the new search path runs.
+
+    Future direct OpenSubtitles or Podnapisi adapters should implement
+    SubtitleProvider and be appended here after credentialed compatibility
+    and secure-download tests. No placeholder sends network requests.
+    """
+    return ProviderRegistry((SubdlProvider(), SubSourceProvider(), WyzieProvider()))
