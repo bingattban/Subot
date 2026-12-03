@@ -1,0 +1,223 @@
+"""Bounded-memory long audio transcription with atomic per-chunk checkpoints.
+
+Checkpoints are keyed by actual audio bytes and decoder configuration. No text
+rewriting, overlap guessing, or automatic resubmission of Telegram requests.
+"""
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from threading import RLock
+from video_duration import require_duration
+
+log = logging.getLogger(__name__)
+SCHEMA = 1
+
+
+def audio_digest(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def extract_chunk(source, target, start_ms, length_ms):
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss',
+                    f'{start_ms / 1000:.3f}', '-i', str(source), '-t',
+                    f'{length_ms / 1000:.3f}', '-map', '0:a:0', '-vn', '-sn',
+                    '-dn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+                    str(target)], check=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.PIPE)
+    # Verify actual samples without loading them into memory.
+    import wave
+    with wave.open(str(target), 'rb') as wav:
+        actual_ms = wav.getnframes() * 1000 / wav.getframerate()
+    if actual_ms <= 0 or abs(actual_ms - length_ms) > 250:
+        raise ValueError('Audio chunk duration differs from requested interval')
+    return actual_ms
+
+
+class ChunkTimingError(ValueError):
+    """Decoder produced timestamps that cannot safely be mapped to this chunk."""
+
+
+def chunk_cues(segments, actual_ms, length_ms):
+    """Bound small decoder timestamp drift; preserve every nonempty cue's text."""
+    limit = min(length_ms, round(actual_ms))
+    if limit < 1:
+        raise ChunkTimingError('Empty audio interval')
+    cues = []
+    adjusted = 0
+    last = -1
+    for segment in segments:
+        text = (segment.text or '').strip()
+        if not text:
+            continue
+        try:
+            a, b = float(segment.start) * 1000, float(segment.end) * 1000
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ChunkTimingError('Non-numeric Whisper timestamps') from exc
+        # One second of end drift is tolerated only for a cue that intersects
+        # the real audio. Gross errors and wholly out-of-range cues are retried.
+        if (not math.isfinite(a) or not math.isfinite(b) or a < -250
+                or b < a or b > limit + 1000 or a >= limit or b < 0):
+            raise ChunkTimingError(f'Invalid Whisper chunk timing: start_ms={a:.3f}, end_ms={b:.3f}, limit_ms={limit}')
+        start = max(0, min(limit - 1, round(a)))
+        end = min(limit, max(start + 1, round(b)))
+        if start < last:
+            # Only sub-frame backwards drift is normalized; otherwise retry.
+            if last - start > 20:
+                raise ChunkTimingError(f'Unordered Whisper cue: start_ms={start}, previous_ms={last}')
+            start = last
+            end = min(limit, max(start + 1, end))
+        adjusted += (start != round(a) or end != round(b))
+        cues.append([start, end, text])
+        last = start
+    if adjusted:
+        log.info('Normalized %d Whisper cue intervals (timestamps only)', adjusted)
+    return cues
+
+
+class LongAudio:
+    def __init__(self, root, chunk_seconds=900, ttl=7*86400):
+        if type(chunk_seconds) is not int or chunk_seconds <= 0:
+            raise ValueError("Invalid chunk size")
+        self.root = Path(root)
+        self.chunk_seconds = chunk_seconds
+        self.ttl = ttl
+        self.lock = RLock()
+
+    def purge(self):
+        # Never clean files during an active transcription in this process.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.root.is_dir():
+                for folder in self.root.iterdir():
+                    if (re.fullmatch(r'[0-9a-f]{64}', folder.name) and folder.is_dir()
+                            and time.time() - folder.stat().st_mtime >= self.ttl):
+                        shutil.rmtree(folder)
+        except OSError:
+            log.warning('Checkpoint cleanup unavailable')
+        finally:
+            self.lock.release()
+
+    @staticmethod
+    def _validate(data, start, length, expected_language):
+        if (not isinstance(data, dict) or data.get('schema') != SCHEMA
+                or data.get('start_ms') != start or data.get('length_ms') != length
+                or data.get('input_language') != expected_language):
+            raise ValueError('Checkpoint metadata mismatch')
+        language, cues = data['language'], data['cues']
+        if not isinstance(cues, list) or not isinstance(language, str):
+            raise ValueError('Invalid checkpoint')
+        if cues and (not re.fullmatch('[a-z]{2,3}', language)
+                     or (expected_language and language != expected_language)):
+            raise ValueError('Invalid chunk language')
+        if not cues and language != (expected_language or ''):
+            raise ValueError('Invalid silent chunk language')
+        last = -1
+        for cue in cues:
+            if not isinstance(cue, list) or len(cue) != 3:
+                raise ValueError('Invalid cue')
+            a, b, text = cue
+            if (type(a) is not int or type(b) is not int or not 0 <= a < b <= length
+                    or a < last or not isinstance(text, str) or not text.strip()):
+                raise ValueError('Invalid cue interval')
+            last = a
+        return language, cues
+
+    def _read(self, path, start, length, expected):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            return self._validate(data, start, length, expected)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _save(self, path, data):
+        temp = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                             prefix='.chunk-', delete=False) as f:
+                temp = Path(f.name)
+                json.dump(data, f, ensure_ascii=False, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, path)
+            os.utime(path.parent, None)
+        except OSError:
+            log.warning('Checkpoint write unavailable; continuing without it')
+        finally:
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def transcribe(self, model, source, duration, profile, options, normalize_language,
+                   timestamp, progress=None):
+        with self.lock:
+            duration = require_duration(duration)
+            total = round(duration * 1000)
+            key = hashlib.sha256(json.dumps([SCHEMA, audio_digest(source), total,
+                       self.chunk_seconds, profile], sort_keys=True).encode()).hexdigest()
+            folder = self.root / key
+            try:
+                if folder.exists() and time.time() - folder.stat().st_mtime >= self.ttl:
+                    shutil.rmtree(folder)
+                if folder.exists():
+                    os.utime(folder, None)
+            except OSError:
+                log.warning('Checkpoint maintenance unavailable')
+            language = None
+            lines = []
+            with tempfile.TemporaryDirectory(prefix='asr-chunk-', dir=Path(source).parent) as temp:
+                wav = Path(temp) / 'audio.wav'
+                for start in range(0, total, self.chunk_seconds * 1000):
+                    length = min(self.chunk_seconds * 1000, total - start)
+                    path = folder / f'{start:08d}.json'
+                    hit = self._read(path, start, length, language)
+                    if hit is None:
+                        actual = extract_chunk(source, wav, start, length)
+                        kwargs = dict(options, condition_on_previous_text=True)
+                        if language:
+                            kwargs['language'] = language
+                        try:
+                            segments, info = model.transcribe(str(wav), **kwargs)
+                            cues = chunk_cues(segments, actual, length)
+                        except ChunkTimingError as exc:
+                            if not kwargs.get('vad_filter'):
+                                raise
+                            log.warning('Whisper chunk offset_ms=%d: %s; retrying this chunk without VAD', start, exc)
+                            kwargs['vad_filter'] = False
+                            segments, info = model.transcribe(str(wav), **kwargs)
+                            cues = chunk_cues(segments, actual, length)
+                            if not cues:
+                                raise ChunkTimingError("Whisper timing retry returned no speech") from exc
+                        detected = language or (normalize_language(info.language) if cues else '')
+                        data = dict(schema=SCHEMA, start_ms=start, length_ms=length,
+                                    input_language=language, language=detected, cues=cues)
+                        hit = self._validate(data, start, length, language)
+                        self._save(path, data)
+                        wav.unlink(missing_ok=True)
+                    detected, cues = hit
+                    if cues and language is None:
+                        language = detected
+                    for a, b, text in cues:
+                        lines.append((f'{timestamp((start+a)/1000)} --> '
+                                      f'{timestamp((start+b)/1000)}', text))
+                    if progress:
+                        progress((start+length)/1000, duration)
+            if not lines:
+                raise RuntimeError('Whisper لم يستخرج أي كلام من الصوت')
+            content = '\n\n'.join(f'{i}\n{timing}\n{text}' for i, (timing, text) in enumerate(lines, 1)) + '\n'
+            return content, language, duration, False
