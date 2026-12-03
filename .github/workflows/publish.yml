@@ -1,0 +1,60 @@
+name: Subot trusted publishing
+on:
+  push:
+    branches: [main]
+    paths: ['**.py', '**.txt', 'README.md', 'Dockerfile', '.dockerignore', '.gitattributes', '.github/workflows/publish.yml', '.github/workflows/ci.yml']
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Publish tested changes to the private Space (false = verify only)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: subot-private-space
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  publish:
+    needs: checks
+    if: github.repository == 'bingattban/Subot' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install isolated OIDC client
+        run: python -m pip install 'huggingface_hub==1.19.0'
+      - name: Verify private Space or apply approved changes
+        env:
+          HF_OIDC_RESOURCE: spaces/bingattban/Subot
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          APPLY_CHANGES: ${{ github.event_name == 'workflow_dispatch' && inputs.apply == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! token="$(hf auth token 2>/dev/null)" || [ -z "$token" ]; then
+            echo 'OIDC authentication failed'
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          export HF_TOKEN="$token"
+          if [ "$APPLY_CHANGES" = "true" ]; then
+            python tools/publish_space.py --apply
+          else
+            python tools/publish_space.py
+          fi
