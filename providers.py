@@ -1,0 +1,231 @@
+"""Provider-neutral movie subtitle search foundation.
+
+This module is deliberately not connected to the running Telegram bot yet.
+Search returns original subtitles, never machine-translates them.
+Provider adapters must verify identity, validate downloads, and raise ProviderError
+for recoverable network, authentication, quota, or malformed-response failures.
+"""
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+import re
+from typing import Optional, Sequence
+import pycountry
+
+LANGUAGE_PRIORITY = ("ar", "en", "fr", "de", "es", "ru", "ja")
+_ARABIC_NAMES = dict(zip(LANGUAGE_PRIORITY, (
+    "العربية", "الإنجليزية", "الفرنسية", "الألمانية",
+    "الإسبانية", "الروسية", "اليابانية",
+)))
+_ALIASES = {
+    "arb": "ar", "عربي": "ar", "العربية": "ar",
+    "jp": "ja", "castilian": "es", "latin american spanish": "es",
+    "brazilian": "pt", "brazilian portuguese": "pt", "pb": "pt", "pob": "pt",
+    "farsi": "fa", "simplified chinese": "zh", "traditional chinese": "zh",
+    "filipino": "fil",
+}
+_ALIASES.update({name: code for code, name in _ARABIC_NAMES.items()})
+_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+_YEAR = re.compile(r"^(?P<title>.+?)\s+(?P<year>(?:18[89]\d|19\d{2}|20\d{2}))$")
+_WRAPPED_YEAR = re.compile(r"^(?P<title>.+?)\s*[\(\[](?P<year>(?:18[89]\d|19\d{2}|20\d{2}))[\)\]]$")
+
+
+@dataclass(frozen=True)
+class MovieQuery:
+    title: str
+    year: Optional[int] = None
+
+
+def extract_http_url(text: str) -> Optional[str]:
+    """Preserve standalone URLs byte-for-byte after trimming outer whitespace."""
+    text = text.strip()
+    match = _URL.search(text)
+    return match.group() if match else None
+
+
+def parse_movie_query(text: str) -> Optional[MovieQuery]:
+    """Never reinterpret a URL as a movie query; keep numeric titles intact."""
+    if extract_http_url(text):
+        return None
+    title = " ".join(text.split())
+    if not title or len(title) > 300:
+        return None
+    match = _WRAPPED_YEAR.fullmatch(title) or _YEAR.fullmatch(title)
+    if match:
+        return MovieQuery(match["title"].strip(), int(match["year"]))
+    return MovieQuery(title)
+
+
+@dataclass(frozen=True)
+class Language:
+    code: str
+    name: str
+    arabic_name: str = ""
+
+    @property
+    def priority(self) -> int:
+        return LANGUAGE_PRIORITY.index(self.code) if self.code in LANGUAGE_PRIORITY else len(LANGUAGE_PRIORITY)
+
+    @property
+    def label(self) -> str:
+        return f"{self.arabic_name} ({self.name})" if self.arabic_name else self.name
+
+
+def normalize_language(raw: str) -> Optional[Language]:
+    """Resolve ISO aliases and regional codes; never invent a name for an unknown code."""
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 120:
+        return None
+    value = " ".join(raw.strip().casefold().split())
+    value = _ALIASES.get(value, value)
+    if re.fullmatch(r"[a-z]{2,3}(?:[-_][a-z0-9]{2,8})+", value):
+        value = value.replace("_", "-").split("-")[0]
+    value = _ALIASES.get(value, value)
+    try:
+        item = pycountry.languages.lookup(value)
+    except LookupError:
+        return None
+    if item.alpha_3 in {"und", "mul", "zxx", "mis"}:
+        return None
+    code = getattr(item, "alpha_2", item.alpha_3)
+    return Language(code, item.name, _ARABIC_NAMES.get(code, ""))
+
+
+@dataclass(frozen=True)
+class MovieIdentity:
+    """Canonical identity established by a trusted metadata resolver."""
+    title: str
+    year: Optional[int] = None
+    tmdb_id: Optional[int] = None
+    imdb_id: Optional[str] = None
+
+    def __post_init__(self):
+        if self.tmdb_id is not None and (type(self.tmdb_id) is not int or self.tmdb_id <= 0):
+            raise ValueError("Invalid TMDB ID")
+        if self.imdb_id is not None and not re.fullmatch(r"tt[0-9]{7,}", self.imdb_id):
+            raise ValueError("Invalid IMDb ID")
+        if self.tmdb_id is None and self.imdb_id is None:
+            raise ValueError("At least one verified movie ID is required")
+
+    def matches(self, other: "MovieIdentity") -> bool:
+        if self.year is not None and other.year is not None and self.year != other.year:
+            return False
+        shared = False
+        for name in ("tmdb_id", "imdb_id"):
+            left, right = getattr(self, name), getattr(other, name)
+            if left is not None and right is not None:
+                if left != right:
+                    return False
+                shared = True
+        return shared
+
+
+@dataclass(frozen=True)
+class SubtitleCandidate:
+    movie: MovieIdentity
+    language: str
+    subtitle_id: str
+    release: str = ""
+    downloads: int = 0
+    hearing_impaired: bool = False
+
+
+class ProviderError(RuntimeError):
+    """Recoverable provider failure. Raw error details are never displayed."""
+    reason = "provider_error"
+
+
+class ProviderRateLimitError(ProviderError):
+    reason = "rate_limited"
+
+
+class ProviderAuthError(ProviderError):
+    reason = "auth_error"
+
+
+class ProviderConfigError(ProviderError):
+    reason = "not_configured"
+
+
+class SubtitleProvider(ABC):
+    """Implement search and validated download for Subdl, SubSource or future APIs.
+
+    search must enumerate all available languages for the canonical movie ID,
+    following pagination. Do not filter to Arabic. Return provider-native IDs;
+    download must validate content, size, and source before returning bytes.
+    """
+    key: str
+
+    @abstractmethod
+    def configured(self) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def search(self, movie: MovieIdentity) -> Sequence[SubtitleCandidate]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def download(self, candidate: SubtitleCandidate) -> bytes:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class RankedCandidate:
+    provider: SubtitleProvider
+    candidate: SubtitleCandidate
+    language: Language
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    candidates: tuple[RankedCandidate, ...]
+    notes: tuple[tuple[str, str], ...]
+    incomplete: bool
+
+
+class ProviderRegistry:
+    """Global language priority precedes quality and provider order.
+
+    Search all active sources; a failure must not be mistaken for confirmed
+    absence of a higher-priority language. No network calls occur on import.
+    """
+    def __init__(self, providers: Sequence[SubtitleProvider]):
+        self.providers = tuple(providers)
+        keys = [p.key for p in self.providers]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Duplicate provider keys")
+
+    def search(self, movie: MovieIdentity) -> SearchOutcome:
+        ranked = []
+        notes = []
+        incomplete = False
+        active = 0
+        for index, provider in enumerate(self.providers):
+            if not provider.configured():
+                notes.append((provider.key, "not_configured"))
+                continue
+            active += 1
+            try:
+                found = provider.search(movie)
+            except ProviderError as exc:
+                notes.append((provider.key, exc.reason))
+                incomplete = True
+                continue
+            valid = 0
+            seen = set()
+            for item in found:
+                if not isinstance(item, SubtitleCandidate) or not movie.matches(item.movie):
+                    continue
+                lang = normalize_language(item.language)
+                if not lang or not item.subtitle_id or item.subtitle_id in seen:
+                    continue
+                seen.add(item.subtitle_id)
+                downloads = item.downloads if type(item.downloads) is int else 0
+                exact_year = movie.year is not None and item.movie.year == movie.year
+                score = (lang.priority, not exact_year, bool(item.hearing_impaired),
+                         -max(0, downloads), index)
+                ranked.append((score, RankedCandidate(provider, item, lang)))
+                valid += 1
+            notes.append((provider.key, "ok" if valid else "no_valid_results"))
+        if not active:
+            raise ProviderConfigError("No subtitle provider configured")
+        ranked.sort(key=lambda row: row[0])
+        return SearchOutcome(tuple(row[1] for row in ranked), tuple(notes), incomplete)
