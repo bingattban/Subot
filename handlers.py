@@ -1,0 +1,789 @@
+import asyncio
+import os
+import re
+import logging
+import secrets
+import io
+from job_status import JobRegistry, duration, number
+from runtime_diagnostics import local_probes, render_diagnostics
+from contextlib import suppress
+from typing import Optional, Dict, Any
+
+from telegram import Update
+from telegram.ext import ContextTypes
+
+from subtitle_service import SubtitleService
+from video_duration import VideoDurationError
+from config import WHISPER_MODEL, TEMP_DIRECTORY, CACHE_TTL_SECONDS
+
+logger = logging.getLogger(__name__)
+
+# كائن الخدمة يبقى واحداً طوال فترة تشغيل البوت.
+# SubtitleService نفسه يتولى الاحتفاظ بـ Whisper والكاش لمدة 3 ساعات.
+subtitle_service = SubtitleService(
+    WHISPER_MODEL,
+    TEMP_DIRECTORY,
+    CACHE_TTL_SECONDS,
+)
+
+# مهمة واحدة فعالة لتخصيص موارد CPU لها.
+# الطلبات الأخرى تنتظر دون حد زمني للمهمة.
+MAX_CONCURRENT_JOBS = 1
+job_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+job_registry = JobRegistry()
+
+
+def clean_filename(filename: str) -> str:
+    """تنظيف اسم الفيديو من الرموز غير الصالحة لتسمية الملفات."""
+    if not filename:
+        return "subtitle"
+
+    cleaned = re.sub(r"[\x00-\x1f\\/*?:\"<>|]", "", str(filename))
+    cleaned = " ".join(cleaned.split()).strip(" .")
+
+    return cleaned[:100] if cleaned else "subtitle"
+
+
+def _format_duration(duration: Optional[float]) -> str:
+    """
+    تنسيق مدة الفيديو دون وضع أي حد عليها.
+    يعرض الساعات أيضاً عند المقاطع الطويلة.
+    """
+    if duration is None:
+        return "غير معروفة"
+
+    try:
+        total_seconds = max(0, int(duration))
+    except (TypeError, ValueError, OverflowError):
+        return "غير معروفة"
+
+    if total_seconds == 0:
+        return "غير معروفة"
+
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+
+    return f"{minutes}:{seconds:02d}"
+
+
+def _format_progress_time(seconds: Any) -> str:
+    """تنسيق زمن التقدم في Whisper."""
+    try:
+        total_seconds = max(0, int(float(seconds)))
+    except (TypeError, ValueError, OverflowError):
+        return "0:00"
+
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+
+    return f"{minutes}:{secs:02d}"
+
+
+def _format_bytes(value: Any) -> str:
+    """تنسيق عدد البايتات في رسائل تقدم التحميل."""
+    try:
+        size = number(value) or 0.0
+    except (TypeError, ValueError, OverflowError):
+        return "0 B"
+
+    units = ("B", "KB", "MB", "GB")
+    unit_index = 0
+
+    while size >= 1024 and unit_index < len(units) - 1:
+        size /= 1024
+        unit_index += 1
+
+    if unit_index == 0:
+        return f"{int(size)} {units[unit_index]}"
+
+    return f"{size:.1f} {units[unit_index]}"
+
+
+def _progress_bar(percent: int, width: int = 16) -> str:
+    """إنشاء شريط تقدم نصي مناسب لرسالة Telegram."""
+    percent = max(0, min(100, int(percent)))
+    filled = round((percent / 100) * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def _render_progress(payload: Dict[str, Any]) -> str:
+    """تحويل حدث التقدم القادم من SubtitleService إلى رسالة للمستخدم."""
+    stage = str(payload.get("stage") or "")
+    percent = min(100, int(number(payload.get("percent")) or 0))
+    current = payload.get("current")
+    total = payload.get("total")
+    message = str(payload.get("message") or "").strip()
+
+    stage_titles = {
+        "download": "🎧 جاري تحميل وتجهيز الصوت",
+        "model": "🤖 جاري تجهيز نموذج Whisper",
+        "transcribe": "🧠 جاري تفريغ الصوت بالذكاء الاصطناعي",
+        "prepare_translation": "🌐 جاري تجهيز محرك التعريب",
+        "translate": "🌐 جاري تعريب الترجمة",
+        "output": "📝 جاري إنشاء ملفات الترجمة",
+        "cache": "⚡ تم العثور على نتيجة محفوظة في الكاش",
+    }
+
+    title = stage_titles.get(stage, "⏳ جاري المعالجة")
+    lines = [title, ""]
+    if number(payload.get("percent")) is not None:
+        lines.append(f"{_progress_bar(percent)} {percent}% من المرحلة")
+    else:
+        lines.append("جاري المعالجة؛ النسبة غير معروفة")
+
+    if stage == "translate" and total:
+        try:
+            current_int = int(current or 0)
+            total_int = int(total)
+            lines.extend([
+                "",
+                f"📝 المقاطع: {current_int} / {total_int}",
+            ])
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    elif stage == "transcribe":
+        if current is not None:
+            current_text = _format_progress_time(current)
+
+            if total:
+                total_text = _format_progress_time(total)
+                lines.extend([
+                    "",
+                    f"⏱ تم تحليل: {current_text} / {total_text}",
+                ])
+            else:
+                lines.extend([
+                    "",
+                    f"⏱ تم تحليل: {current_text}",
+                ])
+
+    elif stage == "download" and current is not None:
+        current_text = _format_bytes(current)
+
+        if total:
+            total_text = _format_bytes(total)
+            lines.extend([
+                "",
+                f"📥 التحميل: {current_text} / {total_text}",
+            ])
+
+    if message:
+        lines.extend([
+            "",
+            message,
+        ])
+
+    return "\n".join(lines)
+
+
+class TelegramProgressReporter:
+    """
+    يستقبل callbacks من Thread المعالجة ويحوّلها إلى تعديلات آمنة
+    لرسالة Telegram، مع دمج التحديثات السريعة لتجنب Flood Limits.
+    """
+
+    def __init__(self, telegram_message, record=None):
+        self.record = record
+        self.message = telegram_message
+        self.loop = asyncio.get_running_loop()
+        self.queue = asyncio.Queue(maxsize=1)
+        self.task = None
+        self.closed = False
+
+        self.last_stage = None
+        self.last_percent = -1
+        self.last_text = None
+        self.last_edit_time = None
+        self.retry_until = 0.0
+
+    def start(self):
+        if self.task is None:
+            self.task = asyncio.create_task(
+                self._worker(),
+                name="telegram-progress-reporter",
+            )
+
+    def callback(self, payload: Dict[str, Any]):
+        """
+        هذه الدالة Sync عمداً لأنها تُستدعى من SubtitleService
+        داخل asyncio.to_thread.
+        """
+        if self.closed:
+            return
+
+        event = dict(payload)
+
+        try:
+            self.loop.call_soon_threadsafe(
+                self._enqueue_latest,
+                event,
+            )
+        except RuntimeError:
+            pass
+
+    def _enqueue_latest(self, payload: Dict[str, Any]):
+        if self.closed:
+            return
+
+        if self.record is not None:
+            self.record.event(payload)
+
+        # نحتفظ بأحدث حدث فقط إذا كانت المعالجة أسرع من Telegram.
+        if self.queue.full():
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+
+        try:
+            self.queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+    async def _worker(self):
+        try:
+            while True:
+                payload = await self.queue.get()
+
+                stage = str(payload.get("stage") or "")
+                percent = min(100, int(number(payload.get("percent")) or 0))
+
+                stage_changed = stage != self.last_stage
+                percent_changed = abs(percent - self.last_percent)
+
+                now = self.loop.time()
+                elapsed = now - self.last_edit_time if self.last_edit_time is not None else float("inf")
+
+                # نعطي تغييرات المرحلة والأحداث النهائية الأولوية.
+                force_update = (
+                    stage_changed
+                    or percent >= 100
+                    or self.last_percent < 0
+                )
+
+                # في نفس المرحلة نحدث تقريباً كل 3% مع فاصل زمني،
+                # حتى لا نصطدم بقيود Telegram.
+                if not force_update:
+                    if percent_changed < 3:
+                        continue
+
+                # حتى تغييرات المرحلة تخضع للفاصل لتجنب إغراق Telegram.
+                wait = max(0.0, 1.25 - elapsed, self.retry_until - now)
+                if wait:
+                    await asyncio.sleep(wait)
+                    if not self.queue.empty():
+                        payload = self.queue.get_nowait()
+                        stage = str(payload.get("stage") or "")
+                        percent = min(100, int(number(payload.get("percent")) or 0))
+
+                text = _render_progress(payload)
+                if self.record is not None:
+                    text += "\n\nالوقت المنقضي: " + duration(self.record.elapsed())
+                    if self.record.engines:
+                        text += "\nالمسارات المستخدمة: " + "، ".join(sorted(self.record.engines))
+
+                if text == self.last_text:
+                    continue
+
+                try:
+                    self.last_edit_time = self.loop.time()
+                    await self.message.edit_text(text)
+
+                    self.last_stage = stage
+                    self.last_percent = percent
+                    self.last_text = text
+                    self.last_edit_time = self.loop.time()
+
+                except Exception as e:
+                    # خطأ تحديث الرسالة لا يجب أن يوقف الترجمة نفسها.
+                    delay = getattr(e, "retry_after", None)
+                    if hasattr(delay, "total_seconds"):
+                        delay = delay.total_seconds()
+                    self.retry_until = self.loop.time() + (number(delay) or 0)
+                    logger.debug("Progress edit failed: %s", type(e).__name__)
+
+        except asyncio.CancelledError:
+            raise
+
+    async def stop(self):
+        self.closed = True
+
+        if self.task is not None:
+            self.task.cancel()
+
+            with suppress(asyncio.CancelledError):
+                await self.task
+
+            self.task = None
+
+
+async def _safe_edit(message, text):
+    try:
+        await message.edit_text(text)
+    except Exception as exc:
+        logger.debug("Status edit failed: %s", type(exc).__name__)
+
+
+async def _safe_delete(message):
+    try:
+        await message.delete()
+    except Exception as exc:
+        logger.debug("Status delete failed: %s", type(exc).__name__)
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text(job_registry.render(_resume_owner(update)))
+
+
+async def diagnostics_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        checks = await _run_service(local_probes, TEMP_DIRECTORY)
+        await update.message.reply_text(render_diagnostics(subtitle_service, checks))
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await start_command(update, context)
+
+
+async def _run_service(func, *args, **kwargs):
+    """
+    تشغيل عمليات yt-dlp / Argos / Whisper الثقيلة خارج event loop
+    حتى يبقى بوت Telegram مستجيباً أثناء المعالجة.
+    """
+    return await asyncio.to_thread(func, *args, **kwargs)
+
+
+async def _send_outputs(
+    update: Update,
+    output_files: dict,
+    safe_filename: str,
+    caption_prefix: str,
+    resume_key=None,
+):
+    """إرسال ملفات SRT/VTT/TXT الناتجة مع التحقق من وجودها."""
+    store = subtitle_service.resume_store
+    saved = await _run_service(store.save_outputs, resume_key, output_files, safe_filename, caption_prefix)
+    if saved:
+        snapshot = await _run_service(store.read_outputs, resume_key)
+        if snapshot is not None:
+            await _send_saved_outputs(update, resume_key, snapshot)
+            return
+    # Validate every output before sending any file, even without a durable outbox.
+    for format_type in ("srt", "vtt", "txt"):
+        filepath = output_files.get(format_type)
+        if not filepath or not os.path.isfile(filepath) or os.path.getsize(filepath) == 0:
+            raise RuntimeError(f"Missing or empty output: {format_type}")
+
+    for format_type in ("srt", "vtt", "txt"):
+        with open(output_files[format_type], "rb") as file_obj:
+            await update.message.reply_document(
+                document=file_obj,
+                filename=f"{safe_filename}.{format_type}",
+                caption=f"{caption_prefix} ({format_type.upper()})",
+            )
+
+    await _run_service(store.finish, resume_key)
+
+
+async def _send_saved_outputs(update, key, snapshot):
+    filename, caption, files, sent = snapshot
+    for index, kind in enumerate(("srt", "vtt", "txt")):
+        if sent & (1 << index):
+            continue
+        with io.BytesIO(files[kind]) as file_obj:
+            await update.message.reply_document(document=file_obj, filename=f"{filename}.{kind}",
+                                                caption=f"{caption} ({kind.upper()})")
+        await _run_service(subtitle_service.resume_store.mark_sent, key, kind)
+    await _run_service(subtitle_service.resume_store.finish, key)
+
+
+def _resume_owner(update):
+    chat, user = update.effective_chat, update.effective_user
+    if chat is None or user is None:
+        return None
+    return f"{chat.id}:{user.id}"
+
+
+async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    owner = _resume_owner(update)
+    url = await _run_service(subtitle_service.resume_store.latest, owner) if owner else None
+    if not url:
+        await update.message.reply_text("لا توجد مهمة محفوظة للاستئناف. يمكنك إعادة إرسال رابط الفيديو.")
+        return
+    await handle_message(update, context, resume_url=url)
+
+
+async def start_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    """Handle /start command."""
+    if not update.message:
+        return
+
+    welcome_message = (
+        "مرحباً بك في بوت الترجمة العربية! 🇸🇦\n\n"
+        "أرسل رابط فيديو من أي موقع مدعوم، بمدة لا تتجاوز 5 ساعات، وسأقوم بتوفير الترجمة العربية.\n\n"
+        "المواقع المدعومة: يوتيوب، فيميو، فيسبوك، انستغرام، تيك توك، "
+        "وغيرها الكثير.\n\n"
+        "كيفية الاستخدام:\n"
+        "1. أرسل رابط الفيديو\n"
+        "2. انتظر حتى تكتمل المعالجة\n"
+        "3. استلم ملفات الترجمة\n\n"
+        "لمتابعة تجهيز المكتبة والنماذج: /library\n"
+        "لمتابعة حالة طلباتك: /status\n"
+        "للمساعدة: /help\n"
+        "لفحص بيئة التشغيل: /diagnostics (عند ضبط BOT_OWNER_ID)\n"
+        "لاستئناف آخر مهمة غير مكتملة: /resume"
+    )
+
+    await update.message.reply_text(
+        welcome_message
+    )
+
+
+async def library_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    status = subtitle_service.corpus_setup.status()
+    labels = {
+        "waiting": "في انتظار بدء التجهيز", "disabled": "معطلة",
+        "manual": "التجهيز التلقائي معطل", "downloading": "جاري تنزيل المصدر",
+        "indexing": "جاري بناء الفهرس", "ready": "جاهزة للطلبات الجديدة",
+        "retry_wait": "تعذر التجهيز؛ ستتم إعادة المحاولة تلقائيا",
+        "unavailable": "غير متاحة حاليا؛ يستمر محرك الترجمة العادي",
+        "stopped": "متوقفة",
+    }
+    msg = "مكتبة OpenSubtitles: " + labels.get(status["state"], status["state"])
+    if "entries" in status:
+        msg += f"\nالعبارات المفهرسة: {status['entries']:,}"
+    model = subtitle_service.opus_status()
+    model_labels = {"preparing": "جاري تنزيل النموذج وتحويله", "active": "محدد للترجمة الإنجليزية (يحمّل عند الحاجة)",
+                    "ready": "جاهز للطلب التالي", "inference_failed": "تعذر الاستدلال؛ Argos بديل"}
+    msg += "\nOPUS-MT: " + model_labels.get(model["state"], labels.get(model["state"], model["state"]))
+    nllb = subtitle_service.nllb_status()
+    msg += "\nNLLB-200: " + ({"active": "متاح للغات المدعومة (تجريبي)", "disabled": "اختياري غير مفعل"}.get(nllb["state"], model_labels.get(nllb["state"], labels.get(nllb["state"], nllb["state"]))))
+    gpu = subtitle_service.zero_gpu
+    gpu_status = {"ready": "مهيأ للاختبار", "success": "نجح آخر طلب GPU", "fallback": "تعذر GPU؛ CPU بديل"}
+    msg += "\nZeroGPU: " + (gpu_status.get(gpu.state, "غير متاح") if gpu else "CPU (GPU غير مفعل أو غير متاح)")
+    msg += "\nيمكنك إرسال الفيديوهات أثناء التجهيز.\nتابع طلباتك بالأمر /status."
+    await update.message.reply_text(msg)
+
+
+async def handle_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    resume_url=None,
+):
+    """Handle incoming messages containing video URLs."""
+    if not update.message or not update.message.text:
+        return
+
+    url = (resume_url or update.message.text).strip()
+
+    if not url:
+        return
+
+    record = job_registry.add(_resume_owner(update))
+    try:
+        await _handle_job(update, url, resume_url, record)
+    finally:
+        job_registry.remove(record)
+
+
+async def _handle_job(update, url, resume_url, record):
+    processing_msg = await update.message.reply_text(
+        "⏳ جاري تجهيز الطلب..."
+    )
+
+    # إذا كانت المهمة الحالية مشغولة، يبقى الطلب هنا منتظراً دون تشغيل
+    # yt-dlp أو Whisper أو Argos حتى تتوفر خانة.
+    if job_semaphore.locked():
+        await _safe_edit(processing_msg,
+            "🕒 يوجد فيديو قيد المعالجة حالياً.\n"
+            "تم وضع هذا الرابط في الانتظار وسيبدأ تلقائياً "
+            "عند انتهاء المهمة الحالية."
+        )
+
+    async with job_semaphore:
+        record.activate()
+        if resume_url and await _run_service(subtitle_service.resume_store.latest, _resume_owner(update)) != resume_url:
+            await _safe_edit(processing_msg, "لا توجد مهمة مطابقة تحتاج إلى الاستئناف الآن.")
+            return
+        job_id = secrets.token_hex(8)
+        job_token = subtitle_service.begin_job(job_id)
+
+        status_msg = None
+        progress_reporter = None
+        resume_key = None
+
+        try:
+            await _safe_edit(processing_msg,
+                "⏳ جاري التحقق من الرابط..."
+            )
+
+            is_valid = await _run_service(
+                subtitle_service.validate_url,
+                url,
+            )
+
+            if not is_valid:
+                await _safe_edit(processing_msg,
+                    "❌ رابط غير صالح. الرجاء إرسال رابط فيديو صحيح."
+                )
+                return
+
+            owner = _resume_owner(update)
+            if owner:
+                resume_key = await _run_service(subtitle_service.resume_store.begin, owner, url)
+            snapshot = await _run_service(subtitle_service.resume_store.read_outputs, resume_key)
+            if snapshot is not None:
+                await _safe_edit(processing_msg, "📤 تم استرجاع الملفات المكتملة. جاري استئناف الإرسال...")
+                record.note("send", engines=("كاش الملفات",))
+                await _send_saved_outputs(update, resume_key, snapshot)
+                record.note("done")
+                await _safe_edit(processing_msg, "✅ تم استكمال إرسال الترجمة!\nالوقت المنقضي: " + duration(record.elapsed()))
+                return
+
+            await _safe_edit(processing_msg,
+                "📊 جاري استخراج معلومات الفيديو..."
+            )
+
+            record.note("metadata")
+            video_info = await _run_service(
+                subtitle_service.get_video_info,
+                url,
+            )
+
+            if not video_info:
+                await _safe_edit(processing_msg,
+                    "❌ فشل في استخراج معلومات الفيديو."
+                )
+                return
+
+            video_title = str(
+                video_info.get("title") or "فيديو بدون عنوان"
+            )
+
+            safe_filename = clean_filename(
+                video_title
+            )
+
+            duration_str = _format_duration(
+                video_info.get("duration")
+            )
+
+            info_text = (
+                f"📹 {video_title}\n"
+                f"⏱ المدة: {duration_str}"
+            )
+
+            # A nonessential message failure must not abort the translation.
+            try:
+                await update.message.reply_text(info_text[:1000])
+                status_msg = await update.message.reply_text("🔍 جاري البحث عن الترجمات العربية...")
+            except Exception:
+                status_msg = processing_msg
+                await _safe_edit(status_msg, "🔍 جاري البحث عن الترجمات العربية...")
+            else:
+                await _safe_delete(processing_msg)
+
+            # ---------------------------------------------------------
+            # 1) ترجمة عربية جاهزة.
+            # ---------------------------------------------------------
+            record.note("arabic")
+            arabic_subtitle = await _run_service(
+                subtitle_service.check_and_download_arabic_subtitles,
+                url,
+            )
+
+            if arabic_subtitle:
+                await _safe_edit(status_msg,
+                    "✅ تم العثور على ترجمة عربية جاهزة!"
+                )
+
+                # A broken source caption is not fatal. Delivery errors, on the
+                # other hand, must preserve the outbox and must not trigger ASR.
+                try:
+                    if not os.path.isfile(arabic_subtitle):
+                        raise RuntimeError("Arabic subtitle file missing")
+                    output_files = await _run_service(
+                        subtitle_service.translate_subtitle_to_arabic, arabic_subtitle, "ar"
+                    )
+                except VideoDurationError:
+                    raise
+                except Exception:
+                    logger.exception("Arabic caption invalid; trying another source")
+                    output_files = None
+                if output_files:
+                    record.note("send", engines=("ترجمة عربية جاهزة",))
+                    await _send_outputs(update, output_files, safe_filename, "الترجمة العربية المستخرجة", resume_key)
+                    record.note("done")
+                    await _safe_edit(status_msg, "✅ تم إرسال الترجمة بنجاح!\n" + record.render())
+                    return
+
+            # ---------------------------------------------------------
+            # 2) ترجمة جاهزة بلغة أخرى ثم تعريبها.
+            # ---------------------------------------------------------
+            await _safe_edit(status_msg,
+                "🔄 جاري البحث عن ترجمات بلغات أخرى..."
+            )
+
+            record.note("foreign")
+            other_subtitle_result = await _run_service(
+                subtitle_service.check_and_download_other_subtitles,
+                url,
+            )
+
+            if other_subtitle_result:
+                subtitle_path, language = other_subtitle_result
+
+                await _safe_edit(status_msg,
+                    f"🌐 تم العثور على ترجمة ({language}).\n"
+                    "جاري بدء التعريب..."
+                )
+
+                progress_reporter = TelegramProgressReporter(
+                    status_msg, record
+                )
+                progress_reporter.start()
+
+                try:
+                    output_files = await _run_service(
+                        subtitle_service.translate_subtitle_to_arabic,
+                        subtitle_path, language,
+                        progress_callback=progress_reporter.callback,
+                    )
+                except VideoDurationError:
+                    raise
+                except Exception:
+                    logger.exception("Caption translation failed; trying audio")
+                    output_files = None
+                finally:
+                    await progress_reporter.stop()
+                    progress_reporter = None
+
+                if output_files:
+                    await _safe_edit(status_msg, "📤 اكتمل التعريب. جاري إرسال الملفات...")
+                    record.note("send")
+                    await _send_outputs(update, output_files, safe_filename, "الترجمة العربية المترجمة برمجياً", resume_key)
+                    record.note("done")
+                    await _safe_edit(status_msg, "✅ تم إرسال الترجمات المترجمة بنجاح!\n" + record.render())
+                    return
+
+            # ---------------------------------------------------------
+            # 3) لا توجد أي ترجمة جاهزة: Whisper.
+            # ---------------------------------------------------------
+            await _safe_edit(status_msg,
+                "🎤 لم يتم العثور على ترجمات جاهزة.\n"
+                "جاري بدء المعالجة بالذكاء الاصطناعي..."
+            )
+
+            progress_reporter = TelegramProgressReporter(
+                status_msg, record
+            )
+            progress_reporter.start()
+
+            try:
+                output_files = await _run_service(
+                    subtitle_service.generate_subtitles_with_whisper,
+                    url,
+                    progress_callback=progress_reporter.callback,
+                )
+            finally:
+                await progress_reporter.stop()
+                progress_reporter = None
+
+            await _safe_edit(status_msg,
+                "📤 اكتملت المعالجة. جاري إرسال الملفات..."
+            )
+
+            record.note("send")
+            await _send_outputs(
+                update,
+                output_files,
+                safe_filename,
+                "الترجمة العربية المولدة صوتياً",
+                resume_key,
+            )
+
+            record.note("done")
+            await _safe_edit(status_msg,
+                "✅ تم إرسال الترجمات الصوتية بنجاح!\n" + record.render()
+            )
+
+        except Exception as e:
+            record.note("failed")
+            logger.exception(
+                "Processing failed for job %s: %s",
+                job_id,
+                e,
+            )
+
+            if progress_reporter is not None:
+                try:
+                    await progress_reporter.stop()
+                except Exception:
+                    pass
+
+                progress_reporter = None
+
+            if isinstance(e, VideoDurationError):
+                await _run_service(subtitle_service.resume_store.finish, resume_key)
+            error_text = ("❌ " + str(e) if isinstance(e, VideoDurationError) else
+                "❌ حدث خطأ أثناء المعالجة. أعد إرسال الرابط أو استخدم /resume لاستئناف المهمة.")
+
+            try:
+                if status_msg:
+                    await _safe_edit(status_msg,
+                        error_text
+                    )
+                else:
+                    await _safe_edit(processing_msg,
+                        error_text
+                    )
+
+            except Exception:
+                try:
+                    await update.message.reply_text(
+                        error_text
+                    )
+                except Exception:
+                    pass
+
+        finally:
+            if progress_reporter is not None:
+                try:
+                    await progress_reporter.stop()
+                except Exception:
+                    pass
+
+            # cleanup يحذف ملفات هذه المهمة فقط.
+            # لا يلمس ملفات المهمة الثانية ولا كاش الثلاث ساعات.
+            try:
+                await _run_service(
+                    subtitle_service.cleanup
+                )
+
+            except Exception as cleanup_error:
+                logger.error(
+                    "فشل تنظيف ملفات المهمة %s: %s",
+                    job_id,
+                    cleanup_error,
+                )
+
+            finally:
+                subtitle_service.end_job(
+                    job_token
+                )
+
