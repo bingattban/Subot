@@ -33,6 +33,16 @@ def configure_logging(level):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+def read_env_int(name, default):
+    """Use the existing default if an optional integer setting is malformed."""
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        # Do not log the supplied value: it may contain private information.
+        logging.getLogger(__name__).warning("Invalid integer setting %s; using default", name)
+        return default
+
+
 def owner_id(value):
     value = (value or '').strip()
     if not value:

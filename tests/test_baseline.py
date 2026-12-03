@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from personal_glossary import PersonalGlossary
-from runtime_safety import SecretFormatter, owner_id, owner_only, public_url_syntax
+from runtime_safety import SecretFormatter, owner_id, owner_only, public_url_syntax, read_env_int
 from subtitle_quality import timing_parts, context_groups
 from video_duration import require_duration, require_video_info, VideoDurationError
 
@@ -85,6 +85,44 @@ class BaselineTests(unittest.TestCase):
             result = SecretFormatter("%(message)s").format(record)
         self.assertNotIn(sample, result)
         self.assertIn("[REDACTED]", result)
+
+    def test_whisper_env_defaults(self):
+        names = ("WHISPER_CPU_THREADS", "WHISPER_BEAM_SIZE", "WHISPER_BATCH_SIZE")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(tuple(read_env_int(n, d) for n, d in zip(names, (2, 5, 0))), (2, 5, 0))
+
+    def test_whisper_env_valid_integers(self):
+        for raw, expected in (("8", 8), ("  5  ", 5), ("0", 0), ("-1", -1), ("11", 11)):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"WHISPER_BEAM_SIZE": raw}):
+                self.assertEqual(read_env_int("WHISPER_BEAM_SIZE", 5), expected)
+
+    def test_whisper_env_invalid_value_redacted(self):
+        for raw in ("", "abc", "2.5", "synthetic-private-value", "9" * 5000):
+            with self.subTest(length=len(raw)), patch.dict(os.environ, {"WHISPER_BEAM_SIZE": raw}):
+                with self.assertLogs("runtime_safety", level="WARNING") as logs:
+                    self.assertEqual(read_env_int("WHISPER_BEAM_SIZE", 5), 5)
+                self.assertIn("WHISPER_BEAM_SIZE", logs.output[0])
+                if raw:
+                    self.assertNotIn(raw, logs.output[0])
+
+    def test_whisper_configuration_assignments(self):
+        tree = ast.parse((ROOT / "subtitle_service.py").read_text(encoding="utf-8"))
+        service = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SubtitleService")
+        init = next(node for node in service.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+        start = next(i for i, node in enumerate(init.body) if isinstance(node, ast.Assign)
+                     and isinstance(node.targets[0], ast.Attribute) and node.targets[0].attr == "whisper_threads")
+        end = next(i for i, node in enumerate(init.body) if isinstance(node, ast.Assign)
+                   and isinstance(node.targets[0], ast.Attribute) and node.targets[0].attr == "context_translation")
+        settings = compile(ast.Module(body=init.body[start:end], type_ignores=[]), "<settings>", "exec")
+        for values, expected in (
+            ({"WHISPER_CPU_THREADS": "invalid", "WHISPER_BEAM_SIZE": "", "WHISPER_BATCH_SIZE": "bad"}, (2, 5, 0)),
+            ({"WHISPER_CPU_THREADS": "4", "WHISPER_BEAM_SIZE": "12", "WHISPER_BATCH_SIZE": "8"}, (4, 12, 8)),
+            ({"WHISPER_CPU_THREADS": "-2", "WHISPER_BEAM_SIZE": "0", "WHISPER_BATCH_SIZE": "9"}, (1, 1, 0)),
+        ):
+            with self.subTest(expected=expected), patch.dict(os.environ, values, clear=True):
+                obj = SimpleNamespace()
+                exec(settings, {"self": obj, "read_env_int": read_env_int})
+                self.assertEqual((obj.whisper_threads, obj.whisper_beam, obj.whisper_batch_size), expected)
 
 if __name__ == "__main__":
     unittest.main()
