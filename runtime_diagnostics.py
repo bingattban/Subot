@@ -1,0 +1,110 @@
+"""Non-destructive diagnostics: no network, model loading, or user media."""
+import importlib.metadata
+import json
+import math
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def result(name, status, detail=''):
+    return {'check': name, 'status': status, 'detail': detail}
+
+
+def local_probes(root):
+    """Exercise the actual storage and media tools on generated silence."""
+    checks = []
+    try:
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='diagnostic-', dir=root) as temp:
+            work = Path(temp)
+            db = sqlite3.connect(work / 'probe.sqlite3')
+            try:
+                mode = db.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+                with db:
+                    db.execute('CREATE TABLE probe (value TEXT)')
+                    db.execute('INSERT INTO probe VALUES (?)', ('اختبار',))
+                ok = (mode.lower() == 'wal' and db.execute('SELECT value FROM probe').fetchone() == ('اختبار',)
+                      and db.execute('PRAGMA quick_check').fetchone() == ('ok',))
+            finally:
+                db.close()
+            checks.append(result('SQLite WAL roundtrip', 'pass' if ok else 'fail'))
+            if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+                checks.append(result('FFmpeg/FFprobe roundtrip', 'fail', 'tool missing'))
+            else:
+                try:
+                    audio = work / 'probe.wav'
+                    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                                    'anullsrc=r=16000:cl=mono', '-t', '1', '-c:a', 'pcm_s16le', str(audio)],
+                                   check=True, capture_output=True, timeout=20)
+                    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries',
+                                            'format=duration:stream=sample_rate,channels', '-of', 'json', str(audio)],
+                                           check=True, capture_output=True, text=True, timeout=20)
+                    data = json.loads(probe.stdout)
+                    duration = float(data['format']['duration'])
+                    stream = data['streams'][0]
+                    ok = math.isfinite(duration) and abs(duration - 1) < .05 and int(stream['sample_rate']) == 16000 and stream['channels'] == 1
+                    checks.append(result('FFmpeg/FFprobe roundtrip', 'pass' if ok else 'fail'))
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+                    checks.append(result('FFmpeg/FFprobe roundtrip', 'fail', 'media probe failed'))
+    except (OSError, sqlite3.Error):
+        if not checks:
+            checks.append(result('SQLite WAL roundtrip', 'fail', 'storage probe failed'))
+        checks.append(result('FFmpeg/FFprobe roundtrip', 'fail', 'storage probe failed'))
+    return checks
+
+
+# Only used explicitly by the CLI. A separate process prevents mocks from the
+# regression suite and a failing native extension from contaminating results.
+IMPORT_GROUPS = {
+    'Telegram imports': 'from telegram.ext import Application, CommandHandler, MessageHandler',
+    'Downloader imports': 'from yt_dlp import YoutubeDL',
+    'ASR imports': 'from faster_whisper import WhisperModel; import ctranslate2',
+    'Argos imports': 'import argostranslate.package, argostranslate.translate',
+    'Neural translation imports': 'import transformers, sentencepiece, safetensors; from transformers import AutoTokenizer, AutoModelForSeq2SeqLM',
+    'Flask imports': 'from flask import Flask',
+    'Gradio imports': 'import gradio; from gradio import Blocks',
+    'ZeroGPU imports': 'import spaces; import torch; from transformers import AutoModelForSpeechSeq2Seq',
+}
+
+
+def import_probes(*, gradio=True, zero_gpu=False):
+    checks = []
+    for name, code in IMPORT_GROUPS.items():
+        if name == 'Gradio imports' and not gradio or name == 'ZeroGPU imports' and not zero_gpu:
+            continue
+        try:
+            probe = subprocess.run([sys.executable, '-c', code], capture_output=True, timeout=60)
+            checks.append(result(name, 'pass' if probe.returncode == 0 else 'fail', 'isolated import'))
+        except (OSError, subprocess.SubprocessError):
+            checks.append(result(name, 'fail', 'isolated import unavailable'))
+    return checks
+
+
+def render_diagnostics(service, checks):
+    """Expose fixed labels only; never URLs, filesystem paths, or raw errors."""
+    states = {'ready': 'جاهز محليا', 'active': 'مهيأ للاستخدام', 'disabled': 'غير مفعل',
+              'manual': 'تجهيز يدوي', 'waiting': 'في الانتظار', 'downloading': 'جاري التنزيل',
+              'indexing': 'جاري الفهرسة', 'preparing': 'جاري التجهيز', 'retry_wait': 'بانتظار إعادة المحاولة',
+              'unavailable': 'غير متاح', 'inference_failed': 'تعذر الاستدلال', 'stopped': 'متوقف'}
+    lines = ['🔧 فحص التشغيل المحلي', 'Telegram: تم استلام أمر الفحص']
+    labels = {'SQLite WAL roundtrip': 'اختبار SQLite', 'FFmpeg/FFprobe roundtrip': 'اختبار الصوت FFmpeg'}
+    for item in checks:
+        if item['check'] in labels:
+            lines.append(labels[item['check']] + ': ' + ('ناجح' if item['status'] == 'pass' else 'فشل'))
+    for label, getter in [('OpenSubtitles', service.corpus_setup.status), ('OPUS-MT', service.opus_status), ('NLLB-200', service.nllb_status)]:
+        try:
+            state = states.get(getter().get('state'), 'غير معروف')
+        except Exception:
+            state = 'تعذر الفحص'
+        lines.append(f'{label}: {state}')
+    gpu = getattr(service, 'zero_gpu', None)
+    gpu_state = {'ready': 'مهيأ تجريبيا', 'success': 'نجح آخر طلب', 'fallback': 'CPU بديل'}
+    lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
+    lines.append('الاستئناف: ' + ('مهيأ محليا' if service.resume_store.path else 'غير متاح'))
+    lines.append('هذا فحص محلي؛ لا يشغّل النماذج ولا يقيس دقة الترجمة أو سرعة GPU.')
+    return '\n'.join(lines)
