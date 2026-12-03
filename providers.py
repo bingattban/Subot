@@ -211,6 +211,13 @@ class SearchOutcome:
     incomplete: bool
 
 
+@dataclass(frozen=True)
+class ProviderBatch:
+    """Partial enumeration retains usable candidates but never claims completeness."""
+    candidates: tuple[SubtitleCandidate, ...]
+    incomplete: bool = False
+
+
 class ProviderRegistry:
     """Global language priority precedes quality and provider order.
 
@@ -235,6 +242,12 @@ class ProviderRegistry:
             active += 1
             try:
                 found = provider.search(movie)
+                if isinstance(found, ProviderBatch):
+                    partial = found.incomplete
+                    incomplete = incomplete or partial
+                    found = found.candidates
+                else:
+                    partial = False
             except ProviderError as exc:
                 notes.append((provider.key, exc.reason))
                 incomplete = True
@@ -254,7 +267,7 @@ class ProviderRegistry:
                          -max(0, downloads), index)
                 ranked.append((score, RankedCandidate(provider, item, lang)))
                 valid += 1
-            notes.append((provider.key, "ok" if valid else "no_valid_results"))
+            notes.append((provider.key, "partial" if partial else ("ok" if valid else "no_valid_results")))
         if not active:
             raise ProviderConfigError("No subtitle provider configured")
         ranked.sort(key=lambda row: row[0])

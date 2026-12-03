@@ -1,0 +1,112 @@
+import unittest
+from unittest.mock import patch
+from providers import MovieIdentity, ProviderRegistry, ProviderError, ProviderRateLimitError
+from subtitle_providers import SubdlProvider, SubSourceProvider, request_json, MAX_JSON
+
+MOVIE = MovieIdentity("Example", 2010, 42, "tt1234567")
+def dl(lang="EN", ident=42, rows=None):
+    return {"status": True, "results":[{"tmdb_id":ident,"imdb_id":"tt1234567","type":"movie","year":2010,"sd_id":9}],
+            "subtitles": rows if rows is not None else [{"lang":lang,"url":"/subtitle/123-456.zip","release_name":"Example WEB-DL"}]}
+def ss_movie():
+    return {"data":[{"movieId":9,"imdbId":"tt1234567","releaseYear":2010,"type":"movie"}]}
+def ss_subs(lang="Arabic", page_count=1):
+    return {"data":[{"subtitleId":15,"movieId":9,"language":lang,"releaseInfo":["Example WEB-DL"]}],"pagination":{"totalPages":page_count}}
+
+class AdapterTests(unittest.TestCase):
+    def make(self, cls, responses):
+        self.calls=[]
+        pending=iter(responses)
+        def transport(host,path,params,headers):
+            self.calls.append((host,path,params,headers))
+            value=next(pending)
+            if isinstance(value,Exception):
+                raise value
+            return value
+        return cls(api_key="synthetic",transport=transport)
+
+    def test_subdl_queries_separate_languages_and_unfiltered(self):
+        p=self.make(SubdlProvider,[dl("AR"),dl("EN")]+[dl(rows=[])]*5+[dl("EO")])
+        batch=p.search(MOVIE)
+        self.assertEqual(len(self.calls),8)
+        self.assertEqual([c[2].get("languages") for c in self.calls],["AR","EN","FR","DE","ES","RU","JA",None])
+        self.assertEqual({x.language for x in batch.candidates},{"AR","EN","EO"})
+        self.assertFalse(batch.incomplete)
+        self.assertTrue(all(c[2]["tmdb_id"]==42 and c[0]=="api.subdl.com" for c in self.calls))
+
+    def test_subdl_wrong_first_movie_never_accepted(self):
+        p=self.make(SubdlProvider,[dl(ident=99)]*8)
+        batch=p.search(MOVIE)
+        self.assertEqual(batch.candidates,())
+        self.assertTrue(batch.incomplete)
+
+    def test_subdl_external_url_and_wrong_sd_id_rejected(self):
+        bad=[{"lang":"AR","url":"https://evil.invalid/x.zip"},{"lang":"AR","url":"/subtitle/a.zip","sd_id":99}]
+        p=self.make(SubdlProvider,[dl(rows=bad)]*8)
+        self.assertEqual(p.search(MOVIE).candidates,())
+
+    def test_subdl_cap_is_partial(self):
+        rows=[{"lang":"AR","url":f"/subtitle/{i}.zip"} for i in range(30)]
+        p=self.make(SubdlProvider,[dl(rows=rows)]+[dl(rows=[])]*7)
+        result=ProviderRegistry([p]).search(MOVIE)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(len(result.candidates),30)
+
+    def test_subdl_rate_limit_retains_earlier_candidates(self):
+        p=self.make(SubdlProvider,[dl("AR"),ProviderRateLimitError("quota")])
+        self.assertTrue(p.search(MOVIE).incomplete)
+        self.assertEqual(len(self.calls),2)
+
+    def test_subsource_verified_identity_and_header_key(self):
+        p=self.make(SubSourceProvider,[ss_movie(),ss_subs()])
+        result=p.search(MOVIE)
+        self.assertEqual(len(result.candidates),1)
+        self.assertFalse(result.incomplete)
+        self.assertEqual(self.calls[0][2]["imdb"],MOVIE.imdb_id)
+        self.assertEqual(self.calls[1][2]["movieId"],"9")
+        self.assertTrue(all(c[3]["X-API-Key"]=="synthetic" and "api_key" not in c[2] for c in self.calls))
+
+    def test_subsource_wrong_movie_is_rejected(self):
+        p=self.make(SubSourceProvider,[{"data":[{"movieId":9,"imdbId":"tt9999999","releaseYear":2010}]}])
+        self.assertEqual(p.search(MOVIE).candidates,())
+        self.assertEqual(len(self.calls),1)
+
+    def test_subsource_pagination(self):
+        page2=ss_subs("French",2)
+        page2["data"][0]["subtitleId"]=16
+        p=self.make(SubSourceProvider,[ss_movie(),ss_subs("English",2),page2])
+        result=p.search(MOVIE)
+        self.assertEqual(len(result.candidates),2)
+        self.assertFalse(result.incomplete)
+        self.assertEqual([c[2]["page"] for c in self.calls[1:]],[1,2])
+
+    def test_subsource_unknown_pagination_partial(self):
+        p=self.make(SubSourceProvider,[ss_movie(),{"data":ss_subs()["data"]}])
+        self.assertTrue(p.search(MOVIE).incomplete)
+
+    def test_global_arabic_precedes_english(self):
+        a=SubdlProvider(api_key="x",transport=lambda *args:dl("EN"))
+        b=self.make(SubSourceProvider,[ss_movie(),ss_subs("Arabic")])
+        result=ProviderRegistry([a,b]).search(MOVIE)
+        self.assertEqual(result.candidates[0].language.code,"ar")
+        self.assertEqual(result.candidates[0].provider.key,"subsource")
+
+    def test_download_disabled_and_keys_optional(self):
+        for cls in (SubdlProvider,SubSourceProvider):
+            p=cls(api_key="")
+            self.assertFalse(p.configured())
+            with self.assertRaises(ProviderError):
+                p.download(None)
+
+    @patch("subtitle_providers.http.client.HTTPSConnection")
+    def test_no_redirect_and_bounded_json(self, conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=302
+        with self.assertRaises(ProviderError):
+            request_json("api.subdl.com","/api/v1/subtitles",{}, {})
+        self.assertEqual(conn.return_value.request.call_count,1)
+        res.status=200
+        res.read.return_value=b"x"*(MAX_JSON+1)
+        with self.assertRaises(ProviderError):
+            request_json("api.subdl.com","/api/v1/subtitles",{}, {})
+        with self.assertRaises(ProviderError):
+            request_json("evil.invalid","/api/v1/subtitles",{}, {})
