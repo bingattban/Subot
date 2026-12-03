@@ -20,3 +20,6 @@ safetensors>=0.4,<1
 
 # Hugging Face ZeroGPU integration (only used by Gradio entrypoint).
 spaces
+
+# ISO language metadata for ready-made subtitle search.
+pycountry==24.6.1
