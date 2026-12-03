@@ -1,0 +1,4 @@
+# Optional runtime dependencies for local OPUS-MT (no PyTorch inference required).
+transformers>=4.48,<5
+sentencepiece>=0.2,<0.3
+sacremoses>=0.1,<0.2

@@ -1,0 +1,99 @@
+"""Automatically prepare the private OpenSubtitles index, without blocking polling."""
+import logging
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from threading import Event, Lock, Thread
+
+from opensubtitles_memory import SubtitleCorpus
+from tools.build_opensubtitles import build, download
+
+logger = logging.getLogger(__name__)
+
+
+def default_corpus_path():
+    # /data is persistent only when the Space actually has a persistent mount.
+    data = Path('/data')
+    if data.is_dir() and os.path.ismount(data) and os.access(data, os.W_OK):
+        return data / 'subot' / 'opensubtitles.sqlite3'
+    return Path(__file__).resolve().parent / 'models' / 'opensubtitles.sqlite3'
+
+
+class CorpusSetup:
+    def __init__(self, path, enabled=True, automatic=True, retry_seconds=900,
+                 max_attempts=3, reserve_bytes=2 * 1024**3,
+                 max_rows=3_000_000, max_entries=100_000):
+        self.path = Path(path).resolve()
+        self.enabled, self.automatic = enabled, automatic
+        self.retry_seconds, self.max_attempts = retry_seconds, max_attempts
+        self.reserve_bytes = reserve_bytes
+        self.max_rows, self.max_entries = max_rows, max_entries
+        self._lock, self._stop = Lock(), Event()
+        self._thread = None
+        self._status = {'state': 'disabled' if not enabled else 'waiting', 'attempt': 0}
+
+    def _update(self, **values):
+        with self._lock:
+            self._status.update(values)
+
+    def status(self):
+        with self._lock:
+            return dict(self._status)
+
+    def _existing(self):
+        corpus = SubtitleCorpus(self.path)
+        try:
+            return corpus.revision != 'off'
+        finally:
+            corpus.close()
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None or not self.enabled:
+                return
+            self._thread = Thread(target=self._run, name='opensubtitles-setup', daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _guard(self):
+        if self._stop.is_set():
+            raise InterruptedError('Corpus preparation stopped')
+        if shutil.disk_usage(self.path.parent).free < self.reserve_bytes:
+            raise OSError('Insufficient free disk space for corpus preparation')
+
+    def _run(self):
+        if self._existing():
+            self._update(state='ready')
+            return
+        if not self.automatic:
+            self._update(state='manual')
+            return
+        for attempt in range(1, self.max_attempts + 1):
+            if self._stop.is_set():
+                break
+            self._update(state='downloading', attempt=attempt)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._guard()
+                # A private scratch directory prevents deleting manually supplied archives.
+                with tempfile.TemporaryDirectory(dir=self.path.parent, prefix='.corpus-auto-') as scratch:
+                    archive = download('en', scratch, guard=self._guard)
+                    self._update(state='indexing')
+                    stats = build([('en', archive)], self.path, max_rows=self.max_rows,
+                                  max_entries=self.max_entries, guard=self._guard)
+                self._update(state='ready', entries=stats['en']['indexed'], error_type=None)
+                logger.info('OpenSubtitles index ready: %s English-Arabic entries', stats['en']['indexed'])
+                return
+            except Exception as exc:
+                if self._stop.is_set():
+                    break
+                logger.warning('OpenSubtitles setup attempt %d failed: %s', attempt, type(exc).__name__)
+                self._update(state='retry_wait' if attempt < self.max_attempts else 'unavailable',
+                             error_type=type(exc).__name__)
+                if attempt < self.max_attempts and self._stop.wait(self.retry_seconds):
+                    break
+        if self._stop.is_set():
+            self._update(state='stopped')
