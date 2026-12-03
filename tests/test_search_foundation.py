@@ -55,6 +55,30 @@ class SearchFoundationTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(normalize_language(raw).code, code)
 
+    def test_all_iso_alpha_2_codes_resolve_exactly(self):
+        import pycountry
+        for item in pycountry.languages:
+            if hasattr(item, "alpha_2"):
+                with self.subTest(code=item.alpha_2):
+                    resolved = normalize_language(item.alpha_2)
+                    self.assertIsNotNone(resolved)
+                    self.assertEqual(resolved.code, item.alpha_2)
+                    self.assertEqual(resolved.name, item.name)
+
+    def test_english_code_and_language_name_collision(self):
+        for raw in ("en", "EN", "en-US", "eng", "English", "English "):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_language(raw).code, "en")
+                self.assertEqual(normalize_language(raw).name, "English")
+        self.assertEqual(normalize_language("enc").code, "enc")
+
+    def test_priority_language_names(self):
+        for code, name in zip(LANGUAGE_PRIORITY, (
+            "Arabic", "English", "French", "German", "Spanish", "Russian", "Japanese"
+        )):
+            with self.subTest(name=name):
+                self.assertEqual(normalize_language(name).code, code)
+
     def test_other_language_has_full_name(self):
         self.assertEqual(normalize_language("eo").name, "Esperanto")
         self.assertEqual(normalize_language("epo").name, "Esperanto")

@@ -79,9 +79,20 @@ def normalize_language(raw: str) -> Optional[Language]:
     if re.fullmatch(r"[a-z]{2,3}(?:[-_][a-z0-9]{2,8})+", value):
         value = value.replace("_", "-").split("-")[0]
     value = _ALIASES.get(value, value)
-    try:
-        item = pycountry.languages.lookup(value)
-    except LookupError:
+    # ISO codes must use exact indexed fields. Generic lookup may match a
+    # different language name or inverted name before the intended code.
+    # In particular, "en" must resolve to English, never En (enc).
+    if re.fullmatch(r"[a-z]{2}", value):
+        item = pycountry.languages.get(alpha_2=value)
+    elif re.fullmatch(r"[a-z]{3}", value):
+        item = (pycountry.languages.get(alpha_3=value)
+                or pycountry.languages.get(bibliographic=value))
+    else:
+        # Full names only: use an exact name match, not arbitrary code fallback.
+        item = (pycountry.languages.get(name=value)
+                or pycountry.languages.get(common_name=value)
+                or pycountry.languages.get(inverted_name=value))
+    if item is None:
         return None
     if item.alpha_3 in {"und", "mul", "zxx", "mis"}:
         return None
