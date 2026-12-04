@@ -76,6 +76,18 @@ class DownloadTests(unittest.TestCase):
             p.download(c)
         self.assertEqual(len(calls),1)
 
+    def test_wyzie_movie_id_in_documented_download_url(self):
+        calls=[]
+        row={"id":"123","source":"charlie","language":"en","media":"Example","format":"srt","ai":False,
+             "url":"https://sub.wyzie.io/c/abc/id/123?format=srt&encoding=UTF-8&id=tt1234567&tok=synthetic"}
+        p=WyzieProvider(api_key="secret",transport=lambda *a:[row],download_transport=lambda *a:calls.append(a) or DATA)
+        c=p.search(MOVIE).candidates[0]
+        self.assertEqual(p.download(c),DATA)
+        row["url"]=row["url"].replace("tt1234567","tt9999999")
+        with self.assertRaises(ProviderError):
+            p.download(c)
+        self.assertEqual(len(calls),1)
+
     @patch("subtitle_download.http.client.HTTPSConnection")
     def test_unapproved_urls_never_connect(self,conn):
         for url in ("http://dl.subdl.com/subtitle/a.zip","https://evil.invalid/subtitle/a.zip",

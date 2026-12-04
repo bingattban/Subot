@@ -42,11 +42,16 @@ def _target(url, host):
         params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
         if host != "sub.wyzie.io" and params:
             raise ValueError
-        if any(k not in {"tok", "format", "encoding"} or not v or len(v) > 4096 for k,v in params):
+        if any(k not in {"tok", "format", "encoding", "id"} or not v or len(v) > 4096 for k,v in params):
             raise ValueError
         if len({k for k,v in params}) != len(params):
             raise ValueError
-        return u.path, dict(params)
+        values = dict(params)
+        if "id" in values and not re.fullmatch(r"(?:tt[0-9]{7,20}|[1-9][0-9]{0,19})", values["id"]):
+            raise ValueError
+        if values.get("format", "srt").lower() != "srt":
+            raise ValueError
+        return u.path, values
     except (ValueError, TypeError):
         raise ProviderError("Unapproved subtitle download target") from None
 
@@ -69,6 +74,7 @@ def request_bytes(url, host, api_key=""):
     try:
         conn.request("GET", path + ("?" + urlencode(params) if params else ""), headers=headers)
         res = conn.getresponse()
+        logging.getLogger(__name__).info("Subtitle file %s HTTP %d", host, res.status)
         if res.status in (401, 403):
             raise ProviderAuthError("Download authorization failed")
         if res.status == 429:

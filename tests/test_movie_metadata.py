@@ -30,6 +30,7 @@ class TMDBTests(unittest.TestCase):
         self.assertEqual(len(m.choices),1)
         self.assertEqual(r.resolve(m).imdb_id,"tt1234567")
         self.assertEqual(self.calls[0][1]["primary_release_year"],2010)
+        self.assertEqual(self.calls[0][1]["include_adult"],"true")
         self.assertEqual(self.calls[1][0],"/3/movie/12")
 
     def test_original_title_match(self):

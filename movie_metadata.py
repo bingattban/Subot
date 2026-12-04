@@ -119,7 +119,7 @@ class TMDBResolver:
             raise ValueError("Invalid movie query")
         if query.year is not None and (type(query.year) is not int or not 1880 <= query.year <= 2099):
             raise ValueError("Invalid movie year")
-        params = {"query": query.title, "language": "en-US", "include_adult": "false"}
+        params = {"query": query.title, "language": "en-US", "include_adult": "true"}
         if query.year is not None:
             params["primary_release_year"] = query.year
         choices = {}

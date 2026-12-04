@@ -4,6 +4,7 @@ These adapters remain isolated from the running Telegram bot.
 """
 import http.client
 import json
+import logging
 import os
 import re
 import ssl
@@ -38,6 +39,7 @@ def request_json(host, path, params, headers):
     try:
         conn.request("GET", path + "?" + urlencode(params), headers=headers)
         res = conn.getresponse()
+        logging.getLogger(__name__).info("Subtitle API %s HTTP %d", host, res.status)
         if res.status in (401, 403):
             raise ProviderAuthError("Provider authorization failed")
         if res.status == 429:
@@ -107,7 +109,7 @@ def _rows(payload, keys):
 
 
 def _candidate(row, identity, subtitle_id):
-    raw = row.get("lang") or row.get("language")
+    raw = row.get("lang") or row.get("language") or row.get("language_code")
     if not normalize_language(raw) or not subtitle_id:
         return None
     release = row.get("release_name") or row.get("releaseInfo") or row.get("releaseName") or row.get("name") or ""
@@ -165,6 +167,9 @@ class SubdlProvider(_MetadataProvider):
     def _search_once(self, movie, params):
         data = self._request("/api/v1/subtitles", params, False)
         if not isinstance(data, dict) or data.get("status") is not True:
+            # The service can report a title miss as HTTP 200/status=false.
+            if isinstance(data, dict) and data.get("status") is False and data.get("error") == "can\'t find movie or tv":
+                return [], False
             raise ProviderError("Subdl rejected search")
         results, rows = data.get("results"), data.get("subtitles")
         if not isinstance(results, list) or not isinstance(rows, list):
@@ -182,7 +187,12 @@ class SubdlProvider(_MetadataProvider):
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            if row.get("sd_id") is not None and _id(row["sd_id"]) != first_id:
+            # sd_id on a subtitle row identifies that subtitle, not its movie.
+            # The documented title ID field is subdl_id; the response already
+            # associates the subtitle array with the verified first result.
+            if row.get("subdl_id") is not None and _id(row["subdl_id"]) != first_id:
+                continue
+            if any(row.get(k) not in (None, "", 0, "0") for k in ("season", "episode", "episode_from", "episode_end")) or row.get("full_season") is True:
                 continue
             # Never retain arbitrary download URLs or credentials.
             path = row.get("url")
@@ -418,7 +428,10 @@ class WyzieProvider(_MetadataProvider):
             raise ProviderError("Ambiguous Wyzie download")
         url = urls.pop()
         from subtitle_download import _target
-        path, _ = _target(url, self.host)
+        path, params = _target(url, self.host)
+        allowed_ids = {str(x) for x in (candidate.movie.tmdb_id, candidate.movie.imdb_id) if x is not None}
+        if "id" in params and params["id"] not in allowed_ids:
+            raise ProviderError("Wyzie movie identity mismatch")
         if path.rsplit("/", 1)[-1] != candidate.subtitle_id.split(":", 1)[-1]:
             raise ProviderError("Wyzie download identity mismatch")
         return self._download(candidate, url, self.host, self._key)
