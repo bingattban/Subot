@@ -64,15 +64,23 @@ class RoutingTests(TestCase):
         self.assertEqual(self.batch([EN,EN]),[AR,AR])
         self.s.opus.translate_batch.assert_called_once_with([EN])
         self.s.nllb.translate_batch.assert_not_called()
-        self.s.translation_memory.set.assert_called_once_with("en","ar",EN,AR)
+        self.s.translation_memory.set_many.assert_called_once_with("en","ar",[(EN,AR)])
         self.assertFalse(self.s._opus_fallback)
+
+    def test_two_valid_cues_saved_in_one_batch(self):
+        second="We will return tomorrow."
+        translated="سنعود غداً."
+        self.s.opus.translate_batch.return_value=[AR,translated]
+        self.assertEqual(self.batch([EN,second,EN]),[AR,translated,AR])
+        self.s.translation_memory.set_many.assert_called_once_with("en","ar",[(EN,AR),(second,translated)])
+        self.s.translation_memory.set.assert_not_called()
 
     def test_opus_echo_falls_back_to_nllb_without_primary_cache(self):
         self.s.opus.translate_batch.return_value=[EN]
         self.assertEqual(self.batch([EN]),[AR])
         self.s.nllb.translate_batch.assert_called_once_with([EN],"en")
         self.s._translate_argos.assert_not_called()
-        self.s.translation_memory.set.assert_not_called()
+        self.s.translation_memory.set_many.assert_not_called()
         self.assertTrue(self.s._opus_fallback)
 
     def test_both_neural_echoes_fall_back_to_argos(self):
@@ -80,14 +88,14 @@ class RoutingTests(TestCase):
         self.s.nllb.translate_batch.return_value=[EN]
         self.assertEqual(self.batch([EN]),[AR])
         self.s._translate_argos.assert_called_once_with(EN,"en")
-        self.s.translation_memory.set.assert_not_called()
+        self.s.translation_memory.set_many.assert_not_called()
         self.assertTrue(self.s._opus_fallback)
 
     def test_nllb_primary_nonenglish(self):
         self.assertEqual(self.batch([FR],"fr"),[AR])
         self.s.opus.translate_batch.assert_not_called()
         self.s.nllb.translate_batch.assert_called_once_with([FR],"fr")
-        self.s.translation_memory.set.assert_called_once_with("fr","ar",FR,AR)
+        self.s.translation_memory.set_many.assert_called_once_with("fr","ar",[(FR,AR)])
 
     def test_invalid_final_result_never_cached(self):
         self.s.opus.translate_batch.return_value=[None]
@@ -95,18 +103,18 @@ class RoutingTests(TestCase):
         self.s._translate_argos.return_value=EN
         with self.assertRaises(RuntimeError):
             self.batch([EN])
-        self.s.translation_memory.set.assert_not_called()
+        self.s.translation_memory.set_many.assert_not_called()
 
     def test_argos_no_neural_route_still_cached(self):
         self.s.opus.revision=self.s.nllb.revision="off"
         self.assertEqual(self.batch([EN]),[AR])
-        self.s.translation_memory.set.assert_called_once_with("en","ar",EN,AR)
+        self.s.translation_memory.set_many.assert_called_once_with("en","ar",[(EN,AR)])
 
     def test_trusted_lookup_preserved_without_models(self):
         self.s._lookup_translation.return_value="Approved phrase"
         self.assertEqual(self.batch([EN]),["Approved phrase"])
         self.s.opus.translate_batch.assert_not_called()
-        self.s.translation_memory.set.assert_not_called()
+        self.s.translation_memory.set_many.assert_not_called()
 
     def test_invalid_memory_and_corpus_ignored(self):
         self.s.personal_glossary.lookup.return_value=None

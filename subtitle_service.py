@@ -802,6 +802,7 @@ class SubtitleService:
                         if usable_translation(pending[i], value, source):
                             outputs[i] = value
                             _used_source("NLLB-200")
+            cache_entries = []
             for i, (text, translated) in enumerate(zip(pending, outputs)):
                 fallback = (uses_opus and i in secondary) or (uses_nllb and not translated)
                 if fallback:
@@ -812,8 +813,10 @@ class SubtitleService:
                 if not usable_translation(text, translated, source):
                     raise RuntimeError("لم تتوفر ترجمة صالحة للمقطع")
                 if not fallback:
-                    self.translation_memory.set(source, "ar", text, translated)
+                    cache_entries.append((text, translated))
                 results[text] = translated
+            if cache_entries:
+                self.translation_memory.set_many(source, "ar", cache_entries)
         return [results[t] for t in normalized]
 
     def _translate_text_fast(self, text, source_lang):
@@ -1390,9 +1393,14 @@ class SubtitleService:
 
     def _translate_subtitle_content(self, srt_content, source_lang, progress_callback=None):
         token = _TRANSLATION_SOURCES.set(set())
+        started = time.monotonic()
+        success = False
         try:
-            return self._translate_subtitle_content_impl(srt_content, source_lang, progress_callback)
+            result = self._translate_subtitle_content_impl(srt_content, source_lang, progress_callback)
+            success = True
+            return result
         finally:
+            logger.info("Arabic translation finished: success=%s elapsed=%.2fs", success, time.monotonic()-started)
             _TRANSLATION_SOURCES.reset(token)
 
     def _translate_subtitle_content_impl(
