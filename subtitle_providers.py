@@ -210,15 +210,36 @@ class SubdlProvider(_MetadataProvider):
         else:
             params["imdb_id"] = movie.imdb_id
         candidates, partial = {}, False
-        # Separate top-language requests avoid a popular language consuming all
-        # 30 slots. The unfiltered request also discovers other languages.
-        # v1 has a documented result limit, not a reliable continuation cursor.
-        for language in (*LANGUAGE_PRIORITY, None):
+
+        def collect(languages):
             query = dict(params)
-            if language:
-                query["languages"] = language.upper()
+            if languages:
+                query["languages"] = languages
+            rows, capped = self._search_once(movie, query)
+            for item in rows:
+                key = (item.subtitle_id, normalize_language(item.language).code)
+                candidates.setdefault(key, item)
+            return capped
+
+        # Documented comma-separated filter: one priority-language request
+        # plus one unfiltered request in the common uncapped case. If the
+        # grouped result is full or fails, inspect each language separately.
+        # Never treat a capped response as proof that other languages are absent.
+        grouped = ",".join(code.upper() for code in LANGUAGE_PRIORITY)
+        try:
+            split = collect(grouped)
+            partial = split
+        except (ProviderRateLimitError, ProviderAuthError):
+            raise
+        except ProviderError:
+            split = True
+            partial = True
+        queries = [code.upper() for code in LANGUAGE_PRIORITY] if split else []
+        queries.append(None)
+        for languages in queries:
             try:
-                rows, capped = self._search_once(movie, query)
+                capped = collect(languages)
+                partial = partial or capped
             except (ProviderRateLimitError, ProviderAuthError):
                 if not candidates:
                     raise
@@ -226,11 +247,6 @@ class SubdlProvider(_MetadataProvider):
                 break
             except ProviderError:
                 partial = True
-                continue
-            partial = partial or capped
-            for item in rows:
-                key = (item.subtitle_id, normalize_language(item.language).code)
-                candidates.setdefault(key, item)
         return ProviderBatch(tuple(candidates.values()), partial)
 
 
