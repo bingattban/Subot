@@ -28,7 +28,7 @@ from nllb_engine import NllbEngine, LANGS
 from nllb_setup import NllbSetup, default_nllb_path
 from itertools import islice
 from video_duration import VideoDurationError, require_video_info, require_duration, check_audio_duration
-from subtitle_quality import timing_parts, context_groups
+from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
@@ -249,7 +249,7 @@ class SubtitleService:
         return hashlib.sha256(repr((
             "subot-v6" if self.nllb.revision == "off" else "subot-v9:" + self.nllb.revision, opus_revision, self.argos_version, self.model_revision,
             self.local_argos_revision, self.personal_glossary.revision,
-            self.glossary_revision, self.use_glossary, self.context_translation,
+            self.glossary_revision, self.use_glossary, self.context_translation, TRANSLATION_VALIDATION_REVISION,
         )).encode("utf-8")).hexdigest()
 
     def opus_status(self):
@@ -381,7 +381,7 @@ class SubtitleService:
     # ------------------------- Cache: 3 hours -------------------------
 
     def _cache_key(self, *parts: str) -> str:
-        raw = "||".join(str(x) for x in ("subot-v6" if self.nllb.revision == "off" else "subot-v9:" + self.nllb.revision, self.opus.revision, self.subtitle_corpus.revision, self.whisper_model_name, self.whisper_beam, self.context_translation, self.use_glossary, self.personal_glossary.revision, self.glossary_revision, self.hotwords, self.model_revision, self.local_argos_revision, self.argos_version, *parts))
+        raw = "||".join(str(x) for x in ("subot-v6" if self.nllb.revision == "off" else "subot-v9:" + self.nllb.revision, self.opus.revision, self.subtitle_corpus.revision, self.whisper_model_name, self.whisper_beam, self.context_translation, self.use_glossary, self.personal_glossary.revision, self.glossary_revision, self.hotwords, self.model_revision, self.local_argos_revision, self.argos_version, TRANSLATION_VALIDATION_REVISION, *parts))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _cache_valid(self, path: Path) -> bool:
@@ -745,7 +745,7 @@ class SubtitleService:
             return glossary_result
 
         corpus_result = self.subtitle_corpus.lookup(clean_text, source)
-        if corpus_result is not None:
+        if usable_translation(clean_text, corpus_result, source):
             _used_source("OpenSubtitles")
             return corpus_result
 
@@ -755,7 +755,7 @@ class SubtitleService:
             clean_text,
         )
 
-        if memory_result:
+        if usable_translation(clean_text, memory_result, source):
             _used_source("ذاكرة الترجمة")
             return memory_result
 
@@ -764,16 +764,10 @@ class SubtitleService:
     def _translate_argos(self, clean_text, source):
         translator = self._get_translation_object(source, "ar")
 
-        translated = str(
-            translator.translate(clean_text)
-        ).strip()
-
-        if not translated:
-            raise RuntimeError(
-                "محرك الترجمة أعاد نتيجة فارغة"
-            )
-
-        return translated
+        translated = translator.translate(clean_text)
+        if not usable_translation(clean_text, translated, source):
+            raise RuntimeError("محرك الترجمة لم يُنتج تعريباً صالحاً للمقطع")
+        return translated.strip()
 
     def _translate_batch_fast(self, texts, source_lang):
         source = self._normalize_lang(source_lang)
@@ -792,6 +786,9 @@ class SubtitleService:
             outputs = self.opus.translate_batch(pending) if uses_opus else [None] * len(pending)
             if len(outputs) != len(pending):
                 outputs = [None] * len(pending)
+            else:
+                outputs = [value if usable_translation(text, value, source) else None
+                           for text, value in zip(pending, outputs)]
             if uses_opus and any(outputs):
                 _used_source("OPUS-MT")
             # NLLB is primary for mapped non-English languages, and secondary
@@ -800,10 +797,10 @@ class SubtitleService:
             if uses_nllb and secondary:
                 alternatives = self.nllb.translate_batch([pending[i] for i in secondary], source)
                 if len(alternatives) == len(secondary):
-                    if any(alternatives):
-                        _used_source("NLLB-200")
                     for i, value in zip(secondary, alternatives):
-                        outputs[i] = value
+                        if usable_translation(pending[i], value, source):
+                            outputs[i] = value
+                            _used_source("NLLB-200")
             for i, (text, translated) in enumerate(zip(pending, outputs)):
                 fallback = (uses_opus and i in secondary) or (uses_nllb and not translated)
                 if fallback:
@@ -811,6 +808,8 @@ class SubtitleService:
                 if not translated:
                     translated = self._translate_argos(text, source)
                     _used_source("Argos")
+                if not usable_translation(text, translated, source):
+                    raise RuntimeError("لم تتوفر ترجمة صالحة للمقطع")
                 if not fallback:
                     self.translation_memory.set(source, "ar", text, translated)
                 results[text] = translated
