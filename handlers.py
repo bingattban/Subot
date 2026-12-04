@@ -371,11 +371,16 @@ async def _send_outputs(
     """إرسال ملفات SRT/VTT/TXT الناتجة مع التحقق من وجودها."""
     store = subtitle_service.resume_store
     saved = await _run_service(store.save_outputs, resume_key, output_files, safe_filename, caption_prefix)
-    if saved:
+    if resume_key:
+        # Once an outbox exists, do not bypass it on an I/O failure: doing
+        # so can resend already delivered files or lose delivery progress.
+        if not saved:
+            raise RuntimeError("Could not persist delivery outbox")
         snapshot = await _run_service(store.read_outputs, resume_key)
-        if snapshot is not None:
-            await _send_saved_outputs(update, resume_key, snapshot)
-            return
+        if snapshot is None:
+            raise RuntimeError("Could not verify delivery outbox")
+        await _send_saved_outputs(update, resume_key, snapshot)
+        return
     # Validate every output before sending any file, even without a durable outbox.
     for format_type in ("srt", "vtt", "txt"):
         filepath = output_files.get(format_type)
@@ -401,8 +406,12 @@ async def _send_saved_outputs(update, key, snapshot):
         with io.BytesIO(files[kind]) as file_obj:
             await update.message.reply_document(document=file_obj, filename=f"{filename}.{kind}",
                                                 caption=f"{caption} ({kind.upper()})")
-        await _run_service(subtitle_service.resume_store.mark_sent, key, kind)
-    await _run_service(subtitle_service.resume_store.finish, key)
+        if not await _run_service(subtitle_service.resume_store.mark_sent, key, kind):
+            # Telegram may have received this document, but the local
+            # acknowledgement failed. Stop rather than send more untracked files.
+            raise RuntimeError("Delivery acknowledgement unavailable")
+    if not await _run_service(subtitle_service.resume_store.finish_delivery, key):
+        raise RuntimeError("Could not finalize delivery outbox")
 
 
 def _resume_owner(update):
