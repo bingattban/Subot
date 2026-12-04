@@ -1,0 +1,215 @@
+"""Bounded download and original-language SRT validation for movie search only."""
+from dataclasses import dataclass
+import http.client
+import io
+import re
+import ssl
+import stat
+import unicodedata
+from urllib.parse import urlsplit, parse_qsl, urlencode
+import zipfile
+import zlib
+
+from providers import ProviderError, ProviderAuthError, ProviderRateLimitError, normalize_language
+
+MAX_DOWNLOAD = 8 * 1024 * 1024
+MAX_SRT = 2 * 1024 * 1024
+MAX_ZIP_TOTAL = 16 * 1024 * 1024
+MAX_MEMBERS = 64
+MAX_CUES = 30000
+_PATHS = {
+    "dl.subdl.com": re.compile(r"/subtitle/[A-Za-z0-9_-]{1,128}\.zip"),
+    "api.subsource.net": re.compile(r"/api/v1/subtitles/[A-Za-z0-9_-]{1,128}/download"),
+    "sub.wyzie.io": re.compile(r"/c/[A-Za-z0-9_-]{1,128}/id/[A-Za-z0-9_-]{1,128}"),
+}
+_TIMING = re.compile(r"(\d{2,3}):([0-5]\d):([0-5]\d)[,.](\d{3})\s+-->\s+(\d{2,3}):([0-5]\d):([0-5]\d)[,.](\d{3})(?:[ \t]+X1:\d+[ \t]+X2:\d+[ \t]+Y1:\d+[ \t]+Y2:\d+)?")
+_LEGACY = {"ar": "cp1256", "ru": "cp1251", "uk": "cp1251", "ja": "cp932",
+           "en": "cp1252", "fr": "cp1252", "de": "cp1252", "es": "cp1252",
+           "it": "cp1252", "pt": "cp1252", "pl": "cp1250", "cs": "cp1250",
+           "tr": "cp1254", "he": "cp1255", "el": "cp1253", "ko": "cp949",
+           "th": "cp874", "vi": "cp1258"}
+
+
+def _target(url, host):
+    try:
+        if not isinstance(url, str) or len(url) > 8192 or any(ord(c) < 33 or ord(c) == 127 for c in url) or "\\" in url:
+            raise ValueError
+        u = urlsplit(url)
+        if host not in _PATHS or u.scheme != "https" or u.netloc != host or u.fragment or not _PATHS[host].fullmatch(u.path):
+            raise ValueError
+        params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+        if host != "sub.wyzie.io" and params:
+            raise ValueError
+        if any(k not in {"tok", "format", "encoding"} or not v or len(v) > 4096 for k,v in params):
+            raise ValueError
+        if len({k for k,v in params}) != len(params):
+            raise ValueError
+        return u.path, dict(params)
+    except (ValueError, TypeError):
+        raise ProviderError("Unapproved subtitle download target") from None
+
+
+def request_bytes(url, host, api_key=""):
+    """HTTPS only, no redirects, no compressed HTTP bodies or cross-host keys."""
+    path, params = _target(url, host)
+    headers = {"Accept": "application/zip, application/octet-stream, text/plain, application/x-subrip",
+               "Accept-Encoding": "identity"}
+    if host == "api.subsource.net":
+        if not api_key:
+            raise ProviderAuthError("Download credential missing")
+        headers["X-API-Key"] = api_key
+    elif host == "sub.wyzie.io":
+        if not api_key:
+            raise ProviderAuthError("Download credential missing")
+        params["key"] = api_key
+    # Subdl anonymous download: avoid paid authentication unless configured later.
+    conn = http.client.HTTPSConnection(host, timeout=10, context=ssl.create_default_context())
+    try:
+        conn.request("GET", path + ("?" + urlencode(params) if params else ""), headers=headers)
+        res = conn.getresponse()
+        if res.status in (401, 403):
+            raise ProviderAuthError("Download authorization failed")
+        if res.status == 429:
+            raise ProviderRateLimitError("Download rate limited")
+        if res.status != 200:
+            raise ProviderError("Download HTTP failure")
+        if (res.getheader("Content-Encoding") or "identity").lower() != "identity":
+            raise ProviderError("Unexpected HTTP content encoding")
+        length = res.getheader("Content-Length")
+        if length is not None and (not length.isascii() or not length.isdigit() or len(length) > 12 or int(length) > MAX_DOWNLOAD):
+            raise ProviderError("Download size invalid")
+        data = res.read(MAX_DOWNLOAD + 1)
+        if not data or len(data) > MAX_DOWNLOAD or (length is not None and len(data) != int(length)):
+            raise ProviderError("Download size invalid")
+        return data
+    except (OSError, ValueError, http.client.HTTPException):
+        raise ProviderError("Download transport failure") from None
+    finally:
+        conn.close()
+
+
+def _decode(data, language):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ["utf-16"]
+    elif data.startswith(b"\xef\xbb\xbf"):
+        encodings = ["utf-8-sig"]
+    else:
+        encodings = ["utf-8"]
+        if language in _LEGACY:
+            encodings.append(_LEGACY[language])
+    for encoding in encodings:
+        try:
+            text = data.decode(encoding, errors="strict")
+        except UnicodeError:
+            continue
+        if "\ufffd" not in text and not any(unicodedata.category(c) in {"Cc", "Cs"} and c not in "\r\n\t" for c in text):
+            return text
+    raise ProviderError("Unsupported or invalid subtitle encoding")
+
+
+def _ms(parts):
+    h,m,s,ms = map(int,parts)
+    return ((h*60+m)*60+s)*1000+ms
+
+
+def validate_srt(data, language):
+    """Validate every cue, preserve text/timing, normalize encoding only."""
+    if not isinstance(data, bytes) or not 0 < len(data) <= MAX_SRT:
+        raise ProviderError("Invalid subtitle size")
+    lang = normalize_language(language)
+    if lang is None:
+        raise ProviderError("Unknown subtitle language")
+    text = _decode(data, lang.code).replace("\r\n","\n").replace("\r","\n").strip()
+    if not text or re.search(r"(?i)<\s*(?:!doctype|html|script|iframe|body|head|svg)\b",text):
+        raise ProviderError("Invalid subtitle content")
+    blocks = re.split(r"\n[ \t]*\n+", text)
+    if len(blocks) > MAX_CUES:
+        raise ProviderError("Too many subtitle cues")
+    previous = -1
+    for block in blocks:
+        lines = block.split("\n")
+        if len(lines) < 3 or not re.fullmatch(r"[0-9]{1,9}", lines[0].strip()):
+            raise ProviderError("Invalid subtitle cue")
+        timing = _TIMING.fullmatch(lines[1].strip())
+        if not timing:
+            raise ProviderError("Invalid subtitle timing")
+        start,end = _ms(timing.groups()[:4]),_ms(timing.groups()[4:])
+        if end <= start or start < previous or not any(line.strip() for line in lines[2:]):
+            raise ProviderError("Invalid subtitle cue order or duration")
+        previous = start
+    output = (text + "\n").encode("utf-8")
+    if len(output) > MAX_SRT:
+        raise ProviderError("Decoded subtitle too large")
+    return output
+
+
+def validate_payload(data, language):
+    """Read ZIP members in memory; never extract to disk or guess among versions."""
+    if not isinstance(data, bytes) or not 0 < len(data) <= MAX_DOWNLOAD:
+        raise ProviderError("Invalid download size")
+    if not data.startswith(b"PK"):
+        return validate_srt(data, language)
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = archive.infolist()
+            if len(members) > MAX_MEMBERS or sum(m.file_size for m in members) > MAX_ZIP_TOTAL:
+                raise ProviderError("Archive limits exceeded")
+            output = set()
+            for m in members:
+                name = m.filename.replace("\\","/")
+                if (name.startswith("/") or re.match(r"^[A-Za-z]:",name)
+                        or ".." in name.split("/") or stat.S_ISLNK(m.external_attr >> 16)
+                        or m.flag_bits & 1):
+                    raise ProviderError("Unsafe archive member")
+                if m.is_dir() or not name.lower().endswith(".srt"):
+                    continue
+                if m.file_size > MAX_SRT or m.file_size > max(1,m.compress_size)*200:
+                    raise ProviderError("Archive expansion limit exceeded")
+                with archive.open(m) as stream:
+                    content = stream.read(MAX_SRT+1)
+                try:
+                    output.add(validate_srt(content, language))
+                except ProviderError:
+                    continue
+                if len(output) > 1:
+                    raise ProviderError("Ambiguous subtitle archive")
+            if len(output) != 1:
+                raise ProviderError("No valid SRT in archive")
+            return output.pop()
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, EOFError, ValueError, zlib.error) as exc:
+        if isinstance(exc, ProviderError):
+            raise
+        raise ProviderError("Invalid subtitle archive") from None
+
+
+@dataclass(frozen=True)
+class DownloadOutcome:
+    selected: object
+    data: bytes
+    failed: int
+    incomplete: bool
+
+
+def download_best(outcome, max_attempts=12):
+    """Try already globally ranked candidates; never translate or reorder them."""
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 50:
+        raise ValueError("Invalid download attempt limit")
+    failed = 0
+    unavailable = set()
+    for ranked in outcome.candidates:
+        if ranked.provider.key in unavailable:
+            continue
+        if failed >= max_attempts:
+            break
+        try:
+            data = ranked.provider.download(ranked.candidate)
+            data = validate_srt(data, ranked.language.code)
+        except (ProviderAuthError, ProviderRateLimitError):
+            unavailable.add(ranked.provider.key)
+            failed += 1
+            continue
+        except ProviderError:
+            failed += 1
+            continue
+        return DownloadOutcome(ranked, data, failed, outcome.incomplete or failed > 0)
+    raise ProviderError("No validated subtitle downloaded within attempt limit")

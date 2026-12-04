@@ -1,7 +1,6 @@
-"""Metadata-only adapters for Subdl v1, SubSource v1 and Wyzie.
+"""Search and validated downloads for Subdl, SubSource and Wyzie.
 
-The download method is intentionally disabled until the secure subtitle
-validation stage. Never connect these adapters to Telegram before that stage.
+These adapters remain isolated from the running Telegram bot.
 """
 import http.client
 import json
@@ -9,7 +8,8 @@ import os
 import re
 import ssl
 import unicodedata
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from subtitle_download import request_bytes, validate_payload
 
 from providers import (
     LANGUAGE_PRIORITY, MovieIdentity, ProviderAuthError, ProviderBatch,
@@ -124,9 +124,10 @@ class _MetadataProvider(SubtitleProvider):
     env_key = ""
     host = ""
 
-    def __init__(self, api_key=None, transport=request_json):
+    def __init__(self, api_key=None, transport=request_json, download_transport=request_bytes):
         self._key = (os.environ.get(self.env_key, "") if api_key is None else api_key).strip()
         self._transport = transport
+        self._download_transport = download_transport
 
     def configured(self):
         return bool(self._key)
@@ -143,13 +144,23 @@ class _MetadataProvider(SubtitleProvider):
         return self._transport(self.host, path, params, headers)
 
     def download(self, candidate):
-        raise ProviderError("Secure download stage not enabled")
+        raise ProviderError("No download implementation")
+
+    def _download(self, candidate, url, host, key=""):
+        if not self.configured():
+            raise ProviderConfigError("Provider not configured")
+        return validate_payload(self._download_transport(url, host, key), candidate.language)
 
 
 class SubdlProvider(_MetadataProvider):
     key = "subdl"
     env_key = "SUBDL_API_KEY"
     host = "api.subdl.com"
+
+    def download(self, candidate):
+        if not isinstance(candidate, SubtitleCandidate) or not _SUBDL_PATH.fullmatch(candidate.subtitle_id):
+            raise ProviderError("Invalid Subdl candidate")
+        return self._download(candidate, "https://dl.subdl.com" + candidate.subtitle_id, "dl.subdl.com")
 
     def _search_once(self, movie, params):
         data = self._request("/api/v1/subtitles", params, False)
@@ -217,6 +228,12 @@ class SubSourceProvider(_MetadataProvider):
     key = "subsource"
     env_key = "SUBSOURCE_API_KEY"
     host = "api.subsource.net"
+
+    def download(self, candidate):
+        if not isinstance(candidate, SubtitleCandidate) or not _id(candidate.subtitle_id):
+            raise ProviderError("Invalid SubSource candidate")
+        url = f"https://api.subsource.net/api/v1/subtitles/{candidate.subtitle_id}/download"
+        return self._download(candidate, url, self.host, self._key)
 
     def search(self, movie):
         params = {"searchType": "imdb", "imdb": movie.imdb_id} if movie.imdb_id else {
@@ -300,12 +317,12 @@ class WyzieProvider(_MetadataProvider):
     env_key = "WYZIE_API_KEY"
     host = "sub.wyzie.io"
 
-    def __init__(self, api_key=None, transport=request_json, all_sources=None):
-        super().__init__(api_key, transport)
+    def __init__(self, api_key=None, transport=request_json, all_sources=None, download_transport=request_bytes):
+        super().__init__(api_key, transport, download_transport)
         self._all_sources = (os.environ.get("WYZIE_ALL_SOURCES", "0") == "1"
                              if all_sources is None else all_sources is True)
 
-    def search(self, movie):
+    def _fetch_rows(self, movie):
         if not self.configured():
             raise ProviderConfigError("Provider not configured")
         params = {"id": movie.imdb_id or str(movie.tmdb_id),
@@ -317,6 +334,12 @@ class WyzieProvider(_MetadataProvider):
         rows = self._transport(self.host, "/search", params, {"Accept": "application/json"})
         if not isinstance(rows, list):
             raise ProviderError("Invalid Wyzie response")
+        return rows
+
+    def search(self, movie):
+        return self._parse_rows(movie, self._fetch_rows(movie))
+
+    def _parse_rows(self, movie, rows):
         candidates = {}
         partial = False
         for row in rows:
@@ -372,6 +395,33 @@ class WyzieProvider(_MetadataProvider):
                 raise ProviderError("Conflicting Wyzie subtitle identity")
             candidates.setdefault(key, candidate)
         return ProviderBatch(tuple(candidates.values()), partial)
+
+
+    def download(self, candidate):
+        if not isinstance(candidate, SubtitleCandidate) or not candidate.upstream_source:
+            raise ProviderError("Invalid Wyzie candidate")
+        # Re-query rather than persisting a signed URL in a candidate/cache.
+        rows = self._fetch_rows(candidate.movie)
+        validated = self._parse_rows(candidate.movie, rows)
+        if candidate not in validated.candidates:
+            raise ProviderError("Wyzie candidate no longer verified")
+        urls = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            one = self._parse_rows(candidate.movie, [row])
+            if candidate in one.candidates:
+                url = row.get("url")
+                if isinstance(url, str):
+                    urls.add(url)
+        if len(urls) != 1:
+            raise ProviderError("Ambiguous Wyzie download")
+        url = urls.pop()
+        from subtitle_download import _target
+        path, _ = _target(url, self.host)
+        if path.rsplit("/", 1)[-1] != candidate.subtitle_id.split(":", 1)[-1]:
+            raise ProviderError("Wyzie download identity mismatch")
+        return self._download(candidate, url, self.host, self._key)
 
 
 def build_provider_registry():

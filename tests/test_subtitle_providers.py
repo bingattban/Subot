@@ -90,7 +90,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result.candidates[0].language.code,"ar")
         self.assertEqual(result.candidates[0].provider.key,"subsource")
 
-    def test_download_disabled_and_keys_optional(self):
+    def test_invalid_download_and_keys_optional(self):
         for cls in (SubdlProvider,SubSourceProvider):
             p=cls(api_key="")
             self.assertFalse(p.configured())
