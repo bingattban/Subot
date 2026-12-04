@@ -15,7 +15,9 @@ class SecretFormatter(logging.Formatter):
     def format(self, record):
         # Format first so traceback messages and %-arguments are covered too.
         message = super().format(record)
-        for key in ('BOT_TOKEN', 'SUBOT_HF_TOKEN', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN'):
+        for key in ('BOT_TOKEN', 'SUBOT_HF_TOKEN', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN',
+                    'TMDB_API_KEY', 'TMDB_ACCESS_TOKEN', 'SUBDL_API_KEY',
+                    'SUBSOURCE_API_KEY', 'WYZIE_API_KEY'):
             value = os.getenv(key, '').strip()
             if value:
                 message = message.replace(value, '[REDACTED]')

@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from tools.publish_space import MANAGED, PRIVATE, blob_id, load_sources, plan_changes, run
+from tools.publish_space import MANAGED, PRIVATE, NEW_SEARCH_FILES, blob_id, load_sources, plan_changes, run
 
 class PublisherTests(unittest.TestCase):
     def setUp(self):
@@ -30,6 +30,20 @@ class PublisherTests(unittest.TestCase):
 
     def test_remote_managed_file_missing(self):
         del self.remote["app.py"]
+        with self.assertRaises(ValueError):
+            plan_changes(self.sources, self.remote)
+
+    def test_first_search_deployment_adds_only_reviewed_new_files(self):
+        for name in NEW_SEARCH_FILES:
+            del self.remote[name]
+        self.assertEqual(plan_changes(self.sources, self.remote), list(NEW_SEARCH_FILES))
+        api = self.fake_api()
+        self.assertEqual(run(api, dict, self.sources, True), ("PUBLISH_OK", len(NEW_SEARCH_FILES)))
+        self.assertEqual([op["path_in_repo"] for op in api.calls[0]["operations"]], list(NEW_SEARCH_FILES))
+        self.assertEqual(api.remote[PRIVATE[0]], "private-blob")
+
+    def test_new_remote_file_with_invalid_blob_refused(self):
+        self.remote[NEW_SEARCH_FILES[0]] = None
         with self.assertRaises(ValueError):
             plan_changes(self.sources, self.remote)
 

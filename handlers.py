@@ -447,6 +447,10 @@ async def start_command(
         "لاستئناف آخر مهمة غير مكتملة: /resume"
     )
 
+    from movie_telegram import movie_search_enabled
+    if movie_search_enabled():
+        welcome_message += ("\n\nللبحث عن ترجمة جاهزة أرسل اسم الفيلم والسنة، مثال: Inception 2010."
+                            "\nتُرسل الترجمة بلغتها الأصلية وفق أولوية اللغات، دون تعريب آلي.")
     await update.message.reply_text(
         welcome_message
     )
@@ -490,6 +494,15 @@ async def handle_message(
         return
 
     url = (resume_url or update.message.text).strip()
+    if resume_url is None:
+        from movie_telegram import movie_search_enabled, movie_telegram
+        if movie_search_enabled():
+            from providers import extract_http_url
+            extracted = extract_http_url(url)
+            if not extracted:
+                await movie_telegram.handle(update, context)
+                return
+            url = extracted
 
     if not url:
         return

@@ -8,7 +8,11 @@ import sys
 REPO = "bingattban/Subot"
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ("personal_glossary.json", "translation_glossary.json")
-MANAGED = (
+NEW_SEARCH_FILES = (
+    "providers.py", "movie_metadata.py", "subtitle_providers.py", "subtitle_download.py",
+    "movie_search_cache.py", "movie_search_service.py", "movie_telegram.py",
+)
+LEGACY_MANAGED = (
     ".dockerignore", ".gitattributes", "Dockerfile", "README.md", "app.py",
     "config.py", "corpus_setup.py", "handlers.py", "job_status.py", "long_audio.py",
     "nllb_engine.py", "nllb_setup.py", "opensubtitles_memory.py", "opus_engine.py",
@@ -19,6 +23,7 @@ MANAGED = (
     "tools/prepare_nllb_model.py", "tools/prepare_opus_model.py",
     "translation_memory.py", "video_duration.py", "zero_gpu.py",
 )
+MANAGED = LEGACY_MANAGED + NEW_SEARCH_FILES
 
 def blob_id(data):
     return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
@@ -37,11 +42,11 @@ def plan_changes(sources, remote):
         raise ValueError("Unexpected source paths")
     if not set(PRIVATE).issubset(remote):
         raise ValueError("Private files not found; refusing to publish")
-    if not set(MANAGED).issubset(remote):
+    if not set(LEGACY_MANAGED).issubset(remote):
         raise ValueError("Managed remote files missing; review required")
-    if any(not remote[name] for name in PRIVATE + MANAGED):
+    if any(not remote[name] for name in PRIVATE + MANAGED if name in remote):
         raise ValueError("Remote blob identity missing")
-    return [name for name in MANAGED if blob_id(sources[name]) != remote[name]]
+    return [name for name in MANAGED if blob_id(sources[name]) != remote.get(name)]
 
 def run(api, operation_add, sources, apply=False):
     info = api.repo_info(REPO, repo_type="space", revision="main", files_metadata=True)
