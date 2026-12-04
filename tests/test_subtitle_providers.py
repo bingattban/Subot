@@ -182,3 +182,45 @@ class AdapterTests(unittest.TestCase):
         res.read.return_value=b'{"code":404,"message":"Unknown endpoint"}'
         with self.assertRaises(ProviderError):
             request_json("sub.wyzie.io","/search",{},{})
+
+    def test_subdl_canonicalizes_absolute_and_relative_download_paths(self):
+        rows=[{"language":"AR","lang":"Arabic","url":"https://dl.subdl.com/subtitle/123.zip"},
+              {"language":"EN","url":"subtitle/456.zip"}]
+        p=self.make(SubdlProvider,[dl(rows=rows),dl(rows=[])])
+        found=p.search(MOVIE)
+        self.assertEqual({x.subtitle_id for x in found.candidates},{"/subtitle/123.zip","/subtitle/456.zip"})
+        self.assertEqual({x.language for x in found.candidates},{"AR","EN"})
+
+    def test_subdl_movie_upload_default_episode_with_single_direct_srt(self):
+        row={"language":"AR","season":1,"episode":1,"episode_from":1,"episode_end":1,
+             "url":"/subtitle/123.zip","unpack_files":[{"language":"AR","format":"srt",
+             "name":"Example.2010.WEB-DL.srt","season":1,"episode":1,"file_n_id":"file123",
+             "url":"https://dl.subdl.com/subtitle/parent/file123"}]}
+        p=self.make(SubdlProvider,[dl(rows=[row]),dl(rows=[])])
+        self.assertEqual([x.subtitle_id for x in p.search(MOVIE).candidates],["/subtitle/parent/file123"])
+
+    def test_subdl_rejects_episode_markers_packs_and_conflicting_languages(self):
+        safe={"language":"AR","format":"srt","name":"Example.2010.srt","season":1,"episode":1,
+              "url":"/subtitle/parent/file123"}
+        base={"language":"AR","season":1,"episode":1,"url":"/subtitle/123.zip","unpack_files":[safe]}
+        rows=[dict(base,full_season=True),dict(base,episode_end=2),dict(base,ai_translated=True),
+              dict(base,unpack_files=[dict(safe,name="Example.S01E01.srt")]),
+              dict(base,unpack_files=[safe,dict(safe,url="/subtitle/parent/other")]),
+              {"lang":"English","language":"AR","url":"/subtitle/conflict.zip"}]
+        p=self.make(SubdlProvider,[dl(rows=rows),dl(rows=[])])
+        self.assertEqual(p.search(MOVIE).candidates,())
+
+    def test_subdl_untrusted_urls_never_accepted(self):
+        rows=[{"language":"AR","url":url} for url in (
+            "https://evil.invalid/subtitle/123.zip","https://dl.subdl.com.evil.invalid/subtitle/123.zip",
+            "https://dl.subdl.com/subtitle/123.zip?secret=x","/subtitle/../123.zip",
+            "http://dl.subdl.com/subtitle/123.zip")]
+        p=self.make(SubdlProvider,[dl(rows=rows),dl(rows=[])])
+        self.assertEqual(p.search(MOVIE).candidates,())
+
+    def test_subdl_inherits_known_parent_language_only_when_missing(self):
+        row={"language":"AR","url":"/subtitle/123.zip","unpack_files":[
+            {"format":"srt","url":"/subtitle/parent/file123"}]}
+        p=self.make(SubdlProvider,[dl(rows=[row]),dl(rows=[])])
+        found=p.search(MOVIE)
+        self.assertEqual([(x.language,x.subtitle_id) for x in found.candidates],[("AR","/subtitle/parent/file123")])
