@@ -284,7 +284,9 @@ class SubtitleService:
         """
         # Telegram allows only one active job; activate a new index between jobs,
         # never in the middle of a translation or cache write.
-        if self.subtitle_corpus.revision == "off" and self.corpus_setup.status()["state"] == "ready":
+        corpus_status = self.corpus_setup.status()
+        if (corpus_status["state"] == "ready"
+                and self.subtitle_corpus.revision != corpus_status.get("revision", "off")):
             candidate = SubtitleCorpus(self.corpus_setup.path)
             if candidate.revision != "off":
                 self.subtitle_corpus.close()

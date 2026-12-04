@@ -18,6 +18,7 @@ class SubtitleCorpus:
         self._db = None
         self.revision = 'off'
         self.hits = 0
+        self.entries = 0
         if not path:
             return
         try:
@@ -32,6 +33,7 @@ class SubtitleCorpus:
                 raise ValueError('unsupported corpus schema')
             if not self._db.execute('SELECT source_lang,source,target FROM phrases LIMIT 1').fetchone():
                 raise ValueError('empty corpus index')
+            self.entries = self._db.execute('SELECT COUNT(*) FROM phrases').fetchone()[0]
             self.revision = meta['revision']
         except (OSError, sqlite3.Error, ValueError):
             logger.warning('OpenSubtitles index unavailable; using normal translation')
@@ -59,3 +61,4 @@ class SubtitleCorpus:
                 self._db.close()
                 self._db = None
             self.revision = 'off'
+            self.entries = 0
