@@ -199,12 +199,26 @@ class DownloadOutcome:
 
 
 def download_best(outcome, max_attempts=12):
-    """Try already globally ranked candidates; never translate or reorder them."""
+    """Preserve language priority; alternate sources within each priority tier."""
     if type(max_attempts) is not int or not 1 <= max_attempts <= 50:
         raise ValueError("Invalid download attempt limit")
     failed = 0
     unavailable = set()
-    for ranked in outcome.candidates:
+    # Keep the first (best ranked) candidate in each tier, then rotate
+    # providers before retrying a source. Preserve each source's own order.
+    from collections import deque
+    from itertools import groupby
+    ordered = []
+    for _, tier in groupby(outcome.candidates, key=lambda row: row.language.priority):
+        queues = {}
+        for row in tier:
+            queues.setdefault(row.provider.key, deque()).append(row)
+        while queues:
+            for key in tuple(queues):
+                ordered.append(queues[key].popleft())
+                if not queues[key]:
+                    del queues[key]
+    for ranked in ordered:
         if ranked.provider.key in unavailable:
             continue
         if failed >= max_attempts:
