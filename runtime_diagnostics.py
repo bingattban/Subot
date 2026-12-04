@@ -113,6 +113,26 @@ def render_movie_search_configuration(env=None):
     return "\n".join(lines)
 
 
+def render_corpus_counts(service, status):
+    """Show verified active/on-disk counts separately from configured limits."""
+    def number(value):
+        return f"{value:,}" if type(value) is int and value >= 0 else "غير متاح"
+    corpus = getattr(service, 'subtitle_corpus', None)
+    active = getattr(corpus, 'entries', None)
+    lines = ["العبارات في الفهرس النشط فعلياً: " + number(active),
+             "العبارات في آخر فهرس محلي: " + number(status.get('entries')),
+             "الحد المستهدف للفهرس (ليس عدداً فعلياً): " + number(status.get('max_entries'))]
+    if status.get('state') in ('indexing', 'ready'):
+        lines.append("الصفوف المقروءة: " + number(status.get('scanned')))
+        lines.append("الصفوف المقبولة مبدئياً قبل التصويت: " + number(status.get('eligible')))
+    if status.get('upgrade_failed') is True:
+        lines.append("فشلت الترقية؛ تم الاحتفاظ بالفهرس السابق.")
+    if (status.get('state') == 'ready' and type(active) is int
+            and type(status.get('entries')) is int and status['entries'] > active):
+        lines.append("الفهرس الجديد جاهز؛ يُفعّل عند بدء مهمة الفيديو التالية.")
+    return lines
+
+
 def render_diagnostics(service, checks):
     """Expose fixed labels only; never URLs, filesystem paths, or raw errors."""
     states = {'ready': 'جاهز محليا', 'active': 'مهيأ للاستخدام', 'disabled': 'غير مفعل',
@@ -126,10 +146,14 @@ def render_diagnostics(service, checks):
             lines.append(labels[item['check']] + ': ' + ('ناجح' if item['status'] == 'pass' else 'فشل'))
     for label, getter in [('OpenSubtitles', service.corpus_setup.status), ('OPUS-MT', service.opus_status), ('NLLB-200', service.nllb_status)]:
         try:
-            state = states.get(getter().get('state'), 'غير معروف')
+            status = getter()
+            state = states.get(status.get('state'), 'غير معروف')
         except Exception:
+            status = {}
             state = 'تعذر الفحص'
         lines.append(f'{label}: {state}')
+        if label == 'OpenSubtitles':
+            lines.extend(render_corpus_counts(service, status))
     gpu = getattr(service, 'zero_gpu', None)
     gpu_state = {'ready': 'مهيأ تجريبيا', 'success': 'نجح آخر طلب', 'fallback': 'CPU بديل'}
     lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
