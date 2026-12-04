@@ -86,6 +86,25 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(p.search(MOVIE).candidates,())
         self.assertEqual(len(self.calls),1)
 
+    def test_subsource_imdb_scoped_title_year_without_echoed_id(self):
+        row={"movieId":9,"title":"Example","releaseYear":"2010"}
+        p=self.make(SubSourceProvider,[{"data":[row]},ss_subs()])
+        self.assertEqual(len(p.search(MOVIE).candidates),1)
+        self.assertEqual(self.calls[1][2]["limit"],100)
+
+    def test_subsource_idless_wrong_year_title_season_and_conflict(self):
+        for row in ({"title":"Other","releaseYear":2010},
+                    {"title":"Example","releaseYear":2011},
+                    {"title":"Example","releaseYear":2010,"seasonNumber":1},
+                    {"title":"Example","releaseYear":2010,"imdbId":"tt9999999"}):
+            with self.subTest(row=row):
+                p=self.make(SubSourceProvider,[{"data":[dict(row,movieId=9)]}])
+                self.assertEqual(p.search(MOVIE).candidates,())
+
+    def test_subsource_no_external_id_in_text_search_not_accepted(self):
+        p=self.make(SubSourceProvider,[{"data":[{"movieId":9,"title":"Example","releaseYear":2010}]}])
+        self.assertEqual(p.search(MovieIdentity("Example",2010,42)).candidates,())
+
     def test_subsource_pagination(self):
         page2=ss_subs("French",2)
         page2["data"][0]["subtitleId"]=16
