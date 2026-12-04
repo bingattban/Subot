@@ -15,6 +15,7 @@ import sys
 import tempfile
 import urllib.request
 import uuid
+import unicodedata
 import zipfile
 from contextlib import closing
 
@@ -75,10 +76,10 @@ def rows(archive, lang, max_rows):
                 yield x, y, identifier
 
 
-def candidate(x, y, identifier):
+def candidate(x, y, identifier, min_words=3):
     # Structural validation only; no topic or content moderation.
     source, target = normalize_source(x), y.strip()
-    if not (3 <= len(source.split()) and len(source) <= 500 and 1 <= len(target) <= 600):
+    if not (min_words <= len(source.split()) and len(source) <= 500 and 1 <= len(target) <= 600):
         return None
     if not ARABIC.search(target) or any(ord(c) < 32 for c in source + target):
         return None
@@ -93,7 +94,13 @@ def candidate(x, y, identifier):
     return source, target, str(int(a[1]))
 
 
-def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1, progress=None):
+def target_vote_key(target):
+    # Only canonical Unicode and whitespace equivalence. Preserve the original
+    # target text separately; no stemming, synonym matching or diacritic removal.
+    return ' '.join(unicodedata.normalize('NFC', target).split())
+
+
+def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1, progress=None, expanded=False):
     if max_rows < 0 or max_entries < 1 or min_films < 2 or not 80 <= min_agreement <= 100 or min_indexed < 1:
         raise ValueError('Invalid import limits')
     if not inputs or len({lang for lang, _ in inputs}) != len(inputs):
@@ -106,7 +113,7 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
         staging, result = Path(tmp)/'votes.sqlite3', Path(tmp)/'index.sqlite3'
         with closing(sqlite3.connect(staging)) as db, closing(sqlite3.connect(result)) as out:
             db.execute('PRAGMA temp_store=FILE')
-            db.execute('CREATE TABLE votes(source TEXT,target TEXT,film TEXT,PRIMARY KEY(source,target,film)) WITHOUT ROWID')
+            db.execute('CREATE TABLE votes(source TEXT,target_key TEXT,film TEXT,target TEXT,words INTEGER,PRIMARY KEY(source,target_key,film)) WITHOUT ROWID')
             out.execute('CREATE TABLE phrases(source_lang TEXT,source TEXT,target TEXT,films INTEGER,PRIMARY KEY(source_lang,source)) WITHOUT ROWID')
             out.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             for lang, archive in inputs:
@@ -121,46 +128,51 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                         scanned += 1
                         if guard and scanned % 5000 == 0:
                             guard()
-                        value = candidate(x,y,identifier)
+                        value = candidate(x,y,identifier,min_words=2 if expanded else 3)
                         if value is not None:
                             eligible += 1
-                            batch.append(value)
+                            source, target, film = value
+                            key = target_vote_key(target) if expanded else target
+                            batch.append((source,key,film,target,len(source.split())))
                         if progress and scanned % 50000 == 0:
                             progress(lang, scanned, eligible)
                         if len(batch) >= 5000:
-                            db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?)', batch)
+                            db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?,?,?)', batch)
                             batch.clear()
-                    db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?)', batch)
+                    db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?,?,?)', batch)
                 if progress:
                     progress(lang, scanned, eligible)
-                # One unambiguous vote per film. Conflicting films remain
-                # in the denominator and cannot vote for multiple targets.
-                # Exact text only, with a strong cross-film majority.
+                # One unambiguous vote per film; ambiguity stays in the denominator.
+                # The representative is an observed original target, not rewritten text.
+                # Prioritize the previous 5-film/90% threshold. Two-word phrases
+                # never qualify at the broader threshold.
                 query = '''WITH film_votes AS (
-                    SELECT source,film,MIN(target) AS target,COUNT(*) AS variants
+                    SELECT source,film,MIN(target_key) AS target_key,
+                           MIN(target) AS target,MAX(words) AS words,COUNT(*) AS variants
                     FROM votes GROUP BY source,film
                 ), totals AS (
                     SELECT source,COUNT(*) AS total FROM film_votes GROUP BY source
                 ), support AS (
-                    SELECT source,target,COUNT(*) AS films FROM film_votes
-                    WHERE variants=1 GROUP BY source,target
+                    SELECT source,target_key,MIN(target) AS target,MAX(words) AS words,COUNT(*) AS films
+                    FROM film_votes WHERE variants=1 GROUP BY source,target_key
                 )
                 SELECT support.source,support.target,support.films
                 FROM support JOIN totals USING(source)
-                WHERE films>=? AND films*100>=total*?
-                ORDER BY films DESC,support.source LIMIT ?'''
+                WHERE films>=CASE WHEN words=2 THEN MAX(5,?) ELSE ? END
+                  AND films*100>=total*CASE WHEN words=2 THEN MAX(90,?) ELSE ? END
+                ORDER BY (films>=5 AND films*100>=total*90) DESC,films DESC,support.source LIMIT ?'''
                 if guard:
                     guard()
                 with out:
                     out.executemany('INSERT INTO phrases VALUES (?,?,?,?)',
-                                    ((lang,*r) for r in db.execute(query,(min_films,min_agreement,max_entries))))
+                                    ((lang,*r) for r in db.execute(query,(min_films,min_films,min_agreement,min_agreement,max_entries))))
                 count = out.execute('SELECT count(*) FROM phrases WHERE source_lang=?',(lang,)).fetchone()[0]
                 stats[lang] = {'scanned':scanned,'eligible':eligible,'indexed':count,'source':BASE+pair_name(lang)+'.txt.zip'}
             total = sum(v['indexed'] for v in stats.values())
             if total < min_indexed:
                 raise ValueError('Insufficient supported pairs; existing index was not replaced')
             with out:
-                out.executemany('INSERT INTO metadata VALUES (?,?)', [('schema',SCHEMA),('revision',uuid.uuid4().hex),('statistics',json.dumps(stats)),('source','Helsinki-NLP/open_subtitles; OPUS v2018; https://www.opensubtitles.org/'),('min_films',str(min_films)),('min_agreement',str(min_agreement))])
+                out.executemany('INSERT INTO metadata VALUES (?,?)', [('schema',SCHEMA),('revision',uuid.uuid4().hex),('statistics',json.dumps(stats)),('source','Helsinki-NLP/open_subtitles; OPUS v2018; https://www.opensubtitles.org/'),('min_films',str(min_films)),('min_agreement',str(min_agreement)),('policy','expanded-v1' if expanded else 'strict')])
             if out.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise ValueError('Index integrity check failed')
         if guard:
@@ -179,10 +191,11 @@ def main():
     p.add_argument('--max-entries', type=int, default=100_000, help='Per language')
     p.add_argument('--min-films', type=int, default=3)
     p.add_argument('--min-agreement', type=int, default=100, help='Cross-film agreement percentage, 80–100')
+    p.add_argument('--expanded', action='store_true', help='Canonical target voting and strongly supported two-word phrases')
     a = p.parse_args()
     inputs = [tuple(s.split('=',1)) for s in a.archive]
     inputs += [(lang,download(lang,a.download_dir)) for lang in a.download]
-    print(json.dumps(build(inputs,a.output,a.max_rows,a.max_entries,a.min_films,min_agreement=a.min_agreement),ensure_ascii=False,indent=2))
+    print(json.dumps(build(inputs,a.output,a.max_rows,a.max_entries,a.min_films,min_agreement=a.min_agreement,expanded=a.expanded),ensure_ascii=False,indent=2))
 
 if __name__ == '__main__':
     main()
