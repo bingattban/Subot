@@ -52,7 +52,7 @@ class CorpusReportTests(TestCase):
         service=NS(subtitle_corpus=NS(entries=116))
         msg="\n".join(render_corpus_counts(service,{"state":"ready","entries":200,"max_entries":500000}))
         self.assertIn("النشط فعلياً: 116",msg)
-        self.assertIn("الفهرس المحلي: 200",msg)
+        self.assertIn("العبارات في آخر فهرس محلي: 200",msg)
         self.assertIn("مهمة الفيديو التالية",msg)
         msg="\n".join(render_corpus_counts(service,{"state":"ready","entries":116,"upgrade_failed":True}))
         self.assertIn("فشلت الترقية",msg)
