@@ -1725,24 +1725,33 @@ class SubtitleService:
         transcript_key = self._transcript_key(url, metadata, duration, batch_size, gpu=True) if use_gpu else cpu_key
         key = self._cache_key("whisper", url, transcript_key)
 
-        cached = self._get_cached_outputs(
-            key
-        )
-
-        if cached:
-            self._emit_progress(
-                progress_callback,
-                "cache",
-                100,
-                message="تم استخدام نتيجة الذكاء الاصطناعي من الكاش",
-            )
-            return cached
-
+        # Prefer completed output for the selected decoder, then its raw
+        # transcript. A compatible CPU result is also valid when GPU is
+        # configured: reuse it before downloading audio or leasing GPU again.
+        # Keys remain decoder-specific, including model/revision/beam/hotwords.
         audio_path = None
         whisper_fallback = False
 
         try:
-            raw_hit = self._read_transcript(transcript_key)
+            cached = self._get_cached_outputs(key)
+            raw_hit = None
+            if not cached:
+                raw_hit = self._read_transcript(transcript_key)
+            if not cached and not raw_hit and use_gpu and transcript_key != cpu_key:
+                cpu_output_key = self._cache_key("whisper", url, cpu_key)
+                cached = self._get_cached_outputs(cpu_output_key)
+                if not cached:
+                    raw_hit = self._read_transcript(cpu_key)
+                if cached or raw_hit:
+                    transcript_key, key = cpu_key, cpu_output_key
+            if cached:
+                self._emit_progress(
+                    progress_callback, "cache", 100,
+                    message="تم استخدام نتيجة الذكاء الاصطناعي من الكاش",
+                    engines=("نتيجة محفوظة",),
+                )
+                return cached
+
             if raw_hit:
                 srt_content, language = raw_hit
                 self._emit_progress(progress_callback, "transcribe", 100,
@@ -1777,6 +1786,13 @@ class SubtitleService:
                         transcript_key = cpu_key
                         key = self._cache_key("whisper", url, transcript_key)
                         # Never store CPU output using a GPU key.
+                        # Another request may have populated the CPU cache
+                        # after the initial check. Reuse full outputs first.
+                        cpu_outputs = self._get_cached_outputs(key)
+                        if cpu_outputs:
+                            self._emit_progress(progress_callback, "cache", 100,
+                                message="تم استرجاع نتيجة CPU السابقة", engines=("نتيجة محفوظة",))
+                            return cpu_outputs
                         cpu_hit = self._read_transcript(cpu_key)
                         if cpu_hit:
                             srt_content, language = cpu_hit
@@ -1851,9 +1867,8 @@ class SubtitleService:
             return outputs
 
         except Exception as e:
-            logger.error(
-                f"فشل توليد الترجمات الصوتية: {e}"
-            )
+            # No URLs, subtitle text or signed credentials in failure logs.
+            logger.error("فشل توليد الترجمات الصوتية (%s)", type(e).__name__)
             raise
 
         finally:
