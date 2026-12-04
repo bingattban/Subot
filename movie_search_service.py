@@ -1,6 +1,8 @@
 """Reusable movie-search service; no Telegram or translation-engine coupling."""
 from movie_metadata import TMDBResolver
-from providers import MovieIdentity, MovieQuery, ProviderError, extract_http_url
+from providers import MovieIdentity, MovieQuery, ProviderError, ProviderRegistry, extract_http_url
+from subtitle_download import validate_srt
+from time import monotonic
 from subtitle_download import download_best
 from subtitle_providers import build_provider_registry
 from movie_search_cache import BoundedCache
@@ -67,3 +69,60 @@ class MovieSearchService:
                 return 0,0
             return SUCCESS_TTL,len(result.data)+4096
         return self.cache.get_or_load(key,load,policy)
+
+    def probe_providers(self):
+        """Explicit live probe, independent of normal cache and global ranking.
+
+        Verify a fixed public test title. Never print response bodies, URLs,
+        credentials, subtitle text or exception messages. Download one file
+        per provider at most.
+        """
+        labels = {"ok": "ناجح", "partial": "نتائج جزئية",
+                  "no_valid_results": "لا نتائج مقبولة", "not_configured": "غير مهيأ",
+                  "auth_error": "فشل المصادقة", "rate_limited": "حد الطلبات",
+                  "provider_error": "خطأ في الخدمة أو الاستجابة",
+                  "internal_error": "خطأ داخلي"}
+        names = {"subdl": "Subdl", "subsource": "SubSource", "wyzie": "Wyzie"}
+        def reason(exc):
+            return labels.get(getattr(exc, "reason", ""), labels["internal_error"])
+        lines = ["فحص اتصال حقيقي — Inception (2010)"]
+        start = monotonic()
+        try:
+            matches = self.resolver.search(MovieQuery("Inception", 2010))
+            if not any(c.tmdb_id == 27205 for c in matches.choices):
+                raise ProviderError("Known fixture missing")
+            movie = self.resolver.resolve(matches, 27205)
+            if movie.tmdb_id != 27205 or movie.imdb_id != "tt1375666":
+                raise ProviderError("Known fixture identity mismatch")
+            lines.append(f"TMDB: ناجح ({monotonic()-start:.1f}s)")
+        except Exception as exc:
+            lines.append("TMDB: " + reason(exc))
+            # Test providers independently even if TMDB fails; fixed fixture
+            # only, never used as a fallback for arbitrary user queries.
+            movie = MovieIdentity("Inception",2010,27205,"tt1375666")
+            lines.append("استُخدمت هوية فيلم الاختبار الثابتة لفحص بقية المصادر.")
+        for provider in self.registry.providers:
+            if provider.key not in names:
+                continue
+            started = monotonic()
+            label = names[provider.key]
+            try:
+                if not provider.configured():
+                    lines.append(label + ": غير مهيأ")
+                    continue
+                outcome = ProviderRegistry([provider]).search(movie)
+                status = labels.get(outcome.notes[0][1], labels["internal_error"])
+                lines.append(f"{label}: {status} | نتائج مقبولة: {len(outcome.candidates)} | {monotonic()-started:.1f}s")
+                if not outcome.candidates:
+                    continue
+                ranked = outcome.candidates[0]
+                start_download = monotonic()
+                try:
+                    data = validate_srt(provider.download(ranked.candidate), ranked.language.code)
+                    lines.append(f"  تنزيل: ناجح | {ranked.language.code} | {len(data)} bytes | {monotonic()-start_download:.1f}s")
+                except Exception as exc:
+                    lines.append("  تنزيل: " + reason(exc))
+            except Exception as exc:
+                lines.append(label + ": " + reason(exc))
+        lines.append("فحص عينة واحدة لكل مصدر، وليس ضماناً لكل الأفلام. لم يُرسل محتوى الملفات أو المفاتيح.")
+        return "\n".join(lines)

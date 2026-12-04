@@ -253,8 +253,24 @@ class SubSourceProvider(_MetadataProvider):
             params["year"] = movie.year
         data = self._request("/api/v1/movies/search", params, True)
         matches = {}
-        for row in _rows(data, ("data", "results", "movies", "found")):
+        rows = _rows(data, ("data", "results", "movies", "found"))
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if any(row.get(k) not in (None, "", 0, "0") for k in ("season", "seasonNumber", "episode", "episodeNumber")):
+                continue
             identity = _identity(row, movie)
+            # Some IMDb-scoped search rows carry title/year/movieId but
+            # omit external IDs. Only accept an exact title AND year in
+            # that scope; never override a conflicting explicit ID.
+            explicit = ("tmdb_id", "tmdbId", "imdb_id", "imdbId", "imdb")
+            if (identity is None and movie.imdb_id and movie.year is not None
+                    and all(row.get(k) in (None, "") for k in explicit)
+                    and str(row.get("type", "movie")).casefold() in {"movie", "film"}
+                    and _number(row.get("releaseYear", row.get("year"))) == movie.year
+                    and any(_title_key(row.get(k)) == _title_key(movie.title)
+                            for k in ("title", "alternateTitle", "name"))):
+                identity = movie
             if identity is None:
                 continue
             movie_id = _id(row.get("movieId") or row.get("id") or row.get("_id"))
@@ -268,7 +284,7 @@ class SubSourceProvider(_MetadataProvider):
         output, seen = [], set()
         for page in range(1, MAX_PAGES + 1):
             try:
-                data = self._request("/api/v1/subtitles", {"movieId": movie_id, "page": page}, True)
+                data = self._request("/api/v1/subtitles", {"movieId": movie_id, "page": page, "limit": 100}, True)
                 rows = _rows(data, ("data", "subtitles", "results"))
             except ProviderError:
                 if not output:

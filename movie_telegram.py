@@ -46,6 +46,7 @@ class MovieTelegram:
         self._clock = clock
         self._pending = {}
         self._active = set()
+        self._last_probe = None
 
     @property
     def service(self):
@@ -87,6 +88,34 @@ class MovieTelegram:
         if isinstance(exc, ProviderError):
             logger.warning("Movie search failed: %s", type(exc).__name__)
         await message.reply_text(text)
+
+    async def test_providers(self, update, context):
+        """Owner-only, explicit live probe; also guarded if invoked directly."""
+        from runtime_safety import owner_id
+        message = update.message
+        owner = _owner(update)
+        try:
+            allowed = owner_id(os.getenv("BOT_OWNER_ID"))
+        except ValueError:
+            return
+        if message is None or owner is None or allowed is None or owner[1] != allowed:
+            return
+        if self._last_probe is not None and self._clock() - self._last_probe < 60:
+            await message.reply_text("يمكن إعادة فحص المصادر بعد 60 ثانية.")
+            return
+        if not self._acquire(owner):
+            await message.reply_text("يوجد بحث جارٍ. حاول لاحقاً.")
+            return
+        self._last_probe = self._clock()
+        try:
+            await message.reply_text("جاري فحص TMDB والمصادر باستخدام فيلم Inception (2010). قد يستهلك الفحص حصة من طلبات API والتنزيل.")
+            report = await asyncio.to_thread(self.service.probe_providers)
+            await message.reply_text(report, parse_mode=None)
+        except Exception as exc:
+            logger.warning("Provider probe failed: %s", type(exc).__name__)
+            await message.reply_text("تعذر إكمال فحص المصادر.")
+        finally:
+            self._active.discard(owner)
 
     async def handle(self, update, context):
         message = update.message
