@@ -100,6 +100,25 @@ class IntegrationTests(IsolatedAsyncioTestCase):
         await self.bot.choose(good,None)
         self.assertEqual(self.s.resolve_movie.call_count,1)
 
+    async def test_failed_choice_can_be_retried(self):
+        data=await self._selection()
+        original=self.s.find_subtitle.return_value
+        self.s.find_subtitle.side_effect=[ProviderError("secret"),original]
+        await self.bot.choose(self.callback(data),None)
+        self.now=200
+        good=self.callback(data)
+        await self.bot.choose(good,None)
+        good.message.reply_document.assert_awaited_once()
+        await self.bot.choose(self.callback(data),None)
+        self.assertEqual(self.s.find_subtitle.call_count,2)
+
+    async def test_empty_choice_allows_other_film(self):
+        data=await self._selection()
+        self.s.find_subtitle.return_value=None
+        await self.bot.choose(self.callback(data),None)
+        await self.bot.choose(self.callback(data.rsplit(":",1)[0]+":43"),None)
+        self.assertEqual(self.s.resolve_movie.call_args.args,(AMBIG,43))
+
     async def test_selection_expired(self):
         data=await self._selection()
         self.now=301

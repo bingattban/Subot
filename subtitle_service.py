@@ -1942,14 +1942,20 @@ class SubtitleService:
                 ),
                 "http_headers": COMMON_HEADERS,
                 "progress_hooks": [download_hook],
+                "concurrent_fragment_downloads": 4,
+                "socket_timeout": 20,
+                "skip_unavailable_fragments": False,
                 # PyAV in Faster-Whisper decodes the original media directly.
                 "outtmpl": str(folder / "audio.%(ext)s"),
             }
 
-            with yt_dlp.YoutubeDL(
-                opts
-            ) as ydl:
-                ydl.download([url])
+            started = time.monotonic()
+            logger.info("Audio download started")
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+            finally:
+                logger.info("Audio download attempt finished: %.2f seconds", time.monotonic()-started)
 
             files = [p for p in folder.glob("audio.*") if p.is_file()
                      and p.suffix not in (".part", ".ytdl", ".json", ".temp")
@@ -1965,9 +1971,7 @@ class SubtitleService:
             return None
 
         except Exception as e:
-            logger.error(
-                f"فشل تحميل الصوت: {e}"
-            )
+            logger.error("فشل تحميل الصوت (%s)", type(e).__name__)
 
             if folder:
                 shutil.rmtree(

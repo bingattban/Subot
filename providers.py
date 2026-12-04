@@ -9,6 +9,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import lru_cache
 import re
+import logging
+from time import monotonic
 from typing import Optional, Sequence
 import pycountry
 
@@ -241,6 +243,7 @@ class ProviderRegistry:
                 notes.append((provider.key, "not_configured"))
                 continue
             active += 1
+            started = monotonic()
             try:
                 found = provider.search(movie)
                 if isinstance(found, ProviderBatch):
@@ -251,6 +254,7 @@ class ProviderRegistry:
                     partial = False
             except ProviderError as exc:
                 notes.append((provider.key, exc.reason))
+                logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)", provider.key, type(exc).__name__, monotonic()-started)
                 incomplete = True
                 continue
             valid = 0
@@ -269,6 +273,7 @@ class ProviderRegistry:
                 ranked.append((score, RankedCandidate(provider, item, lang)))
                 valid += 1
             notes.append((provider.key, "partial" if partial else ("ok" if valid else "no_valid_results")))
+            logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs", provider.key, valid, partial, monotonic()-started)
         if not active:
             raise ProviderConfigError("No subtitle provider configured")
         ranked.sort(key=lambda row: row[0])
