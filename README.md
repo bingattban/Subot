@@ -23,6 +23,9 @@ pinned: false
 - واحد على الأقل من `SUBDL_API_KEY` و`SUBSOURCE_API_KEY` و`WYZIE_API_KEY`. فعّل الثلاثة لتوسيع تغطية البحث.
 - متغير `MOVIE_SEARCH_ENABLED=1` بعد نشر الملفات والتحقق من المفاتيح؛ القيمة الافتراضية 0 تحافظ على المسار السابق.
 - متغير اختياري `WYZIE_ALL_SOURCES=1`؛ قد يزيد استهلاك حصة الطلبات.
+- OpenSubtitles REST: الأسرار `OPENSUBTITLES_API_KEY` و`OPENSUBTITLES_USERNAME` و`OPENSUBTITLES_PASSWORD`. يُفعّل عند اكتمالها؛ `OPENSUBTITLES_ENABLED=0` يعطله مستقلاً عن القاعدة اللغوية.
+- Podnapisi: يعمل دون مفتاح عند تفعيل البحث؛ `PODNAPISI_ENABLED=0` يعطله. يبحث بالعنوان والسنة ويتحقق من نوع الفيلم. المصدر المرجعي: Subliminal (https://github.com/Diaoul/subliminal)، ووثائق OpenSubtitles (https://opensubtitles.stoplight.io/docs/opensubtitles-api).
+- المصدران الجديدان يحددان 3 صفحات لكل من بحث العربية والبحث العام؛ النتائج الناقصة لا تدخل الكاش طويل الأمد. لا تُرسل أسرار الحساب إلى روابط الملفات. حدود التنزيل وسياسة الأولوية السابقة باقية.
 
 الأمر /diagnostics متاح للمالك عند إعداد BOT_OWNER_ID. يعرض حالة تهيئة المفاتيح دون قيمها؛ لا يثبت صحة المصادقة أو الاتصال. /resume مخصص لمسار الروابط.
 

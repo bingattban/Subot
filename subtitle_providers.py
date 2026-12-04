@@ -12,6 +12,8 @@ import unicodedata
 from urllib.parse import urlencode, urlsplit
 from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail
 from collections import Counter
+from threading import Lock
+from time import monotonic
 
 from providers import (
     LANGUAGE_PRIORITY, MovieIdentity, ProviderAuthError, ProviderBatch,
@@ -28,6 +30,7 @@ API_ENDPOINTS = {
     ("api.subsource.net", "/api/v1/movies/search"),
     ("api.subsource.net", "/api/v1/subtitles"),
     ("sub.wyzie.io", "/search"),
+    ("www.podnapisi.net", "/subtitles/search/advanced"),
 }
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SUBDL_PATH = _PATHS["dl.subdl.com"]
@@ -517,11 +520,245 @@ class WyzieProvider(_MetadataProvider):
         return self._download(candidate, url, self.host, self._key)
 
 
-def build_provider_registry():
-    """Instantiate configured providers only when the new search path runs.
 
-    Future direct OpenSubtitles or Podnapisi adapters should implement
-    SubtitleProvider and be appended here after credentialed compatibility
-    and secure-download tests. No placeholder sends network requests.
-    """
-    return ProviderRegistry((SubdlProvider(), SubSourceProvider(), WyzieProvider()))
+# Direct subtitle search is independent of the local OPUS language corpus.
+_OS_HOSTS = {"api.opensubtitles.com", "vip-api.opensubtitles.com"}
+_OS_ENDPOINTS = {("POST", "/api/v1/login"), ("GET", "/api/v1/subtitles"),
+                 ("POST", "/api/v1/download")}
+
+def request_opensubtitles(host, method, path, params, headers, payload=None):
+    if host not in _OS_HOSTS or (method, path) not in _OS_ENDPOINTS:
+        raise ProviderError("Unapproved API endpoint")
+    conn = http.client.HTTPSConnection(host, timeout=15, context=ssl.create_default_context())
+    try:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        conn.request(method, path + ("?" + urlencode(params) if params else ""), body=body, headers=headers)
+        res = conn.getresponse()
+        logging.getLogger(__name__).info("Subtitle API %s HTTP %d", host, res.status)
+        if res.status in (401, 403):
+            raise ProviderAuthError("Provider authorization failed")
+        if res.status in (402, 406, 429):
+            raise ProviderRateLimitError("Provider rate limit")
+        if res.status != 200:
+            raise ProviderError("Provider HTTP failure")
+        raw = res.read(MAX_JSON + 1)
+        if len(raw) > MAX_JSON:
+            raise ProviderError("Provider response too large")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ProviderError("Unexpected provider response")
+        return data
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        raise ProviderError("Provider transport or JSON failure") from None
+    finally:
+        conn.close()
+
+
+class OpenSubtitlesProvider(SubtitleProvider):
+    key = "opensubtitles"
+
+    def __init__(self, api_key=None, username=None, password=None,
+                 transport=request_opensubtitles, download_transport=request_bytes):
+        self._key = (os.getenv("OPENSUBTITLES_API_KEY", "") if api_key is None else api_key).strip()
+        self._username = (os.getenv("OPENSUBTITLES_USERNAME", "") if username is None else username).strip()
+        self._password = os.getenv("OPENSUBTITLES_PASSWORD", "") if password is None else password
+        self._transport, self._download_transport = transport, download_transport
+        self._host, self._token, self._expires = "api.opensubtitles.com", "", 0
+        self._lock = Lock()
+        self._enabled = os.getenv("OPENSUBTITLES_ENABLED", "1") == "1"
+
+    def configured(self):
+        return self._enabled and bool(self._key and self._username and self._password)
+
+    def _headers(self):
+        return {"Api-Key": self._key, "User-Agent": "Subot v1.0",
+                "Accept": "application/json", "Content-Type": "application/json"}
+
+    def _login(self):
+        if not self.configured():
+            raise ProviderConfigError("Provider not configured")
+        with self._lock:
+            if self._token and monotonic() < self._expires:
+                return self._host, self._token
+            result = self._transport("api.opensubtitles.com", "POST", "/api/v1/login",
+                {}, self._headers(), {"username": self._username, "password": self._password})
+            token, host = result.get("token"), result.get("base_url", "api.opensubtitles.com")
+            if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]{1,8192}={0,2}", token)
+                    or not isinstance(host,str) or host not in _OS_HOSTS):
+                raise ProviderAuthError("Provider authorization failed")
+            self._host, self._token, self._expires = host, token, monotonic() + 12*3600
+            return host, token
+
+    def _request(self, method, path, params, payload=None):
+        for attempt in range(2):
+            host, token = self._login()
+            headers = self._headers()
+            headers["Authorization"] = "Bearer " + token
+            try:
+                return self._transport(host, method, path, params, headers, payload)
+            except ProviderAuthError:
+                with self._lock:
+                    if self._token == token:
+                        self._token, self._expires = "", 0
+                if attempt:
+                    raise
+
+    @staticmethod
+    def _candidate(movie, row):
+        a = row.get("attributes") if isinstance(row, dict) else None
+        if not isinstance(a, dict) or any(a.get(k) not in (None,False,0,"0") for k in ("machine_translated","ai_translated","foreign_parts_only")):
+            return []
+        f = a.get("feature_details")
+        if not isinstance(f, dict) or str(f.get("feature_type", "")).casefold() != "movie":
+            return []
+        if any(f.get(k) not in (None, "", 0, "0") for k in ("season_number","episode_number","parent_imdb_id","parent_tmdb_id")):
+            return []
+        imdb = f.get("imdb_id")
+        if imdb not in (None, ""):
+            if isinstance(imdb, str) and re.fullmatch(r"tt[0-9]{7,}", imdb):
+                pass
+            elif _number(imdb):
+                imdb = "tt" + str(_number(imdb)).zfill(7)
+            else:
+                return []
+        identity = _identity(dict(f, imdb_id=imdb, type="movie"), movie)
+        lang = normalize_language(a.get("language"))
+        files = a.get("files")
+        if identity is None or not lang or not isinstance(files, list):
+            return []
+        # A multi-disc subtitle is not a complete movie file. Do not guess.
+        if len(files) != 1 or not isinstance(files[0], dict):
+            return []
+        fid = _number(files[0].get("file_id"))
+        if not fid:
+            return []
+        release = a.get("release")
+        return [SubtitleCandidate(identity, lang.code, str(fid),
+                   " ".join(release.split())[:300] if isinstance(release,str) else "",
+                   _number(a.get("download_count")) or 0, a.get("hearing_impaired") in (True, 1, "1"))]
+
+    def search(self, movie):
+        base = {"type": "movie", "ai_translated": "exclude", "machine_translated": "exclude",
+                "order_by": "download_count", "order_direction": "desc"}
+        if movie.imdb_id:
+            base["imdb_id"] = int(movie.imdb_id[2:])
+        else:
+            base["tmdb_id"] = movie.tmdb_id
+        found, partial = {}, False
+        for language in ("ar", None):
+            for page in range(1, 4):
+                params = dict(base, page=page)
+                if language:
+                    params["languages"] = language
+                try:
+                    data = self._request("GET", "/api/v1/subtitles", params)
+                    rows = _rows(data, ("data",))
+                except ProviderError:
+                    if not found:
+                        raise
+                    return ProviderBatch(tuple(found.values()), True)
+                for row in rows:
+                    for item in self._candidate(movie, row):
+                        if item.subtitle_id in found and found[item.subtitle_id].language != item.language:
+                            raise ProviderError("Conflicting subtitle identity")
+                        found.setdefault(item.subtitle_id, item)
+                total = _number(data.get("total_pages"))
+                if total is None:
+                    partial = True
+                    break
+                if page >= total:
+                    break
+                if not rows or page == 3:
+                    partial = True
+                    break
+        return ProviderBatch(tuple(found.values()), partial)
+
+    def download(self, candidate):
+        if not isinstance(candidate, SubtitleCandidate) or not _number(candidate.subtitle_id):
+            raise ProviderError("Invalid subtitle candidate")
+        data = self._request("POST", "/api/v1/download", {}, {"file_id": int(candidate.subtitle_id)})
+        url = data.get("link")
+        if not isinstance(url, str):
+            raise ProviderError("Unapproved subtitle download target")
+        from subtitle_download import _target
+        _target(url, "www.opensubtitles.com")
+        return validate_payload(self._download_transport(url, "www.opensubtitles.com", ""), candidate.language)
+
+
+class PodnapisiProvider(SubtitleProvider):
+    key = "podnapisi"
+    host = "www.podnapisi.net"
+
+    def __init__(self, enabled=None, transport=request_json, download_transport=request_bytes):
+        self._enabled = (os.getenv("MOVIE_SEARCH_ENABLED", "0") == "1"
+                         and os.getenv("PODNAPISI_ENABLED", "1") == "1") if enabled is None else enabled is True
+        self._transport, self._download_transport = transport, download_transport
+
+    def configured(self):
+        return self._enabled
+
+    def search(self, movie):
+        if not self.configured():
+            raise ProviderConfigError("Provider not configured")
+        if not movie.year:
+            return ProviderBatch((), True)
+        found, partial = {}, False
+        for language in ("ar", None):
+            for page in range(1,4):
+                params = {"keywords": movie.title, "year": movie.year, "movie_type": "movie", "page": page}
+                if language:
+                    params["language"] = language
+                try:
+                    data = self._transport(self.host, "/subtitles/search/advanced", params,
+                       {"Accept":"application/json", "User-Agent":"Subot v1.0"})
+                    rows = _rows(data, ("data",))
+                except ProviderError:
+                    if not found:
+                        raise
+                    return ProviderBatch(tuple(found.values()), True)
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    f = row.get("movie")
+                    if not isinstance(f, dict) or f.get("type") != "movie" or _number(f.get("year")) != movie.year:
+                        continue
+                    if f.get("episode_info") not in (None, "", {}, []) or _title_key(f.get("title")) != _title_key(movie.title):
+                        continue
+                    explicit = ("imdb_id","imdbId","imdb","tmdb_id","tmdbId")
+                    if any(f.get(k) not in (None,"") for k in explicit):
+                        if _identity(f,movie) is None:
+                            continue
+                    pid, lang = _id(row.get("id")), normalize_language(row.get("language"))
+                    if not pid or not lang:
+                        continue
+                    flags = row.get("flags", [])
+                    if not isinstance(flags,list) or any(x in flags for x in ("machine_translated","ai_translated","foreign_only")):
+                        continue
+                    release = next((v for v in row.get("releases", []) if isinstance(v,str)), "") if isinstance(row.get("releases"),list) else ""
+                    item = SubtitleCandidate(movie, lang.code, pid, " ".join(release.split())[:300],
+                        _number(row.get("downloads")) or 0, "hearing_impaired" in flags)
+                    if pid in found and found[pid].language != item.language:
+                        raise ProviderError("Conflicting subtitle identity")
+                    found.setdefault(pid,item)
+                total = _number(data.get("all_pages")) if isinstance(data,dict) else None
+                if total is None:
+                    partial = True
+                    break
+                if page >= total:
+                    break
+                if not rows or page == 3:
+                    partial = True
+                    break
+        return ProviderBatch(tuple(found.values()), partial)
+
+    def download(self, candidate):
+        if not self.configured() or not isinstance(candidate, SubtitleCandidate) or not _id(candidate.subtitle_id):
+            raise ProviderError("Invalid subtitle candidate")
+        url = "https://www.podnapisi.net/subtitles/" + candidate.subtitle_id + "/download?container=zip"
+        return validate_payload(self._download_transport(url, self.host, ""), candidate.language)
+
+
+def build_provider_registry():
+    """Local constructors only; independent configured sources share global ranking."""
+    return ProviderRegistry((SubdlProvider(), SubSourceProvider(), WyzieProvider(),
+                             OpenSubtitlesProvider(), PodnapisiProvider()))

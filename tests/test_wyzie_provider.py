@@ -80,9 +80,9 @@ class WyzieTests(unittest.TestCase):
         with patch.dict(os.environ,{"SUBDL_API_KEY":"a","SUBSOURCE_API_KEY":"b",
                                    "WYZIE_API_KEY":"c","WYZIE_ALL_SOURCES":"1"},clear=True):
             r=build_provider_registry()
-            self.assertEqual([p.key for p in r.providers],["subdl","subsource","wyzie"])
-            self.assertTrue(all(p.configured() for p in r.providers))
-            self.assertTrue(r.providers[-1]._all_sources)
+            self.assertEqual([p.key for p in r.providers],["subdl","subsource","wyzie","opensubtitles","podnapisi"])
+            self.assertTrue(all(p.configured() for p in r.providers[:3]))
+            self.assertTrue(r.providers[2]._all_sources)
 
     def test_global_arabic_over_english_from_subdl(self):
         data={"status":True,"results":[{"tmdb_id":42,"type":"movie","year":2010}],

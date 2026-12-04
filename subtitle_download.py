@@ -10,7 +10,7 @@ import re
 import ssl
 import stat
 import unicodedata
-from urllib.parse import urlsplit, parse_qsl, urlencode
+from urllib.parse import urlsplit, parse_qsl, urlencode, unquote
 import zipfile
 import zlib
 
@@ -25,6 +25,8 @@ _PATHS = {
     "dl.subdl.com": re.compile(r"/subtitle/[A-Za-z0-9_-]{1,128}(?:\.zip|/[A-Za-z0-9_-]{1,128})"),
     "api.subsource.net": re.compile(r"/api/v1/subtitles/[A-Za-z0-9_-]{1,128}/download"),
     "sub.wyzie.io": re.compile(r"/c/[A-Za-z0-9_-]{1,128}/id/[A-Za-z0-9_-]{1,128}"),
+    "www.podnapisi.net": re.compile(r"/subtitles/[A-Za-z0-9_-]{1,128}/download"),
+    "www.opensubtitles.com": re.compile(r"/download/[A-Fa-f0-9]{32,4096}/subfile/[^/]{1,1024}"),
 }
 _TIMING = re.compile(r"(\d{2,3}):([0-5]\d):([0-5]\d)[,.](\d{3})\s+-->\s+(\d{2,3}):([0-5]\d):([0-5]\d)[,.](\d{3})(?:[ \t]+X1:\d+[ \t]+X2:\d+[ \t]+Y1:\d+[ \t]+Y2:\d+)?")
 _LEGACY = {"ar": "cp1256", "ru": "cp1251", "uk": "cp1251", "ja": "cp932",
@@ -42,6 +44,14 @@ def _target(url, host):
         if host not in _PATHS or u.scheme != "https" or u.netloc != host or u.fragment or not _PATHS[host].fullmatch(u.path):
             raise ValueError
         params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+        if host == "www.podnapisi.net":
+            if params != [("container", "zip")]:
+                raise ValueError
+            return u.path, dict(params)
+        if host == "www.opensubtitles.com":
+            filename = unquote(u.path.rsplit("/", 1)[-1])
+            if params or filename in (".", "..") or any(c in filename for c in "/\\") or any(ord(c) < 32 or ord(c) == 127 for c in filename):
+                raise ValueError
         if host != "sub.wyzie.io" and params:
             raise ValueError
         if any(k not in {"tok", "format", "encoding", "id", "lang"} or not v or len(v) > 4096 for k,v in params):
@@ -76,6 +86,10 @@ def request_bytes(url, host, api_key=""):
         # query bytes and do not append the long-lived API key to a token link.
         if "tok" not in params:
             params["key"] = api_key
+    if host in ("www.opensubtitles.com", "www.podnapisi.net"):
+        if api_key:
+            raise ProviderError("Unapproved subtitle download target")
+        headers["User-Agent"] = "Subot v1.0"
     # Subdl anonymous download: avoid paid authentication unless configured later.
     conn = http.client.HTTPSConnection(host, timeout=30, context=ssl.create_default_context())
     try:
