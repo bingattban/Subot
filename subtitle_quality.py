@@ -1,5 +1,6 @@
 """Conservative subtitle validation and context grouping (no content filtering)."""
 import re
+import unicodedata
 from typing import Iterable
 
 STAMP = r'(\d{2,}):([0-5]\d):([0-5]\d),(\d{3})'
@@ -47,3 +48,41 @@ def context_groups(blocks: Iterable, enabled=True):
         current = (timing, text, start, end, 1)
     if current:
         yield current[0], current[1], current[4]
+
+
+# Invalidate older translated outputs and batch checkpoints, not raw ASR.
+TRANSLATION_VALIDATION_REVISION = "arabic-output-guard-v1"
+
+
+def usable_translation(source_text, translated, source_lang):
+    """Reject empty/invalid output and unmistakable long non-Arabic echoes.
+
+    This is a fallback gate, not language identification or linguistic editing.
+    Keep names, acronyms, numbers, short interjections, and mixed Arabic text.
+    Approved user glossaries remain authoritative in the caller.
+    """
+    if not isinstance(translated, str) or not translated.strip():
+        return False
+    if not isinstance(source_text, str) or not source_text.strip() or source_lang == "ar":
+        return True
+    if any(unicodedata.category(c) in {"Cc", "Cs"} and c not in "\t\r\n" for c in translated):
+        return False
+    def words(value):
+        # Ignore cosmetic punctuation/case/spacing, but retain word boundaries.
+        value = unicodedata.normalize("NFKC", value).casefold()
+        return "".join(c if c.isalnum() else " " for c in value).split()
+    original = words(source_text)
+    target = words(translated)
+    if not target:
+        # Punctuation-only cues are legitimate when the input is also nonverbal.
+        return not original
+    if original != target:
+        return True
+    letters = [c for word in target for c in word if c.isalpha()]
+    if any("ARABIC" in unicodedata.name(c, "") for c in letters):
+        return True
+    cjk = sum(any(script in unicodedata.name(c, "") for script in
+                  ("CJK", "HIRAGANA", "KATAKANA", "HANGUL")) for c in letters)
+    if cjk >= 8 or (len(target) >= 4 and len(letters) >= 16):
+        return False
+    return True
