@@ -118,8 +118,16 @@ class ResumeStore:
                 return False
         except (OSError,KeyError):
             return False
+        checksum = self._checksum(blobs)
         def action(db):
-            cur=db.execute('UPDATE jobs SET filename=?,caption=?,srt=?,vtt=?,txt=?,checksum=?,sent=0,touched=? WHERE key=?', (filename,caption,*blobs,self._checksum(blobs),time.time(),key))
+            row = db.execute('SELECT checksum,sent FROM jobs WHERE key=?',(key,)).fetchone()
+            if row is None:
+                return False
+            # An existing delivery must not be replaced or reset after sending.
+            # Matching bytes can safely retain the original outbox and mask.
+            if row[1]:
+                return row[0] == checksum
+            cur=db.execute('UPDATE jobs SET filename=?,caption=?,srt=?,vtt=?,txt=?,checksum=?,sent=0,touched=? WHERE key=?', (filename,caption,*blobs,checksum,time.time(),key))
             return cur.rowcount == 1
         return self._run(action,False)
 
@@ -130,14 +138,31 @@ class ResumeStore:
             row=db.execute('SELECT filename,caption,srt,vtt,txt,checksum,sent FROM jobs WHERE key=? AND touched>=?', (key,time.time()-self.ttl)).fetchone()
             if not row or not all(isinstance(b,bytes) and b for b in row[2:5]):
                 return None
-            if self._checksum(row[2:5]) != row[5] or not 0<=row[6]<=7:
+            if (self._checksum(row[2:5]) != row[5] or type(row[6]) is not int
+                    or not 0<=row[6]<=7 or not isinstance(row[0],str) or not row[0]
+                    or not isinstance(row[1],str)):
                 return None
             return row[0],row[1],dict(zip(FORMATS,row[2:5])),row[6]
         return self._run(action)
 
     def mark_sent(self,key,kind):
+        if not key or kind not in FORMATS:
+            return False
         bit=1<<FORMATS.index(kind)
-        self._run(lambda db: db.execute('UPDATE jobs SET sent=sent | ?,touched=? WHERE key=?',(bit,time.time(),key)))
+        def action(db):
+            cur = db.execute('UPDATE jobs SET sent=sent | ?,touched=? WHERE key=? AND checksum IS NOT NULL AND sent BETWEEN 0 AND 7',
+                             (bit,time.time(),key))
+            return cur.rowcount == 1
+        return self._run(action,False)
+
+    def finish_delivery(self,key):
+        """Only remove a durable outbox when all three sends were recorded."""
+        if not key:
+            return False
+        def action(db):
+            cur = db.execute('DELETE FROM jobs WHERE key=? AND sent=7 AND checksum IS NOT NULL',(key,))
+            return cur.rowcount == 1
+        return self._run(action,False)
 
     def finish(self,key):
         if key:

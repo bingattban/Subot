@@ -19,6 +19,13 @@ from video_duration import require_duration
 
 log = logging.getLogger(__name__)
 SCHEMA = 1
+MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
+
+
+def checkpoint_checksum(data):
+    payload = {key: value for key,value in data.items() if key != 'checksum'}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                   separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
 
 
 def audio_digest(path):
@@ -137,19 +144,31 @@ class LongAudio:
 
     def _read(self, path, start, length, expected):
         try:
-            data = json.loads(path.read_text(encoding='utf-8'))
+            with path.open('rb') as stream:
+                raw = stream.read(MAX_CHECKPOINT_BYTES + 1)
+            if len(raw) > MAX_CHECKPOINT_BYTES:
+                return None
+            data = json.loads(raw)
+            # Legacy checkpoints remain compatible; new ones carry a digest.
+            if isinstance(data, dict) and 'checksum' in data and data['checksum'] != checkpoint_checksum(data):
+                return None
             return self._validate(data, start, length, expected)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return None
 
     def _save(self, path, data):
         temp = None
         try:
+            data = dict(data, checksum=checkpoint_checksum(data))
+            encoded = json.dumps(data, ensure_ascii=False, allow_nan=False)
+            if len(encoded.encode('utf-8')) > MAX_CHECKPOINT_BYTES:
+                log.warning('Checkpoint too large; continuing without it')
+                return
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
                                              prefix='.chunk-', delete=False) as f:
                 temp = Path(f.name)
-                json.dump(data, f, ensure_ascii=False, allow_nan=False)
+                f.write(encoded)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp, path)
