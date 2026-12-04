@@ -162,3 +162,23 @@ class AdapterTests(unittest.TestCase):
             request_json("api.subdl.com","/api/v1/subtitles",{}, {})
         with self.assertRaises(ProviderError):
             request_json("evil.invalid","/api/v1/subtitles",{}, {})
+
+    def test_subdl_unpacked_direct_srt_and_verified_parent(self):
+        row={"language":"AR","url":"/subtitle/123.zip","unpack_files":[
+             {"language":"AR","format":"srt","url":"/subtitle/123/file1"},
+             {"language":"EN","format":"srt","url":"/subtitle/123/file2"},
+             {"language":"AR","format":"srt","url":"/subtitle/123/file3","episode":1}]}
+        p=self.make(SubdlProvider,[dl(rows=[row]),dl(rows=[])])
+        found=p.search(MOVIE)
+        self.assertEqual([x.subtitle_id for x in found.candidates],["/subtitle/123/file1"])
+        self.assertEqual(self.calls[0][2]["unpack"],1)
+
+    @patch("subtitle_providers.http.client.HTTPSConnection")
+    def test_wyzie_documented_empty_404_not_provider_failure(self,conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=404
+        res.read.return_value=b'{"code":404,"message":"No subtitles found"}'
+        self.assertEqual(request_json("sub.wyzie.io","/search",{},{}),[])
+        res.read.return_value=b'{"code":404,"message":"Unknown endpoint"}'
+        with self.assertRaises(ProviderError):
+            request_json("sub.wyzie.io","/search",{},{})

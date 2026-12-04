@@ -22,7 +22,7 @@ MAX_ZIP_TOTAL = 16 * 1024 * 1024
 MAX_MEMBERS = 64
 MAX_CUES = 30000
 _PATHS = {
-    "dl.subdl.com": re.compile(r"/subtitle/[A-Za-z0-9_-]{1,128}\.zip"),
+    "dl.subdl.com": re.compile(r"/subtitle/[A-Za-z0-9_-]{1,128}(?:\.zip|/[A-Za-z0-9_-]{1,128})"),
     "api.subsource.net": re.compile(r"/api/v1/subtitles/[A-Za-z0-9_-]{1,128}/download"),
     "sub.wyzie.io": re.compile(r"/c/[A-Za-z0-9_-]{1,128}/id/[A-Za-z0-9_-]{1,128}"),
 }
@@ -44,12 +44,14 @@ def _target(url, host):
         params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
         if host != "sub.wyzie.io" and params:
             raise ValueError
-        if any(k not in {"tok", "format", "encoding", "id"} or not v or len(v) > 4096 for k,v in params):
+        if any(k not in {"tok", "format", "encoding", "id", "lang"} or not v or len(v) > 4096 for k,v in params):
             raise ValueError
         if len({k for k,v in params}) != len(params):
             raise ValueError
         values = dict(params)
         if "id" in values and not re.fullmatch(r"(?:tt[0-9]{7,20}|[1-9][0-9]{0,19})", values["id"]):
+            raise ValueError
+        if "lang" in values and (not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}", values["lang"]) or not normalize_language(values["lang"])):
             raise ValueError
         if values.get("format", "srt").lower() != "srt":
             raise ValueError
@@ -70,16 +72,20 @@ def request_bytes(url, host, api_key=""):
     elif host == "sub.wyzie.io":
         if not api_key:
             raise ProviderAuthError("Download credential missing")
-        params["key"] = api_key
+        # Current signed links authorize their own file. Keep their original
+        # query bytes and do not append the long-lived API key to a token link.
+        if "tok" not in params:
+            params["key"] = api_key
     # Subdl anonymous download: avoid paid authentication unless configured later.
-    conn = http.client.HTTPSConnection(host, timeout=10, context=ssl.create_default_context())
+    conn = http.client.HTTPSConnection(host, timeout=30, context=ssl.create_default_context())
     try:
-        conn.request("GET", path + ("?" + urlencode(params) if params else ""), headers=headers)
+        query = urlsplit(url).query if host == "sub.wyzie.io" and "tok" in params else urlencode(params)
+        conn.request("GET", path + ("?" + query if query else ""), headers=headers)
         res = conn.getresponse()
         logging.getLogger(__name__).info("Subtitle file %s HTTP %d", host, res.status)
         if res.status in (401, 403):
             raise ProviderAuthError("Download authorization failed")
-        if res.status == 429:
+        if res.status in (402, 429):
             raise ProviderRateLimitError("Download rate limited")
         if res.status != 200:
             raise ProviderError("Download HTTP failure")
@@ -213,6 +219,46 @@ def _fair_candidates(candidates):
                     del queues[key]
 
 
+# Only fixed, locally defined messages may become diagnostic codes.
+# Never log a third-party exception body, URL, token or subtitle contents.
+_FAILURE_CODES = {
+    "Invalid Subdl candidate": "candidate",
+    "Invalid SubSource candidate": "candidate",
+    "Invalid Wyzie candidate": "candidate",
+    "Wyzie candidate no longer verified": "candidate_changed",
+    "Ambiguous Wyzie download": "ambiguous_link",
+    "Wyzie movie identity mismatch": "wrong_movie",
+    "Wyzie download identity mismatch": "wrong_subtitle",
+    "Wyzie download language mismatch": "wrong_language",
+    "Unapproved subtitle download target": "rejected_link",
+    "Download credential missing": "missing_credential",
+    "Download authorization failed": "auth",
+    "Download rate limited": "quota",
+    "Download HTTP failure": "http",
+    "Download transport failure": "transport",
+    "Unexpected HTTP content encoding": "http_encoding",
+    "Download size invalid": "size",
+    "Invalid download size": "size",
+    "Unsupported or invalid subtitle encoding": "subtitle_encoding",
+    "Unknown subtitle language": "language",
+    "Invalid subtitle size": "size",
+    "Invalid subtitle content": "content",
+    "Invalid subtitle cue": "cue",
+    "Invalid subtitle timing": "timing",
+    "Invalid subtitle cue order or duration": "cue_order",
+    "Too many subtitle cues": "cue_limit",
+    "Decoded subtitle too large": "size",
+    "Archive limits exceeded": "archive_limit",
+    "Unsafe archive member": "unsafe_archive",
+    "Archive expansion limit exceeded": "archive_limit",
+    "Ambiguous subtitle archive": "ambiguous_archive",
+    "No valid SRT in archive": "no_valid_srt",
+    "Invalid subtitle archive": "invalid_archive",
+}
+
+def safe_failure_detail(exc):
+    return _FAILURE_CODES.get(str(exc), "unspecified") if isinstance(exc, ProviderError) else "internal"
+
 def download_best(outcome, max_attempts=12):
     """Bound retries across sources without changing the global language order."""
 
@@ -238,12 +284,12 @@ def download_best(outcome, max_attempts=12):
             data = ranked.provider.download(ranked.candidate)
             data = validate_srt(data, ranked.language.code)
         except (ProviderAuthError, ProviderRateLimitError) as exc:
-            logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, monotonic()-started)
+            logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, safe_failure_detail(exc), monotonic()-started)
             unavailable.add(ranked.provider.key)
             failed += 1
             continue
         except ProviderError as exc:
-            logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, monotonic()-started)
+            logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, safe_failure_detail(exc), monotonic()-started)
             failed += 1
             continue
         logging.getLogger(__name__).info("Subtitle download %s language=%s succeeded (%.2fs)", ranked.provider.key, ranked.language.code, monotonic()-started)

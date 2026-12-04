@@ -155,3 +155,44 @@ class DownloadTests(unittest.TestCase):
         result=download_best(ProviderRegistry([a,b]).search(MOVIE))
         self.assertEqual(result.selected.language.code,"ar")
         b.download.assert_not_called()
+
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_wyzie_documented_lang_signed_link_real_transport(self,conn):
+        row={"id":"123","source":"charlie","language":"en","media":"Example","format":"srt","ai":False,
+             "url":"https://sub.wyzie.io/c/abc/id/123?format=srt&encoding=UTF-8&tok=synthetic%2Btoken&lang=en"}
+        res=conn.return_value.getresponse.return_value
+        res.status=200
+        res.getheader.return_value=None
+        res.read.return_value=DATA
+        p=WyzieProvider(api_key="secret",transport=lambda *a:[row])
+        candidate=p.search(MOVIE).candidates[0]
+        row["downloadCount"]=20
+        self.assertEqual(p.download(candidate),DATA)
+        request=conn.return_value.request.call_args.args[1]
+        self.assertEqual(request,"/c/abc/id/123?format=srt&encoding=UTF-8&tok=synthetic%2Btoken&lang=en")
+        row["url"]=row["url"].replace("lang=en","lang=ar")
+        with self.assertRaises(ProviderError):
+            p.download(candidate)
+        conn.return_value.request.assert_called_once()
+
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_subsource_search_to_real_transport_download(self,conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=200
+        res.getheader.return_value=None
+        res.read.return_value=archive([("movie.srt",DATA)])
+        def metadata(host,path,params,headers):
+            if path.endswith("movies/search"):
+                return {"data":[{"movieId":9,"imdbId":"tt1234567","releaseYear":2010}]}
+            return {"data":[{"subtitleId":15,"movieId":9,"language":"English"}],"pagination":{"totalPages":1}}
+        p=SubSourceProvider(api_key="secret",transport=metadata)
+        result=download_best(ProviderRegistry([p]).search(MOVIE))
+        self.assertEqual(result.data,DATA)
+        conn.return_value.request.assert_called_once()
+        self.assertEqual(conn.return_value.request.call_args.args[1],"/api/v1/subtitles/15/download")
+        self.assertEqual(conn.return_value.request.call_args.kwargs["headers"]["X-API-Key"],"secret")
+
+    def test_safe_detail_only_known_messages(self):
+        from subtitle_download import safe_failure_detail
+        self.assertEqual(safe_failure_detail(ProviderError("Unapproved subtitle download target")),"rejected_link")
+        self.assertEqual(safe_failure_detail(ProviderError("secret=private")),"unspecified")
