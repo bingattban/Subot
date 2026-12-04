@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import http.client
 import io
+from collections import Counter, deque
+from itertools import groupby
 import logging
 from time import monotonic
 import re
@@ -198,31 +200,39 @@ class DownloadOutcome:
     incomplete: bool
 
 
+def _fair_candidates(candidates):
+    """Round-robin sources within each language priority, preserve each queue."""
+    for _, group in groupby(candidates, key=lambda item: item.language.priority):
+        queues = {}
+        for item in group:
+            queues.setdefault(item.provider.key, deque()).append(item)
+        while queues:
+            for key in tuple(queues):
+                yield queues[key].popleft()
+                if not queues[key]:
+                    del queues[key]
+
+
 def download_best(outcome, max_attempts=12):
-    """Preserve language priority; alternate sources within each priority tier."""
+    """Bound retries across sources without changing the global language order."""
+
     if type(max_attempts) is not int or not 1 <= max_attempts <= 50:
         raise ValueError("Invalid download attempt limit")
     failed = 0
     unavailable = set()
-    # Keep the first (best ranked) candidate in each tier, then rotate
-    # providers before retrying a source. Preserve each source's own order.
-    from collections import deque
-    from itertools import groupby
-    ordered = []
-    for _, tier in groupby(outcome.candidates, key=lambda row: row.language.priority):
-        queues = {}
-        for row in tier:
-            queues.setdefault(row.provider.key, deque()).append(row)
-        while queues:
-            for key in tuple(queues):
-                ordered.append(queues[key].popleft())
-                if not queues[key]:
-                    del queues[key]
-    for ranked in ordered:
-        if ranked.provider.key in unavailable:
+    attempts = Counter()
+    source_count = len({item.provider.key for item in outcome.candidates})
+    # Share the budget among available sources; retain full budget when
+    # only one has candidates. Skipped higher-priority candidates make
+    # any lower-language fallback incomplete (failed > 0).
+    per_source = max(1, (max_attempts + max(1, source_count)-1)//max(1, source_count))
+    for ranked in _fair_candidates(outcome.candidates):
+        key = ranked.provider.key
+        if key in unavailable or attempts[key] >= per_source:
             continue
         if failed >= max_attempts:
             break
+        attempts[key] += 1
         started = monotonic()
         try:
             data = ranked.provider.download(ranked.candidate)

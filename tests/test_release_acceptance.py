@@ -79,7 +79,7 @@ class AcceptanceTests(IsolatedAsyncioTestCase):
         self.assertTrue(name.endswith("[ar].srt"))
         self.assertIn("wyzie / charlie",caption)
         self.assertEqual(self.ss_search.call_count,2)
-        self.assertEqual(self.dl_search.call_count,8)
+        self.assertEqual(self.dl_search.call_count,2)
         self.wy_download.assert_called_once()
         self.dl_download.assert_not_called()
         self.ss_download.assert_not_called()
@@ -114,7 +114,7 @@ class AcceptanceTests(IsolatedAsyncioTestCase):
         second=await self.search()
         self.assertEqual(first,second)
         self.assertEqual(self.meta.call_count,2)
-        self.assertEqual(self.dl_search.call_count,8)
+        self.assertEqual(self.dl_search.call_count,2)
         self.wy_download.assert_called_once()
 
     async def test_feature_off_never_calls_services(self):

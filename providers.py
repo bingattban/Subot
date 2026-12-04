@@ -234,47 +234,15 @@ class ProviderRegistry:
         if len(set(keys)) != len(keys):
             raise ValueError("Duplicate provider keys")
 
-    def search(self, movie: MovieIdentity) -> SearchOutcome:
+    @staticmethod
+    def _search_one(index, provider, movie):
+        started = monotonic()
         ranked = []
-        notes = []
-        incomplete = False
-        active = 0
-        # Submit only configured sources, with a bounded worker pool. Consume
-        # results in registry order so completion timing cannot change ranking.
-        configured = [provider for provider in self.providers if provider.configured()]
-        if not configured:
-            raise ProviderConfigError("No subtitle provider configured")
-        def fetch(provider):
-            started = monotonic()
-            try:
-                return provider.search(movie), None, monotonic()-started
-            except Exception as exc:
-                return (), exc, monotonic()-started
-        with ThreadPoolExecutor(max_workers=min(3, len(configured))) as pool:
-            futures = {provider.key: pool.submit(fetch, provider) for provider in configured}
-        for index, provider in enumerate(self.providers):
-            if provider.key not in futures:
-                notes.append((provider.key, "not_configured"))
-                continue
-            active += 1
-            found, error, elapsed = futures[provider.key].result()
-            try:
-                if error is not None:
-                    if isinstance(error, ProviderError):
-                        raise error
-                    raise ProviderError("Unexpected provider failure")
-                if isinstance(found, ProviderBatch):
-                    partial = found.incomplete
-                    incomplete = incomplete or partial
-                    found = found.candidates
-                else:
-                    partial = False
-            except ProviderError as exc:
-                notes.append((provider.key, exc.reason))
-                logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)", provider.key, type(exc).__name__, elapsed)
-                incomplete = True
-                continue
-            valid = 0
+        try:
+            found = provider.search(movie)
+            partial = isinstance(found, ProviderBatch) and found.incomplete
+            if isinstance(found, ProviderBatch):
+                found = found.candidates
             seen = set()
             for item in found:
                 if not isinstance(item, SubtitleCandidate) or not movie.matches(item.movie):
@@ -288,10 +256,44 @@ class ProviderRegistry:
                 score = (lang.priority, not exact_year, bool(item.hearing_impaired),
                          -max(0, downloads), index)
                 ranked.append((score, RankedCandidate(provider, item, lang)))
-                valid += 1
-            notes.append((provider.key, "partial" if partial else ("ok" if valid else "no_valid_results")))
-            logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs", provider.key, valid, partial, elapsed)
+        except ProviderError as exc:
+            logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
+                provider.key, type(exc).__name__, monotonic()-started)
+            return [], (provider.key, exc.reason), True
+        except Exception as exc:
+            # A defective adapter must not hide the results of other providers.
+            logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
+                provider.key, type(exc).__name__, monotonic()-started)
+            return [], (provider.key, "internal_error"), True
+        note = (provider.key, "partial" if partial else ("ok" if ranked else "no_valid_results"))
+        logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs",
+            provider.key, len(ranked), partial, monotonic()-started)
+        return ranked, note, partial
+
+    def search(self, movie: MovieIdentity) -> SearchOutcome:
+        active = [(i, p) for i,p in enumerate(self.providers) if p.configured()]
         if not active:
             raise ProviderConfigError("No subtitle provider configured")
+        # A bounded worker pool per query. Wait for every configured source
+        # before ranking; completion order must never decide the language.
+        results = {}
+        if len(active) == 1:
+            i,p = active[0]
+            results[i] = self._search_one(i,p,movie)
+        else:
+            with ThreadPoolExecutor(max_workers=min(3,len(active)),
+                                    thread_name_prefix="subtitle-search") as pool:
+                futures = {i:pool.submit(self._search_one,i,p,movie) for i,p in active}
+                results = {i:future.result() for i,future in futures.items()}
+        ranked, notes = [], []
+        incomplete = False
+        for i,p in enumerate(self.providers):
+            if i not in results:
+                notes.append((p.key,"not_configured"))
+                continue
+            items,note,partial = results[i]
+            ranked.extend(items)
+            notes.append(note)
+            incomplete = incomplete or partial
         ranked.sort(key=lambda row: row[0])
         return SearchOutcome(tuple(row[1] for row in ranked), tuple(notes), incomplete)

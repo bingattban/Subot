@@ -194,6 +194,6 @@ class SearchFoundationTests(unittest.TestCase):
         b = FakeProvider("second",[candidate("ar","b")])
         result = ProviderRegistry([a,b]).search(MOVIE)
         self.assertTrue(result.incomplete)
-        self.assertEqual(result.notes[0],("first","provider_error"))
+        self.assertEqual(result.notes[0],("first","internal_error"))
         self.assertEqual(result.candidates[0].provider.key,"second")
         self.assertNotIn("private payload",repr(result))

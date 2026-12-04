@@ -24,48 +24,65 @@ class AdapterTests(unittest.TestCase):
             return value
         return cls(api_key="synthetic",transport=transport)
 
-    def test_subdl_queries_separate_languages_and_unfiltered(self):
-        p=self.make(SubdlProvider,[dl("AR"),dl("EN")]+[dl(rows=[])]*5+[dl("EO")])
+    def test_subdl_grouped_languages_and_unfiltered(self):
+        rows=[{"lang":"AR","url":"/subtitle/ar.zip"},{"lang":"EN","url":"/subtitle/en.zip"}]
+        p=self.make(SubdlProvider,[dl(rows=rows),dl("EO")])
         batch=p.search(MOVIE)
-        self.assertEqual(len(self.calls),8)
-        self.assertEqual([c[2].get("languages") for c in self.calls],["AR","EN","FR","DE","ES","RU","JA",None])
+        self.assertEqual(len(self.calls),2)
+        self.assertEqual([c[2].get("languages") for c in self.calls],["AR,EN,FR,DE,ES,RU,JA",None])
         self.assertEqual({x.language for x in batch.candidates},{"AR","EN","EO"})
         self.assertFalse(batch.incomplete)
         self.assertTrue(all(c[2]["tmdb_id"]==42 and c[0]=="api.subdl.com" for c in self.calls))
 
     def test_subdl_wrong_first_movie_never_accepted(self):
-        p=self.make(SubdlProvider,[dl(ident=99)]*8)
+        p=self.make(SubdlProvider,[dl(ident=99)]*9)
         batch=p.search(MOVIE)
         self.assertEqual(batch.candidates,())
         self.assertTrue(batch.incomplete)
 
     def test_subdl_external_url_and_wrong_title_id_rejected(self):
         bad=[{"lang":"AR","url":"https://evil.invalid/x.zip"},{"lang":"AR","url":"/subtitle/a.zip","subdl_id":99}]
-        p=self.make(SubdlProvider,[dl(rows=bad)]*8)
+        p=self.make(SubdlProvider,[dl(rows=bad)]*2)
         self.assertEqual(p.search(MOVIE).candidates,())
 
     def test_subdl_subtitle_id_is_not_movie_id(self):
-        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","sd_id":99,"subdl_id":9}])]+[dl(rows=[])]*7)
+        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","sd_id":99,"subdl_id":9}])]+[dl(rows=[])]*1)
         result=p.search(MOVIE)
         self.assertEqual(len(result.candidates),1)
         self.assertEqual(result.candidates[0].subtitle_id,"/subtitle/a.zip")
 
     def test_subdl_episode_not_accepted_as_movie(self):
-        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","season":1,"episode":2}])]+[dl(rows=[])]*7)
+        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","season":1,"episode":2}])]+[dl(rows=[])]*1)
         self.assertEqual(p.search(MOVIE).candidates,())
 
     def test_subdl_documented_title_miss(self):
-        p=self.make(SubdlProvider,[{"status":False,"error":"can't find movie or tv"}]*8)
+        p=self.make(SubdlProvider,[{"status":False,"error":"can't find movie or tv"}]*2)
         result=p.search(MOVIE)
         self.assertEqual(result.candidates,())
         self.assertFalse(result.incomplete)
 
     def test_subdl_cap_is_partial(self):
         rows=[{"lang":"AR","url":f"/subtitle/{i}.zip"} for i in range(30)]
-        p=self.make(SubdlProvider,[dl(rows=rows)]+[dl(rows=[])]*7)
+        p=self.make(SubdlProvider,[dl(rows=rows)]+[dl(rows=[])]*8)
         result=ProviderRegistry([p]).search(MOVIE)
+        self.assertEqual(len(self.calls),9)
         self.assertTrue(result.incomplete)
         self.assertEqual(len(result.candidates),30)
+
+    def test_subdl_saturated_group_recovers_hidden_arabic(self):
+        rows=[{"lang":"EN","url":f"/subtitle/{i}.zip"} for i in range(30)]
+        p=self.make(SubdlProvider,[dl(rows=rows),dl("AR")]+[dl(rows=[])]*7)
+        batch=p.search(MOVIE)
+        self.assertIn("AR",{c.language for c in batch.candidates})
+        self.assertEqual(len(self.calls),9)
+        self.assertTrue(batch.incomplete)
+
+    def test_subdl_failed_group_retries_individual_languages(self):
+        p=self.make(SubdlProvider,[ProviderError("group"),dl("AR")]+[dl(rows=[])]*7)
+        batch=p.search(MOVIE)
+        self.assertEqual(len(self.calls),9)
+        self.assertEqual(batch.candidates[0].language,"AR")
+        self.assertTrue(batch.incomplete)
 
     def test_subdl_rate_limit_retains_earlier_candidates(self):
         p=self.make(SubdlProvider,[dl("AR"),ProviderRateLimitError("quota")])
