@@ -23,12 +23,13 @@ def default_corpus_path():
 class CorpusSetup:
     def __init__(self, path, enabled=True, automatic=True, retry_seconds=900,
                  max_attempts=3, reserve_bytes=2 * 1024**3,
-                 max_rows=3_000_000, max_entries=100_000):
+                 max_rows=30_000_000, max_entries=500_000, upgrade_below=100_000):
         self.path = Path(path).resolve()
         self.enabled, self.automatic = enabled, automatic
         self.retry_seconds, self.max_attempts = retry_seconds, max_attempts
         self.reserve_bytes = reserve_bytes
         self.max_rows, self.max_entries = max_rows, max_entries
+        self.upgrade_below = min(upgrade_below, max_entries)
         self._lock, self._stop = Lock(), Event()
         self._thread = None
         self._status = {'state': 'disabled' if not enabled else 'waiting', 'attempt': 0}
@@ -45,6 +46,13 @@ class CorpusSetup:
         corpus = SubtitleCorpus(self.path)
         try:
             return corpus.revision != 'off'
+        finally:
+            corpus.close()
+
+    def _existing_details(self):
+        corpus = SubtitleCorpus(self.path)
+        try:
+            return corpus.revision, corpus.entries
         finally:
             corpus.close()
 
@@ -65,8 +73,9 @@ class CorpusSetup:
             raise OSError('Insufficient free disk space for corpus preparation')
 
     def _run(self):
-        if self._existing():
-            self._update(state='ready')
+        revision, existing = self._existing_details()
+        if revision != 'off' and (not self.automatic or existing >= self.upgrade_below):
+            self._update(state='ready', entries=existing, revision=revision)
             return
         if not self.automatic:
             self._update(state='manual')
@@ -83,8 +92,10 @@ class CorpusSetup:
                     archive = download('en', scratch, guard=self._guard)
                     self._update(state='indexing')
                     stats = build([('en', archive)], self.path, max_rows=self.max_rows,
-                                  max_entries=self.max_entries, guard=self._guard)
-                self._update(state='ready', entries=stats['en']['indexed'], error_type=None)
+                                  max_entries=self.max_entries, guard=self._guard,
+                                  min_films=5, min_agreement=90, min_indexed=max(1, existing+1))
+                revision, count = self._existing_details()
+                self._update(state='ready', entries=count, revision=revision, error_type=None)
                 logger.info('OpenSubtitles index ready: %s English-Arabic entries', stats['en']['indexed'])
                 return
             except Exception as exc:
@@ -93,6 +104,9 @@ class CorpusSetup:
                 logger.warning('OpenSubtitles setup attempt %d failed: %s', attempt, type(exc).__name__)
                 self._update(state='retry_wait' if attempt < self.max_attempts else 'unavailable',
                              error_type=type(exc).__name__)
+                if attempt == self.max_attempts and existing:
+                    self._update(state='ready', entries=existing, revision=revision,
+                                 upgrade_failed=True)
                 if attempt < self.max_attempts and self._stop.wait(self.retry_seconds):
                     break
         if self._stop.is_set():

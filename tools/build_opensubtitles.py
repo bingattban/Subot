@@ -93,8 +93,8 @@ def candidate(x, y, identifier):
     return source, target, str(int(a[1]))
 
 
-def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None):
-    if max_rows < 0 or max_entries < 1 or min_films < 2:
+def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1):
+    if max_rows < 0 or max_entries < 1 or min_films < 2 or not 80 <= min_agreement <= 100 or min_indexed < 1:
         raise ValueError('Invalid import limits')
     if not inputs or len({lang for lang, _ in inputs}) != len(inputs):
         raise ValueError('Provide one archive per unique language')
@@ -127,23 +127,34 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                             db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?)', batch)
                             batch.clear()
                     db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?)', batch)
-                # All structurally valid observations must agree exactly, and
-                # duplicates within one film count only once. No fuzzy matching.
-                query = '''SELECT source,MIN(target),COUNT(*) AS films FROM votes
-                           GROUP BY source HAVING MIN(target)=MAX(target) AND COUNT(*)>=?
-                           ORDER BY films DESC,source LIMIT ?'''
+                # One unambiguous vote per film. Conflicting films remain
+                # in the denominator and cannot vote for multiple targets.
+                # Exact text only, with a strong cross-film majority.
+                query = '''WITH film_votes AS (
+                    SELECT source,film,MIN(target) AS target,COUNT(*) AS variants
+                    FROM votes GROUP BY source,film
+                ), totals AS (
+                    SELECT source,COUNT(*) AS total FROM film_votes GROUP BY source
+                ), support AS (
+                    SELECT source,target,COUNT(*) AS films FROM film_votes
+                    WHERE variants=1 GROUP BY source,target
+                )
+                SELECT support.source,support.target,support.films
+                FROM support JOIN totals USING(source)
+                WHERE films>=? AND films*100>=total*?
+                ORDER BY films DESC,support.source LIMIT ?'''
                 if guard:
                     guard()
                 with out:
                     out.executemany('INSERT INTO phrases VALUES (?,?,?,?)',
-                                    ((lang,*r) for r in db.execute(query,(min_films,max_entries))))
+                                    ((lang,*r) for r in db.execute(query,(min_films,min_agreement,max_entries))))
                 count = out.execute('SELECT count(*) FROM phrases WHERE source_lang=?',(lang,)).fetchone()[0]
                 stats[lang] = {'scanned':scanned,'eligible':eligible,'indexed':count,'source':BASE+pair_name(lang)+'.txt.zip'}
             total = sum(v['indexed'] for v in stats.values())
-            if not total:
-                raise ValueError('No sufficiently supported pairs; existing index was not replaced')
+            if total < min_indexed:
+                raise ValueError('Insufficient supported pairs; existing index was not replaced')
             with out:
-                out.executemany('INSERT INTO metadata VALUES (?,?)', [('schema',SCHEMA),('revision',uuid.uuid4().hex),('statistics',json.dumps(stats)),('source','Helsinki-NLP/open_subtitles; OPUS v2018; https://www.opensubtitles.org/'),('min_films',str(min_films))])
+                out.executemany('INSERT INTO metadata VALUES (?,?)', [('schema',SCHEMA),('revision',uuid.uuid4().hex),('statistics',json.dumps(stats)),('source','Helsinki-NLP/open_subtitles; OPUS v2018; https://www.opensubtitles.org/'),('min_films',str(min_films)),('min_agreement',str(min_agreement))])
             if out.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise ValueError('Index integrity check failed')
         if guard:
@@ -161,10 +172,11 @@ def main():
     p.add_argument('--max-rows', type=int, default=1_000_000, help='Per language; 0 scans entire corpus')
     p.add_argument('--max-entries', type=int, default=100_000, help='Per language')
     p.add_argument('--min-films', type=int, default=3)
+    p.add_argument('--min-agreement', type=int, default=100, help='Cross-film agreement percentage, 80–100')
     a = p.parse_args()
     inputs = [tuple(s.split('=',1)) for s in a.archive]
     inputs += [(lang,download(lang,a.download_dir)) for lang in a.download]
-    print(json.dumps(build(inputs,a.output,a.max_rows,a.max_entries,a.min_films),ensure_ascii=False,indent=2))
+    print(json.dumps(build(inputs,a.output,a.max_rows,a.max_entries,a.min_films,min_agreement=a.min_agreement),ensure_ascii=False,indent=2))
 
 if __name__ == '__main__':
     main()
