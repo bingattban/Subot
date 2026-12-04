@@ -82,7 +82,8 @@ class MovieSearchService:
                   "auth_error": "فشل المصادقة", "rate_limited": "حد الطلبات",
                   "provider_error": "خطأ في الخدمة أو الاستجابة",
                   "internal_error": "خطأ داخلي"}
-        names = {"subdl": "Subdl", "subsource": "SubSource", "wyzie": "Wyzie"}
+        names = {"subdl": "Subdl", "subsource": "SubSource", "wyzie": "Wyzie",
+                 "opensubtitles": "OpenSubtitles API", "podnapisi": "Podnapisi"}
         def reason(exc):
             return labels.get(getattr(exc, "reason", ""), labels["internal_error"])
         lines = ["فحص اتصال حقيقي — Inception (2010)"]

@@ -97,6 +97,8 @@ def movie_search_configuration(env=None):
         "subsource": present("SUBSOURCE_API_KEY"),
         "wyzie": present("WYZIE_API_KEY"),
         "wyzie_all": env.get("WYZIE_ALL_SOURCES", "0") == "1",
+        "opensubtitles": env.get("OPENSUBTITLES_ENABLED", "1") == "1" and all(present(k) for k in ("OPENSUBTITLES_API_KEY","OPENSUBTITLES_USERNAME","OPENSUBTITLES_PASSWORD")),
+        "podnapisi": env.get("MOVIE_SEARCH_ENABLED", "0") == "1" and env.get("PODNAPISI_ENABLED", "1") == "1",
     }
 
 
@@ -104,10 +106,11 @@ def render_movie_search_configuration(env=None):
     state = movie_search_configuration(env)
     lines = ["البحث باسم الفيلم: " + ("مفعّل" if state["enabled"] else "غير مفعّل")]
     for label, key in (("TMDB", "metadata"), ("Subdl", "subdl"),
-                       ("SubSource", "subsource"), ("Wyzie", "wyzie")):
+                       ("SubSource", "subsource"), ("Wyzie", "wyzie"), ("OpenSubtitles API", "opensubtitles")):
         lines.append(label + ": " + ("مفتاح مهيأ" if state[key] else "غير مهيأ"))
+    lines.append("Podnapisi: " + ("مفعّل (دون مفتاح)" if state["podnapisi"] else "غير مفعّل"))
     lines.append("Wyzie — جميع المصادر: " + ("مفعّل" if state["wyzie_all"] else "غير مفعّل"))
-    if state["enabled"] and not (state["metadata"] and any(state[k] for k in ("subdl","subsource","wyzie"))):
+    if state["enabled"] and not (state["metadata"] and any(state[k] for k in ("subdl","subsource","wyzie","opensubtitles","podnapisi"))):
         lines.append("إعدادات البحث غير مكتملة.")
     lines.append("وجود المفتاح لا يثبت صلاحية الاتصال بالخدمة.")
     return "\n".join(lines)
