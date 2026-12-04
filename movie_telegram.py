@@ -86,6 +86,9 @@ class MovieTelegram:
         message = update.message
         if message is None:
             return
+        if not movie_search_enabled():
+            await message.reply_text("البحث باسم الفيلم غير مفعّل حالياً.")
+            return
         owner = _owner(update)
         if owner is None:
             await message.reply_text("البحث باسم الفيلم متاح في المحادثة الخاصة.")

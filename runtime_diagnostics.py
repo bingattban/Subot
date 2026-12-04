@@ -2,6 +2,7 @@
 import importlib.metadata
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -85,6 +86,33 @@ def import_probes(*, gradio=True, zero_gpu=False):
     return checks
 
 
+def movie_search_configuration(env=None):
+    """Local configuration only. Never return secret values or make requests."""
+    env = os.environ if env is None else env
+    present = lambda key: bool(env.get(key, "").strip())
+    return {
+        "enabled": env.get("MOVIE_SEARCH_ENABLED", "0") == "1",
+        "metadata": present("TMDB_API_KEY") or present("TMDB_ACCESS_TOKEN"),
+        "subdl": present("SUBDL_API_KEY"),
+        "subsource": present("SUBSOURCE_API_KEY"),
+        "wyzie": present("WYZIE_API_KEY"),
+        "wyzie_all": env.get("WYZIE_ALL_SOURCES", "0") == "1",
+    }
+
+
+def render_movie_search_configuration(env=None):
+    state = movie_search_configuration(env)
+    lines = ["البحث باسم الفيلم: " + ("مفعّل" if state["enabled"] else "غير مفعّل")]
+    for label, key in (("TMDB", "metadata"), ("Subdl", "subdl"),
+                       ("SubSource", "subsource"), ("Wyzie", "wyzie")):
+        lines.append(label + ": " + ("مفتاح مهيأ" if state[key] else "غير مهيأ"))
+    lines.append("Wyzie — جميع المصادر: " + ("مفعّل" if state["wyzie_all"] else "غير مفعّل"))
+    if state["enabled"] and not (state["metadata"] and any(state[k] for k in ("subdl","subsource","wyzie"))):
+        lines.append("إعدادات البحث غير مكتملة.")
+    lines.append("وجود المفتاح لا يثبت صلاحية الاتصال بالخدمة.")
+    return "\n".join(lines)
+
+
 def render_diagnostics(service, checks):
     """Expose fixed labels only; never URLs, filesystem paths, or raw errors."""
     states = {'ready': 'جاهز محليا', 'active': 'مهيأ للاستخدام', 'disabled': 'غير مفعل',
@@ -106,5 +134,6 @@ def render_diagnostics(service, checks):
     gpu_state = {'ready': 'مهيأ تجريبيا', 'success': 'نجح آخر طلب', 'fallback': 'CPU بديل'}
     lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
     lines.append('الاستئناف: ' + ('مهيأ محليا' if service.resume_store.path else 'غير متاح'))
+    lines.append(render_movie_search_configuration())
     lines.append('هذا فحص محلي؛ لا يشغّل النماذج ولا يقيس دقة الترجمة أو سرعة GPU.')
     return '\n'.join(lines)
