@@ -176,6 +176,43 @@ class _MetadataProvider(SubtitleProvider):
             raise
 
 
+def _subdl_path(raw):
+    """Normalize only the known download host; reject query strings and traversal."""
+    if not isinstance(raw, str) or len(raw) > 1024 or any(ord(c) < 33 or ord(c) == 127 for c in raw):
+        return None
+    if raw.startswith("https://dl.subdl.com/"):
+        raw = raw[len("https://dl.subdl.com"):]
+    elif raw.startswith("subtitle/"):
+        raw = "/" + raw
+    return raw if _SUBDL_PATH.fullmatch(raw) else None
+
+
+def _subdl_language(row):
+    # The provider exposes both a display label (lang) and a language code
+    # (language); prefer a recognized code, never accept conflicting codes.
+    known = [(raw, normalize_language(raw)) for raw in
+             (row.get("language"), row.get("lang"), row.get("language_code"))]
+    valid = [(raw, lang) for raw, lang in known if lang]
+    if not valid or len({lang.code for _, lang in valid}) != 1:
+        return None
+    return valid[0][0]
+
+
+def _subdl_episode_fields(row):
+    return tuple(row.get(k) for k in ("season","episode","episode_from","episode_end","episode_to"))
+
+
+def _subdl_default_episode_fields(row):
+    return all(v in (None, "", 0, "0", 1, "1") for v in _subdl_episode_fields(row))
+
+
+_SUBDL_EPISODE_MARKER = re.compile(r"(?i)(?:\bs\d{1,3}[ ._-]*e\d{1,4}\b|\b\d{1,3}x\d{1,4}\b|\b(?:episode|season|ep)[ ._-]*\d+|\bseason[ ._-]*pack\b)")
+
+def _subdl_episode_name(row):
+    return any(_SUBDL_EPISODE_MARKER.search(v) for v in
+               (row.get("name"),row.get("release_name")) if isinstance(v,str))
+
+
 class SubdlProvider(_MetadataProvider):
     key = "subdl"
     env_key = "SUBDL_API_KEY"
@@ -218,35 +255,62 @@ class SubdlProvider(_MetadataProvider):
             if row.get("subdl_id") not in (None, "", 0, "0") and _id(row["subdl_id"]) != first_id:
                 rejected["movie_id"] += 1
                 continue
-            if any(row.get(k) not in (None, "", 0, "0") for k in ("season", "episode", "episode_from", "episode_end")) or row.get("full_season") is True:
+            if row.get("full_season") not in (None,False,0,"0","") or row.get("ai_translated") not in (None,False,0,"0",""):
+                rejected["episode_or_ai"] += 1
+                continue
+            # Positive season/episode values can be uploader defaults for a
+            # movie (official upload example uses 1/1). Recover only a single
+            # explicit SRT under a verified movie, never a pack or episode range.
+            episode_metadata = any(v not in (None,"",0,"0") for v in _subdl_episode_fields(row))
+            if _subdl_episode_name(row) or not _subdl_default_episode_fields(row):
                 rejected["episode"] += 1
                 continue
-            # Prefer documented direct SRT file entries when their language
-            # and movie/episode scope match. Otherwise use the parent ZIP.
-            path = row.get("url")
-            candidate = _candidate(row, identity, path) if isinstance(path, str) and _SUBDL_PATH.fullmatch(path) else None
+            path = _subdl_path(row.get("url"))
+            parent_lang = _subdl_language(row)
+            parent_has_language = any(row.get(k) not in (None,"") for k in ("language","lang","language_code"))
+            if parent_has_language and parent_lang is None:
+                rejected["language"] += 1
+                continue
+            candidate = _candidate(dict(row, lang=parent_lang), identity, path) if path and parent_lang else None
             files = row.get("unpack_files")
             direct = []
-            if isinstance(files, list):
-                for file in files[:64]:
-                    if not isinstance(file, dict) or str(file.get("format", "")).lower() != "srt":
+            if isinstance(files,list) and len(files) <= 64:
+                for file in files:
+                    if not isinstance(file,dict) or str(file.get("format","")).lower() != "srt":
                         continue
-                    if any(file.get(k) not in (None, "", 0, "0") for k in ("season","episode")):
+                    if file.get("full_season") not in (None,False,0,"0","") or file.get("ai_translated") not in (None,False,0,"0",""):
                         continue
-                    target = file.get("url")
-                    if not isinstance(target, str) or not _SUBDL_PATH.fullmatch(target) or target.endswith(".zip"):
+                    if _subdl_episode_name(file) or not _subdl_default_episode_fields(file):
                         continue
-                    item = _candidate(file, identity, target)
-                    if item and (candidate is None or normalize_language(item.language).code == normalize_language(candidate.language).code):
+                    child_episode = any(v not in (None,"",0,"0") for v in _subdl_episode_fields(file))
+                    if episode_metadata or child_episode:
+                        if (len(files) != 1 or str(results[0].get("type","")).casefold() != "movie"
+                                or not isinstance(file.get("name"),str) or not file["name"].lower().endswith(".srt")):
+                            continue
+                    target = _subdl_path(file.get("url"))
+                    if not target or target.endswith(".zip"):
+                        continue
+                    fid = file.get("file_n_id")
+                    if fid not in (None,"") and (_id(fid) is None or target.rsplit("/",1)[-1] != str(fid)):
+                        continue
+                    child_lang = _subdl_language(file)
+                    if child_lang is None and not any(file.get(k) not in (None,"") for k in ("language","lang","language_code")):
+                        child_lang = parent_lang
+                    if not child_lang or (parent_lang and normalize_language(child_lang).code != normalize_language(parent_lang).code):
+                        continue
+                    item = _candidate(dict(file, lang=child_lang), identity, target)
+                    if item:
                         direct.append(item)
             if direct:
                 output.extend(direct)
-            elif candidate:
+            elif candidate and not episode_metadata:
                 output.append(candidate)
+            elif episode_metadata:
+                rejected["episode"] += 1
             else:
                 rejected["path_or_language"] += 1
-        logging.getLogger(__name__).info("Subdl rows=%d accepted=%d rejected_invalid=%d rejected_movie=%d rejected_episode=%d rejected_path_or_language=%d",
-            len(rows), len(output), rejected["invalid_row"], rejected["movie_id"], rejected["episode"], rejected["path_or_language"])
+        logging.getLogger(__name__).info("Subdl rows=%d accepted=%d rejected_invalid=%d rejected_movie=%d rejected_episode=%d rejected_path_or_language=%d rejected_language=%d rejected_pack_or_ai=%d",
+            len(rows), len(output), rejected["invalid_row"], rejected["movie_id"], rejected["episode"], rejected["path_or_language"], rejected["language"], rejected["episode_or_ai"])
         return output, len(rows) >= SUBDL_LIMIT
 
     def search(self, movie):
