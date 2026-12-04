@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 _TOKEN = re.compile(r'(?<!\d)\d{5,16}:[A-Za-z0-9_-]{20,}')
 _HF = re.compile(r'\bhf_[A-Za-z0-9]{15,}\b')
 _AUTH = re.compile(r'(?i)(\bBearer\s+)[^\s,;\"\']+')
-_QUERY = re.compile(r'(?i)([?&](?:token|access_token|api_key|signature|sig|password|key|auth)=)[^&\s\"\']+')
+_QUERY = re.compile(r'(?i)([?&](?:token|tok|access_token|api_key|signature|sig|password|key|auth)=)[^&\s\"\']+')
 
 class SecretFormatter(logging.Formatter):
     def format(self, record):
