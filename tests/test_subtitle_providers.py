@@ -39,10 +39,26 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(batch.candidates,())
         self.assertTrue(batch.incomplete)
 
-    def test_subdl_external_url_and_wrong_sd_id_rejected(self):
-        bad=[{"lang":"AR","url":"https://evil.invalid/x.zip"},{"lang":"AR","url":"/subtitle/a.zip","sd_id":99}]
+    def test_subdl_external_url_and_wrong_title_id_rejected(self):
+        bad=[{"lang":"AR","url":"https://evil.invalid/x.zip"},{"lang":"AR","url":"/subtitle/a.zip","subdl_id":99}]
         p=self.make(SubdlProvider,[dl(rows=bad)]*8)
         self.assertEqual(p.search(MOVIE).candidates,())
+
+    def test_subdl_subtitle_id_is_not_movie_id(self):
+        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","sd_id":99,"subdl_id":9}])]+[dl(rows=[])]*7)
+        result=p.search(MOVIE)
+        self.assertEqual(len(result.candidates),1)
+        self.assertEqual(result.candidates[0].subtitle_id,"/subtitle/a.zip")
+
+    def test_subdl_episode_not_accepted_as_movie(self):
+        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","season":1,"episode":2}])]+[dl(rows=[])]*7)
+        self.assertEqual(p.search(MOVIE).candidates,())
+
+    def test_subdl_documented_title_miss(self):
+        p=self.make(SubdlProvider,[{"status":False,"error":"can't find movie or tv"}]*8)
+        result=p.search(MOVIE)
+        self.assertEqual(result.candidates,())
+        self.assertFalse(result.incomplete)
 
     def test_subdl_cap_is_partial(self):
         rows=[{"lang":"AR","url":f"/subtitle/{i}.zip"} for i in range(30)]

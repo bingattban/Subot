@@ -1,6 +1,6 @@
 """Telegram integration for original-language movie search; no video processing."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import logging
 import os
@@ -9,7 +9,7 @@ import secrets
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from providers import parse_movie_query, ProviderError, ProviderConfigError
+from providers import parse_movie_query, ProviderError, ProviderConfigError, ProviderAuthError, ProviderRateLimitError
 from movie_search_cache import SearchBusy
 from movie_search_service import MovieSearchService
 
@@ -75,11 +75,17 @@ class MovieTelegram:
             text = "البحث مشغول حالياً، أعد المحاولة بعد قليل."
         elif isinstance(exc, ProviderConfigError):
             text = "خدمة البحث عن الأفلام غير مهيأة حالياً."
+        elif isinstance(exc, ProviderAuthError):
+            text = "تعذر المصادقة لدى خدمة البحث. تحقق من إعدادات المفاتيح."
+        elif isinstance(exc, ProviderRateLimitError):
+            text = "بلغت خدمة البحث حد الطلبات. أعد المحاولة لاحقاً."
         elif isinstance(exc, ProviderError):
-            text = "تعذر إكمال البحث أو تنزيل ترجمة صالحة. حاول مجدداً لاحقاً."
+            text = "تعذر إكمال البحث أو تنزيل ترجمة صالحة. راجع سجل المصادر ثم أعد المحاولة."
         else:
             logger.error("Movie search failed: %s", type(exc).__name__)
             text = "تعذر تنفيذ البحث. حاول مجدداً لاحقاً."
+        if isinstance(exc, ProviderError):
+            logger.warning("Movie search failed: %s", type(exc).__name__)
         await message.reply_text(text)
 
     async def handle(self, update, context):
@@ -151,14 +157,19 @@ class MovieTelegram:
         if not self._acquire(owner):
             await callback.answer("يوجد بحث جارٍ، حاول بعد قليل.", show_alert=True)
             return
-        # Consume before any await to prevent duplicate callback processing.
-        del self._pending[match[1]]
+        # The active owner guard prevents concurrent replay. Keep the choice
+        # available after a failed download or an empty search, but consume
+        # it after confirmed document delivery.
+        token = match[1]
         try:
             await callback.answer()
-            await self._deliver(callback.message, pending.matches, int(match[2]))
+            if await self._deliver(callback.message, pending.matches, int(match[2])):
+                self._pending.pop(token, None)
         except Exception as exc:
             await self._error(callback.message, exc)
         finally:
+            if token in self._pending:
+                self._pending[token] = replace(pending, expires=self._clock()+SELECTION_TTL)
             self._active.discard(owner)
 
     async def _deliver(self, message, matches, tmdb_id=None):
@@ -166,7 +177,7 @@ class MovieTelegram:
         result = await asyncio.to_thread(self.service.find_subtitle, movie)
         if result is None:
             await message.reply_text("لم أجد ترجمة جاهزة لدى المصادر المفعلة.")
-            return
+            return False
         selected = result.selected
         candidate = selected.candidate
         source = selected.provider.key
@@ -184,5 +195,6 @@ class MovieTelegram:
         with io.BytesIO(result.data) as data:
             await message.reply_document(document=data,
                 filename=_filename(movie,selected.language),caption=caption,parse_mode=None)
+        return True
 
 movie_telegram = MovieTelegram()

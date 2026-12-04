@@ -30,6 +30,7 @@ class TMDBTests(unittest.TestCase):
         self.assertEqual(len(m.choices),1)
         self.assertEqual(r.resolve(m).imdb_id,"tt1234567")
         self.assertEqual(self.calls[0][1]["primary_release_year"],2010)
+        self.assertEqual(self.calls[0][1]["include_adult"],"true")
         self.assertEqual(self.calls[1][0],"/3/movie/12")
 
     def test_original_title_match(self):
@@ -84,6 +85,19 @@ class TMDBTests(unittest.TestCase):
         self.assertEqual(len(m.choices),2)
         self.assertIsNone(m.automatic)
         self.assertEqual([c[1]["page"] for c in self.calls],[1,2])
+
+    def test_exact_matches_hide_unrelated_recommendations(self):
+        r=self.resolver(pages([row(99,title="Crash"),row(),row(13,title="Example sequel")],1))
+        m=r.search(MovieQuery("Example",2010))
+        self.assertEqual([c.tmdb_id for c in m.choices],[12])
+        self.assertEqual(m.automatic.tmdb_id,12)
+
+    def test_partial_exact_matches_still_require_confirmation(self):
+        r=self.resolver(*[pages([row(),row(99,title="Unrelated")],10) for _ in range(MAX_PAGES)])
+        m=r.search(MovieQuery("Example",2010))
+        self.assertEqual([c.tmdb_id for c in m.choices],[12])
+        self.assertIsNone(m.automatic)
+        self.assertTrue(m.incomplete)
 
     def test_bounded_pagination_not_automatic(self):
         r=self.resolver(*[pages([row()],10) for _ in range(MAX_PAGES)])

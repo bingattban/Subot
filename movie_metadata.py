@@ -119,7 +119,7 @@ class TMDBResolver:
             raise ValueError("Invalid movie query")
         if query.year is not None and (type(query.year) is not int or not 1880 <= query.year <= 2099):
             raise ValueError("Invalid movie year")
-        params = {"query": query.title, "language": "en-US", "include_adult": "false"}
+        params = {"query": query.title, "language": "en-US", "include_adult": "true"}
         if query.year is not None:
             params["primary_release_year"] = query.year
         choices = {}
@@ -152,6 +152,11 @@ class TMDBResolver:
         key = _title_key(query.title)
         exact = [c for c in choices.values() if key in c.exact_titles]
         ordered = sorted(choices.values(), key=lambda c: key not in c.exact_titles)
+        # When the search actually has exact title matches, do not display
+        # unrelated recommendations from TMDB's broad search. Preserve the
+        # incomplete flag and never silently auto-select from partial pages.
+        if exact:
+            ordered = exact
         # A unique exact title with a verified requested year is safe to auto-select.
         # Without a year or for aliases/fuzzy matches, require user confirmation.
         auto = exact[0] if query.year is not None and len(exact) == 1 and not incomplete else None
