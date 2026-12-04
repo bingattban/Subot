@@ -174,3 +174,26 @@ class SearchFoundationTests(unittest.TestCase):
     def test_duplicate_provider_keys_rejected(self):
         with self.assertRaises(ValueError):
             ProviderRegistry([FakeProvider("same"),FakeProvider("same")])
+
+    def test_sources_overlap_and_ranking_is_deterministic(self):
+        from threading import Barrier
+        barrier = Barrier(2, timeout=5)
+        class ConcurrentProvider(FakeProvider):
+            def search(self, movie):
+                barrier.wait()
+                return super().search(movie)
+        a = ConcurrentProvider("first", [candidate("en","a")])
+        b = ConcurrentProvider("second", [candidate("ar","b")])
+        result = ProviderRegistry([a,b]).search(MOVIE)
+        self.assertFalse(result.incomplete)
+        self.assertEqual([x.provider.key for x in result.candidates],["second","first"])
+        self.assertEqual(result.notes,(("first","ok"),("second","ok")))
+
+    def test_unexpected_provider_failure_is_isolated(self):
+        a = FakeProvider("first",failure=RuntimeError("private payload"))
+        b = FakeProvider("second",[candidate("ar","b")])
+        result = ProviderRegistry([a,b]).search(MOVIE)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(result.notes[0],("first","provider_error"))
+        self.assertEqual(result.candidates[0].provider.key,"second")
+        self.assertNotIn("private payload",repr(result))

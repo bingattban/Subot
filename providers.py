@@ -6,6 +6,7 @@ Provider adapters must verify identity, validate downloads, and raise ProviderEr
 for recoverable network, authentication, quota, or malformed-response failures.
 """
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 import re
@@ -238,14 +239,30 @@ class ProviderRegistry:
         notes = []
         incomplete = False
         active = 0
+        # Submit only configured sources, with a bounded worker pool. Consume
+        # results in registry order so completion timing cannot change ranking.
+        configured = [provider for provider in self.providers if provider.configured()]
+        if not configured:
+            raise ProviderConfigError("No subtitle provider configured")
+        def fetch(provider):
+            started = monotonic()
+            try:
+                return provider.search(movie), None, monotonic()-started
+            except Exception as exc:
+                return (), exc, monotonic()-started
+        with ThreadPoolExecutor(max_workers=min(3, len(configured))) as pool:
+            futures = {provider.key: pool.submit(fetch, provider) for provider in configured}
         for index, provider in enumerate(self.providers):
-            if not provider.configured():
+            if provider.key not in futures:
                 notes.append((provider.key, "not_configured"))
                 continue
             active += 1
-            started = monotonic()
+            found, error, elapsed = futures[provider.key].result()
             try:
-                found = provider.search(movie)
+                if error is not None:
+                    if isinstance(error, ProviderError):
+                        raise error
+                    raise ProviderError("Unexpected provider failure")
                 if isinstance(found, ProviderBatch):
                     partial = found.incomplete
                     incomplete = incomplete or partial
@@ -254,7 +271,7 @@ class ProviderRegistry:
                     partial = False
             except ProviderError as exc:
                 notes.append((provider.key, exc.reason))
-                logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)", provider.key, type(exc).__name__, monotonic()-started)
+                logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)", provider.key, type(exc).__name__, elapsed)
                 incomplete = True
                 continue
             valid = 0
@@ -273,7 +290,7 @@ class ProviderRegistry:
                 ranked.append((score, RankedCandidate(provider, item, lang)))
                 valid += 1
             notes.append((provider.key, "partial" if partial else ("ok" if valid else "no_valid_results")))
-            logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs", provider.key, valid, partial, monotonic()-started)
+            logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs", provider.key, valid, partial, elapsed)
         if not active:
             raise ProviderConfigError("No subtitle provider configured")
         ranked.sort(key=lambda row: row[0])

@@ -127,3 +127,31 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(outcome.data,DATA)
         self.assertEqual(outcome.failed,1)
         self.assertTrue(outcome.incomplete)
+
+    def test_download_rotates_sources_within_language_priority(self):
+        from unittest.mock import Mock
+        a,b=Mock(),Mock()
+        a.key,b.key="first","second"
+        a.configured.return_value=b.configured.return_value=True
+        a.search.return_value=[SubtitleCandidate(MOVIE,"ar",str(i),downloads=100-i) for i in range(20)]
+        b.search.return_value=[SubtitleCandidate(MOVIE,"ar","good"),SubtitleCandidate(MOVIE,"en","english")]
+        a.download.side_effect=ProviderError("failed")
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=2)
+        self.assertEqual(result.selected.provider.key,"second")
+        self.assertEqual(result.selected.language.code,"ar")
+        a.download.assert_called_once()
+        b.download.assert_called_once()
+
+    def test_download_never_promotes_english_over_arabic(self):
+        from unittest.mock import Mock
+        a,b=Mock(),Mock()
+        a.key,b.key="first","second"
+        a.configured.return_value=b.configured.return_value=True
+        a.search.return_value=[SubtitleCandidate(MOVIE,"ar","bad",downloads=100),SubtitleCandidate(MOVIE,"ar","good")]
+        b.search.return_value=[SubtitleCandidate(MOVIE,"en","english")]
+        a.download.side_effect=[ProviderError("failed"),DATA]
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE))
+        self.assertEqual(result.selected.language.code,"ar")
+        b.download.assert_not_called()
