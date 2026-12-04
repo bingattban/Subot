@@ -10,7 +10,8 @@ import re
 import ssl
 import unicodedata
 from urllib.parse import urlencode, urlsplit
-from subtitle_download import request_bytes, validate_payload
+from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail
+from collections import Counter
 
 from providers import (
     LANGUAGE_PRIORITY, MovieIdentity, ProviderAuthError, ProviderBatch,
@@ -29,7 +30,7 @@ API_ENDPOINTS = {
     ("sub.wyzie.io", "/search"),
 }
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_SUBDL_PATH = re.compile(r"/subtitle/[A-Za-z0-9_-]{1,128}\.zip")
+_SUBDL_PATH = _PATHS["dl.subdl.com"]
 
 
 def request_json(host, path, params, headers):
@@ -42,8 +43,17 @@ def request_json(host, path, params, headers):
         logging.getLogger(__name__).info("Subtitle API %s HTTP %d", host, res.status)
         if res.status in (401, 403):
             raise ProviderAuthError("Provider authorization failed")
-        if res.status == 429:
+        if res.status in (402, 429):
             raise ProviderRateLimitError("Provider rate limit")
+        if res.status == 404 and host == "sub.wyzie.io" and path == "/search":
+            raw = res.read(16385)
+            if isinstance(raw, bytes) and len(raw) <= 16384:
+                try:
+                    error = json.loads(raw)
+                except (ValueError, RecursionError):
+                    error = None
+                if isinstance(error, dict) and error.get("message") == "No subtitles found":
+                    return []
         if res.status != 200:
             raise ProviderError("Provider HTTP failure")
         data = res.read(MAX_JSON + 1)
@@ -151,7 +161,16 @@ class _MetadataProvider(SubtitleProvider):
     def _download(self, candidate, url, host, key=""):
         if not self.configured():
             raise ProviderConfigError("Provider not configured")
-        return validate_payload(self._download_transport(url, host, key), candidate.language)
+        try:
+            raw = self._download_transport(url, host, key)
+        except ProviderError as exc:
+            logging.getLogger(__name__).warning("Subtitle source %s transfer rejected: %s", self.key, safe_failure_detail(exc))
+            raise
+        try:
+            return validate_payload(raw, candidate.language)
+        except ProviderError as exc:
+            logging.getLogger(__name__).warning("Subtitle source %s payload rejected: %s", self.key, safe_failure_detail(exc))
+            raise
 
 
 class SubdlProvider(_MetadataProvider):
@@ -181,30 +200,54 @@ class SubdlProvider(_MetadataProvider):
         # Official v1 response associates subtitles with the FIRST result only.
         identity = _identity(results[0], movie)
         if identity is None:
+            logging.getLogger(__name__).warning("Subdl rejected first result: movie_identity")
             raise ProviderError("Subdl movie identity mismatch")
-        first_id = _id(results[0].get("sd_id"))
+        first_id = _id(results[0].get("subdl_id")) or _id(results[0].get("sd_id"))
         output = []
+        rejected = Counter()
         for row in rows:
             if not isinstance(row, dict):
+                rejected["invalid_row"] += 1
                 continue
             # sd_id on a subtitle row identifies that subtitle, not its movie.
             # The documented title ID field is subdl_id; the response already
             # associates the subtitle array with the verified first result.
-            if row.get("subdl_id") is not None and _id(row["subdl_id"]) != first_id:
+            if row.get("subdl_id") not in (None, "", 0, "0") and _id(row["subdl_id"]) != first_id:
+                rejected["movie_id"] += 1
                 continue
             if any(row.get(k) not in (None, "", 0, "0") for k in ("season", "episode", "episode_from", "episode_end")) or row.get("full_season") is True:
+                rejected["episode"] += 1
                 continue
-            # Never retain arbitrary download URLs or credentials.
+            # Prefer documented direct SRT file entries when their language
+            # and movie/episode scope match. Otherwise use the parent ZIP.
             path = row.get("url")
-            if not isinstance(path, str) or not _SUBDL_PATH.fullmatch(path):
-                continue
-            candidate = _candidate(row, identity, path)
-            if candidate:
+            candidate = _candidate(row, identity, path) if isinstance(path, str) and _SUBDL_PATH.fullmatch(path) else None
+            files = row.get("unpack_files")
+            direct = []
+            if isinstance(files, list):
+                for file in files[:64]:
+                    if not isinstance(file, dict) or str(file.get("format", "")).lower() != "srt":
+                        continue
+                    if any(file.get(k) not in (None, "", 0, "0") for k in ("season","episode")):
+                        continue
+                    target = file.get("url")
+                    if not isinstance(target, str) or not _SUBDL_PATH.fullmatch(target) or target.endswith(".zip"):
+                        continue
+                    item = _candidate(file, identity, target)
+                    if item and (candidate is None or normalize_language(item.language).code == normalize_language(candidate.language).code):
+                        direct.append(item)
+            if direct:
+                output.extend(direct)
+            elif candidate:
                 output.append(candidate)
+            else:
+                rejected["path_or_language"] += 1
+        logging.getLogger(__name__).info("Subdl rows=%d accepted=%d rejected_invalid=%d rejected_movie=%d rejected_episode=%d rejected_path_or_language=%d",
+            len(rows), len(output), rejected["invalid_row"], rejected["movie_id"], rejected["episode"], rejected["path_or_language"])
         return output, len(rows) >= SUBDL_LIMIT
 
     def search(self, movie):
-        params = {"type": "movie", "subs_per_page": SUBDL_LIMIT}
+        params = {"type": "movie", "subs_per_page": SUBDL_LIMIT, "unpack": 1}
         if movie.tmdb_id:
             params["tmdb_id"] = movie.tmdb_id
         else:
@@ -445,14 +488,17 @@ class WyzieProvider(_MetadataProvider):
         # Re-query rather than persisting a signed URL in a candidate/cache.
         rows = self._fetch_rows(candidate.movie)
         validated = self._parse_rows(candidate.movie, rows)
-        if candidate not in validated.candidates:
+        def same(item):
+            return (item.subtitle_id == candidate.subtitle_id and item.upstream_source == candidate.upstream_source
+                    and candidate.movie.matches(item.movie) and normalize_language(item.language).code == normalize_language(candidate.language).code)
+        if not any(same(item) for item in validated.candidates):
             raise ProviderError("Wyzie candidate no longer verified")
         urls = set()
         for row in rows:
             if not isinstance(row, dict):
                 continue
             one = self._parse_rows(candidate.movie, [row])
-            if candidate in one.candidates:
+            if any(same(item) for item in one.candidates):
                 url = row.get("url")
                 if isinstance(url, str):
                     urls.add(url)
@@ -464,6 +510,8 @@ class WyzieProvider(_MetadataProvider):
         allowed_ids = {str(x) for x in (candidate.movie.tmdb_id, candidate.movie.imdb_id) if x is not None}
         if "id" in params and params["id"] not in allowed_ids:
             raise ProviderError("Wyzie movie identity mismatch")
+        if "lang" in params and normalize_language(params["lang"]).code != normalize_language(candidate.language).code:
+            raise ProviderError("Wyzie download language mismatch")
         if path.rsplit("/", 1)[-1] != candidate.subtitle_id.split(":", 1)[-1]:
             raise ProviderError("Wyzie download identity mismatch")
         return self._download(candidate, url, self.host, self._key)
