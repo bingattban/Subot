@@ -98,8 +98,8 @@ class CorpusSetup:
                     self._update(state='indexing')
                     stats = build([('en', archive)], self.path, max_rows=self.max_rows,
                                   max_entries=self.max_entries, guard=self._guard,
-                                  min_films=5, min_agreement=90, min_indexed=max(1, existing+1),
-                                  progress=self._progress)
+                                  min_films=3, min_agreement=80, min_indexed=max(1, existing+1),
+                                  progress=self._progress, expanded=True)
                 revision, count, scanned, eligible = self._existing_details()
                 if revision == 'off' or count != stats['en']['indexed']:
                     raise ValueError('Published index count mismatch')
