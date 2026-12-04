@@ -65,15 +65,22 @@ class PersistentMemory:
                 return None
 
     def set(self, key, value):
+        self.set_many([(key, value)])
+
+    def set_many(self, entries):
+        """Persist an already validated translation batch in one transaction."""
         with self._lock:
             if self._conn is None:
                 return
             try:
+                now = time.time()
+                rows = [(self._key(key), value, now) for key, value in entries]
+                if not rows:
+                    return
                 with self._conn:
-                    self._conn.execute('''INSERT INTO translations(key, translated, created) VALUES (?,?,?)
-                        ON CONFLICT(key) DO UPDATE SET translated=excluded.translated, created=excluded.created''',
-                        (self._key(key), value, time.time()))
-                    self._writes += 1
+                    self._conn.executemany('''INSERT INTO translations(key, translated, created) VALUES (?,?,?)
+                        ON CONFLICT(key) DO UPDATE SET translated=excluded.translated, created=excluded.created''', rows)
+                    self._writes += len(rows)
                     # Avoid scanning a large database on every subtitle line.
                     if self._writes >= min(128, self._limit):
                         self._prune()

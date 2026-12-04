@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import tempfile
+from time import monotonic
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ MODEL = 'openai/whisper-small'
 REVISION = '4b5b137daa212e76d53e2923d1bf5837d3a9adf4'
 CHUNK_SECONDS = 60
 LEASE_SECONDS = 60
+GPU_RETRY_COOLDOWN = 120
 PROFILE = f'zerogpu-transformers-v1:{MODEL}:{REVISION}:{CHUNK_SECONDS}'
 TICKET = re.compile(r'[a-f0-9]{64}')
 LANG = re.compile(r'[a-z]{2,3}')
@@ -91,7 +93,7 @@ def read_ticket(root, ticket):
 
 
 class ZeroGPUClient:
-    def __init__(self, root, space_id, token, client_factory=None):
+    def __init__(self, root, space_id, token, client_factory=None, clock=monotonic):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',space_id or '') or not token:
             raise ValueError('Space ID and explicit token required')
         self.root = Path(root)
@@ -99,8 +101,13 @@ class ZeroGPUClient:
         self._factory = client_factory
         self._client = None
         self.state = 'ready'
+        self._clock = clock
+        self._retry_after = 0.0
 
     def transcribe(self, path, **options):
+        started = self._clock()
+        if started < self._retry_after:
+            raise RuntimeError('ZeroGPU recovery cooldown active')
         language = options.get('language') or ''
         if language and not LANG.fullmatch(language):
             raise ValueError('Invalid source language')
@@ -126,10 +133,15 @@ class ZeroGPUClient:
                                             api_name='/subot_asr')
             result = validated_result(response,duration,language or None)
             self.state = 'success'
+            self._retry_after = 0.0
+            log.info('ZeroGPU request succeeded: audio=%.2fs elapsed=%.2fs', duration, self._clock()-started)
             return result
-        except Exception:
+        except Exception as exc:
             self.state = 'fallback'
             self._client = None
+            self._retry_after = self._clock() + GPU_RETRY_COOLDOWN
+            log.warning('ZeroGPU request failed (%s): elapsed=%.2fs; cooldown=%ds',
+                        type(exc).__name__, self._clock()-started, GPU_RETRY_COOLDOWN)
             raise
         finally:
             dest.unlink(missing_ok=True)
