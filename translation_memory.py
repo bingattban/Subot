@@ -190,6 +190,21 @@ class TranslationMemory:
             self._remember(key, target_text)
             self._persistent.set(key, target_text)
 
+    def set_many(self, source_lang, target_lang, entries):
+        """Keep RAM and SQLite in the same namespace and preserve model text."""
+        rows = []
+        for text, translated in entries:
+            source_text = self._normalize_text(text)
+            if not source_text or not isinstance(translated, str) or not translated.strip():
+                continue
+            rows.append((self._make_key(source_lang, target_lang, source_text), translated))
+        if not rows:
+            return
+        with self._lock:
+            for key, value in rows:
+                self._remember(key, value)
+            self._persistent.set_many(rows)
+
     def switch_namespace(self, namespace):
         with self._lock:
             self._memory.clear()
