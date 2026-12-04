@@ -2,6 +2,7 @@ import os
 import re
 import time
 import hashlib
+from copy import deepcopy
 import json
 from importlib.metadata import version, PackageNotFoundError
 import logging
@@ -850,16 +851,24 @@ class SubtitleService:
                 return cached
         opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
                 "socket_timeout": 20, "http_headers": COMMON_HEADERS, "logger": logger}
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        if not info:
+        started = time.monotonic()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        finally:
+            logger.info("Video metadata attempt finished: %.2f seconds", time.monotonic()-started)
+        if not isinstance(info, dict) or not info:
             raise RuntimeError("No video metadata")
         try:
             require_video_info(info)
         except VideoDurationError:
             # Missing duration for a finite direct file: verify locally before ASR.
             # Never bypass known over-limit durations or live/playlist checks.
-            if not job or info.get("duration") is not None or info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+            missing = info.get("duration") is None or (
+                type(info.get("duration")) in (int, float) and info["duration"] == 0)
+            if (not job or not missing or info.get("_type", "video") != "video"
+                    or info.get("entries") is not None or info.get("is_live")
+                    or info.get("live_status") in ("is_live", "is_upcoming", "post_live")):
                 raise
             local = self._probe_finite_direct_media(url, info)
             if local is None:
@@ -877,6 +886,7 @@ class SubtitleService:
         No remote URLs are passed to FFprobe.
         """
         size = info.get("filesize")
+        started = time.monotonic()
         if (str(info.get("extractor_key") or "").lower() != "generic"
                 or info.get("_type", "video") != "video"
                 or info.get("protocol") not in ("http", "https")
@@ -900,7 +910,7 @@ class SubtitleService:
             if len(files) != 1 or files[0].stat().st_size != size:
                 raise VideoDurationError("تعذر التحقق من اكتمال الملف المباشر.")
             duration = check_audio_duration(files[0])
-            logger.info("Direct media duration verified locally: %.3f seconds", duration)
+            logger.info("Direct media duration verified locally: %.3f seconds; probe elapsed %.2fs", duration, time.monotonic()-started)
             return str(files[0]), duration
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)
@@ -913,7 +923,7 @@ class SubtitleService:
         except VideoDurationError:
             raise
         except Exception:
-            logger.exception("Video metadata unavailable")
+            logger.warning("Video metadata unavailable")
             return None
 
     # ------------------------- Ready subtitles -------------------------
@@ -1877,6 +1887,52 @@ class SubtitleService:
                     ignore_errors=True,
                 )
 
+    def _download_using_job_metadata(self, url, opts, folder):
+        """Reuse in-memory metadata only within the current job.
+
+        Re-select audio formats using the current yt-dlp options; a deep copy
+        prevents downloader mutations from changing cached identity. On a
+        stale media URL or unsupported cached result, retry through the
+        original extractor in a clean directory. Duration policy errors
+        must never become retryable download failures.
+        """
+        job = _CURRENT_JOB_ID.get()
+        cached = None
+        if job:
+            with self._cache_lock:
+                cached = self._metadata.get(job, {}).get(url)
+        if isinstance(cached, dict) and cached.get("formats") and not cached.get("_subot_local_media"):
+            require_video_info(cached)
+            try:
+                info = deepcopy(cached)
+                # These are selections from the earlier metadata extraction,
+                # not the input format inventory for the new audio selection.
+                for key in ("requested_downloads", "requested_formats", "requested_subtitles"):
+                    info.pop(key, None)
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.process_ie_result(info, download=True)
+                if self._completed_audio_files(folder):
+                    logger.info("Audio download reused job metadata")
+                    return
+            except VideoDurationError:
+                raise
+            except Exception as exc:
+                logger.info("Cached media download failed (%s); refreshing metadata", type(exc).__name__)
+            # Remove partial or failed files before a fresh attempt. Never
+            # accept an output from the first attempt after a failed retry.
+            shutil.rmtree(folder)
+            folder.mkdir(parents=True, exist_ok=False)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            fresh = ydl.extract_info(url, download=False)
+            require_video_info(fresh)
+            ydl.process_ie_result(fresh, download=True)
+
+    @staticmethod
+    def _completed_audio_files(folder):
+        return [p for p in folder.glob("audio.*") if p.is_file()
+                and p.suffix not in (".part", ".ytdl", ".json", ".temp")
+                and p.stat().st_size > 0]
+
     def _download_video_audio_only(
         self,
         url: str,
@@ -1952,16 +2008,13 @@ class SubtitleService:
             started = time.monotonic()
             logger.info("Audio download started")
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([url])
+                self._download_using_job_metadata(url, opts, folder)
             finally:
                 logger.info("Audio download attempt finished: %.2f seconds", time.monotonic()-started)
 
-            files = [p for p in folder.glob("audio.*") if p.is_file()
-                     and p.suffix not in (".part", ".ytdl", ".json", ".temp")
-                     and p.stat().st_size > 0]
+            files = self._completed_audio_files(folder)
 
-            if files:
+            if len(files) == 1:
                 return str(files[0])
 
             shutil.rmtree(
@@ -1970,6 +2023,10 @@ class SubtitleService:
             )
             return None
 
+        except VideoDurationError:
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+            raise
         except Exception as e:
             logger.error("فشل تحميل الصوت (%s)", type(e).__name__)
 
