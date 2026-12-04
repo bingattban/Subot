@@ -93,7 +93,7 @@ def candidate(x, y, identifier):
     return source, target, str(int(a[1]))
 
 
-def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1):
+def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1, progress=None):
     if max_rows < 0 or max_entries < 1 or min_films < 2 or not 80 <= min_agreement <= 100 or min_indexed < 1:
         raise ValueError('Invalid import limits')
     if not inputs or len({lang for lang, _ in inputs}) != len(inputs):
@@ -113,6 +113,8 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                 pair_name(lang)
                 scanned = eligible = 0
                 batch = []
+                if progress:
+                    progress(lang, scanned, eligible)
                 with db:
                     db.execute('DELETE FROM votes')
                     for x,y,identifier in rows(archive, lang, max_rows):
@@ -123,10 +125,14 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                         if value is not None:
                             eligible += 1
                             batch.append(value)
+                        if progress and scanned % 50000 == 0:
+                            progress(lang, scanned, eligible)
                         if len(batch) >= 5000:
                             db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?)', batch)
                             batch.clear()
                     db.executemany('INSERT OR IGNORE INTO votes VALUES (?,?,?)', batch)
+                if progress:
+                    progress(lang, scanned, eligible)
                 # One unambiguous vote per film. Conflicting films remain
                 # in the denominator and cannot vote for multiple targets.
                 # Exact text only, with a strong cross-film majority.

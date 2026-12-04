@@ -1,5 +1,6 @@
 """Read-only subtitle corpus lookup. No text rewriting or remote calls."""
 import logging
+import json
 import sqlite3
 from pathlib import Path
 from threading import RLock
@@ -19,6 +20,8 @@ class SubtitleCorpus:
         self.revision = 'off'
         self.hits = 0
         self.entries = 0
+        self.scanned = None
+        self.eligible = None
         if not path:
             return
         try:
@@ -34,6 +37,19 @@ class SubtitleCorpus:
             if not self._db.execute('SELECT source_lang,source,target FROM phrases LIMIT 1').fetchone():
                 raise ValueError('empty corpus index')
             self.entries = self._db.execute('SELECT COUNT(*) FROM phrases').fetchone()[0]
+            # Actual rows are authoritative. Historical metadata is useful only
+            # if its counts are internally consistent with the database.
+            try:
+                stats = json.loads(meta.get('statistics', '{}'))
+                values = list(stats.values()) if isinstance(stats, dict) else []
+                if values and all(isinstance(v, dict) and
+                        all(type(v.get(k)) is int and v[k] >= 0 for k in ('scanned','eligible','indexed'))
+                        and v['scanned'] >= v['eligible'] >= v['indexed'] for v in values):
+                    if sum(v['indexed'] for v in values) == self.entries:
+                        self.scanned = sum(v['scanned'] for v in values)
+                        self.eligible = sum(v['eligible'] for v in values)
+            except (ValueError, TypeError, RecursionError):
+                pass
             self.revision = meta['revision']
         except (OSError, sqlite3.Error, ValueError):
             logger.warning('OpenSubtitles index unavailable; using normal translation')
@@ -62,3 +78,4 @@ class SubtitleCorpus:
                 self._db = None
             self.revision = 'off'
             self.entries = 0
+            self.scanned = self.eligible = None
