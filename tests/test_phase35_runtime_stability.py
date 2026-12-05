@@ -27,13 +27,18 @@ class RuntimeStabilityTests(TestCase):
         # Construction must not call Telegram; close both HTTP clients.
         async def check():
             app=telegram_builder(Application.builder().token("123456:synthetic_token")).build()
+            # PTB 22.8 exposes the ordinary request as bot.request, but
+            # stores the getUpdates request in _request[0]. Inspect this
+            # pinned-version detail only in the offline test, not production.
+            polling_request, api_request = app.bot._request
             try:
                 self.assertEqual(app.update_processor.max_concurrent_updates,4)
-                self.assertEqual(app.bot.request.read_timeout,30)
-                self.assertEqual(app.bot.get_updates_request.read_timeout,20)
+                self.assertIs(api_request,app.bot.request)
+                self.assertIsNot(polling_request,api_request)
+                self.assertEqual(api_request.read_timeout,30)
+                self.assertEqual(polling_request.read_timeout,20)
             finally:
-                await app.bot.request.shutdown()
-                await app.bot.get_updates_request.shutdown()
+                await asyncio.gather(api_request.shutdown(),polling_request.shutdown())
         asyncio.run(check())
 
     def test_bounded_bootstrap_and_pending_updates_preserved(self):
