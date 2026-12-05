@@ -130,6 +130,19 @@ def render_corpus_counts(service, status):
     if status.get('state') in ('indexing', 'ready'):
         lines.append("الصفوف المقروءة: " + number(status.get('scanned')))
         lines.append("الصفوف المقبولة مبدئياً قبل التصويت: " + number(status.get('eligible')))
+    if status.get('state') == 'ready':
+        voting = status.get('voting')
+        if isinstance(voting,dict):
+            for label,key in (("العبارات المصدرية الفريدة","unique_sources"),
+                              ("مستبعدة: عدد الأفلام غير كافٍ","few_films"),
+                              ("مستبعدة: أصوات متوافقة غير كافية","few_votes"),
+                              ("مستبعدة: نسبة الاتفاق غير كافية","agreement"),
+                              ("مؤهلة قبل حد السعة","qualified"),
+                              ("مستبعدة بسبب حد السعة","capacity_excluded"),
+                              ("عبارات لها أفلام متعارضة (عداد متداخل)","ambiguous_sources")):
+                lines.append(label + ": " + number(voting.get(key)))
+        else:
+            lines.append("تفاصيل التصويت: غير متاحة في الفهرس الحالي.")
     if status.get('upgrade_failed') is True:
         lines.append("فشلت الترقية؛ تم الاحتفاظ بالفهرس السابق.")
     if (status.get('state') == 'ready' and type(active) is int
