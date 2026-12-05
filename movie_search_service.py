@@ -2,6 +2,7 @@
 from movie_metadata import CombinedMovieResolver
 from providers import MovieIdentity, MovieQuery, ProviderError, ProviderRegistry, extract_http_url
 from subtitle_download import validate_srt, safe_failure_detail
+from runtime_safety import runtime_events
 from time import monotonic
 from subtitle_download import download_best
 from subtitle_providers import build_provider_registry
@@ -140,8 +141,11 @@ class MovieSearchService:
                 start_download = monotonic()
                 try:
                     data = validate_srt(provider.download(ranked.candidate), ranked.language.code)
+                    runtime_events.record(provider.key, "download", "ok", count=len(data), elapsed=monotonic()-start_download)
                     lines.append(f"  تنزيل: ناجح | {ranked.language.code} | {len(data)} bytes | {monotonic()-start_download:.1f}s")
                 except Exception as exc:
+                    runtime_events.record(provider.key, "download", getattr(exc, "reason", "internal_error"),
+                                          detail=safe_failure_detail(exc), elapsed=monotonic()-start_download)
                     lines.append("  تنزيل: " + reason(exc) + " | " + safe_failure_detail(exc))
             except Exception as exc:
                 lines.append(label + ": " + reason(exc))

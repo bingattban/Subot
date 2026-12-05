@@ -14,6 +14,7 @@ import logging
 from time import monotonic
 from typing import Optional, Sequence
 import pycountry
+from runtime_safety import runtime_events
 
 LANGUAGE_PRIORITY = ("ar", "en", "fr", "de", "es", "ru", "ja")
 _ARABIC_NAMES = dict(zip(LANGUAGE_PRIORITY, (
@@ -272,15 +273,19 @@ class ProviderRegistry:
             logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
                 provider.key, type(exc).__name__, monotonic()-started)
             from subtitle_download import safe_failure_detail
-            return [], (provider.key, exc.reason), True, safe_failure_detail(exc)
+            detail = safe_failure_detail(exc)
+            runtime_events.record(provider.key, "search", exc.reason, detail=detail, elapsed=monotonic()-started)
+            return [], (provider.key, exc.reason), True, detail
         except Exception as exc:
             # A defective adapter must not hide the results of other providers.
             logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
                 provider.key, type(exc).__name__, monotonic()-started)
+            runtime_events.record(provider.key, "search", "internal_error", detail="internal", elapsed=monotonic()-started)
             return [], (provider.key, "internal_error"), True, "internal"
         note = (provider.key, "partial" if partial else ("ok" if ranked else "no_valid_results"))
         logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs",
             provider.key, len(ranked), partial, monotonic()-started)
+        runtime_events.record(provider.key, "search", note[1], detail=detail, count=len(ranked), elapsed=monotonic()-started)
         return ranked, note, partial, detail
 
     def search(self, movie: MovieIdentity) -> SearchOutcome:

@@ -1,5 +1,11 @@
 """Local access policy and log sanitization; no content or task-duration filtering."""
 import functools
+from collections import deque
+from datetime import datetime, timezone
+from io import BytesIO
+from threading import Lock
+from time import monotonic
+import math
 import ipaddress
 import logging
 import os
@@ -156,3 +162,95 @@ def report_polling_error(update, error, logger):
     else:
         return False
     return True
+
+
+# A dedicated structured event buffer, not a logging handler. Never retain raw
+# LogRecords, exceptions, requests, filenames, titles, transcript text or IDs.
+_EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi",
+                            "tmdb","omdb","video","telegram"))
+_EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
+                           "translate","delivery","polling","processing"))
+_EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
+                           "provider_error","internal_error","failed","fallback","blocked"))
+_EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
+    "transport_or_json","transport","schema","size","auth","quota","rejected_link",
+    "candidate","candidate_changed","wrong_movie","wrong_subtitle","wrong_language",
+    "ambiguous_link","ambiguous_movie","search_rejected","http_encoding","subtitle_encoding",
+    "language","content","cue","timing","cue_order","cue_limit","archive_limit","unsafe_archive",
+    "ambiguous_archive","no_valid_srt","invalid_archive","pagination_unknown",
+    "pagination_inconsistent","page_limit","internal","unspecified","missing_credential",
+    "duration_policy","metadata_unavailable","cpu_fallback"))
+_EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
+
+
+class RuntimeEvents:
+    """Fixed vocabulary, bounded process-local data, safe for concurrent tasks."""
+    def __init__(self, capacity=200):
+        if type(capacity) is not int or not 1 <= capacity <= 200:
+            raise ValueError("Invalid diagnostic capacity")
+        self._events = deque(maxlen=capacity)
+        self._lock = Lock()
+        self._total = 0
+
+    def record(self, source, stage, state, *, detail="", elapsed=None, count=None):
+        if not all(type(x) is str for x in (source, stage, state)):
+            return
+        if source not in _EVENT_SOURCES or stage not in _EVENT_STAGES or state not in _EVENT_STATES:
+            return
+        # Reconstruct the detail from a known code and validated integer, not
+        # arbitrary strings. Unknown input cannot enter the report.
+        match = _EVENT_DETAIL_RE.fullmatch(detail) if type(detail) is str and len(detail) <= 48 else None
+        code = match.group(1) if match and match.group(1) in _EVENT_DETAILS else ""
+        if code and match.group(2):
+            code += " HTTP " + str(int(match.group(2)))
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row = f"{stamp} | {source} | {stage} | {state}"
+        if code:
+            row += " | " + code
+        if type(count) is int and 0 <= count <= 10000000:
+            row += f" | count={count}"
+        if type(elapsed) in (int,float) and 0 <= elapsed <= 86400 and math.isfinite(elapsed):
+            row += f" | elapsed={elapsed:.2f}s"
+        with self._lock:
+            self._events.append(row)
+            self._total += 1
+
+    def report(self):
+        with self._lock:
+            rows, total = tuple(self._events), self._total
+        version, expected = python_runtime()
+        header = ("Subot structured runtime report (UTC)\n"
+                  "Process-local only; not the full server log. No user content or credentials.\n"
+                  f"Python: {version}; target 3.11; match={expected}\n"
+                  f"Events retained: {len(rows)}; total since process start: {total}\n"
+                  "source | stage | outcome | optional fixed code and metrics\n")
+        return header + "\n".join(rows) + "\n"
+
+
+runtime_events = RuntimeEvents()
+_report_lock = Lock()
+_last_report = None
+
+
+async def runtime_report_command(update, context):
+    """Private owner only, even if called without the Telegram router."""
+    global _last_report
+    try:
+        owner = owner_id(os.getenv("BOT_OWNER_ID"))
+    except ValueError:
+        return
+    if (owner is None or getattr(getattr(update,"effective_user",None),"id",None) != owner
+            or getattr(getattr(update,"effective_chat",None),"type",None) != "private"
+            or not getattr(update,"message",None)):
+        return
+    now = monotonic()
+    with _report_lock:
+        limited = _last_report is not None and now - _last_report < 30
+        if not limited:
+            _last_report = now
+    if limited:
+        await update.message.reply_text("يمكن طلب تقرير التشغيل مرة كل 30 ثانية.")
+        return
+    with BytesIO(runtime_events.report().encode("utf-8")) as document:
+        await update.message.reply_document(document=document, filename="subot-runtime-report.txt",
+            caption="تقرير تشغيل آمن — الأحداث منذ آخر تشغيل للبوت، وليس سجل السيرفر الكامل.")
