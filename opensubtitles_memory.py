@@ -2,21 +2,32 @@
 import logging
 import json
 import sqlite3
+import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 from threading import RLock
 
 logger = logging.getLogger(__name__)
 SCHEMA = 'subot-opensubtitles-1'
+CANONICAL_POLICY = 'expanded-v2'
+LOOKUP_CACHE_SIZE = 4096
 
 
 def normalize_source(text):
     return ' '.join(str(text or '').split())
 
 
+def canonical_source(text):
+    # NFC only: do not merge casing, punctuation, accents or different words.
+    return unicodedata.normalize('NFC', normalize_source(text))
+
+
 class SubtitleCorpus:
     def __init__(self, path=None):
         self._lock = RLock()
         self._db = None
+        self._cache = OrderedDict()
+        self._canonical = False
         self.revision = 'off'
         self.hits = 0
         self.entries = 0
@@ -50,6 +61,7 @@ class SubtitleCorpus:
                         self.eligible = sum(v['eligible'] for v in values)
             except (ValueError, TypeError, RecursionError):
                 pass
+            self._canonical = meta.get('policy') == CANONICAL_POLICY
             self.revision = meta['revision']
         except (OSError, sqlite3.Error, ValueError):
             logger.warning('OpenSubtitles index unavailable; using normal translation')
@@ -59,23 +71,36 @@ class SubtitleCorpus:
         with self._lock:
             if self._db is None:
                 return None
-            try:
-                row = self._db.execute('SELECT target FROM phrases WHERE source_lang=? AND source=?',
-                                       (source_lang, normalize_source(text))).fetchone()
-                if row and row[0]:
-                    self.hits += 1
-                    return row[0]
+            source = canonical_source(text) if self._canonical else normalize_source(text)
+            if not source or len(source) > 500:
                 return None
-            except sqlite3.Error:
-                logger.warning('OpenSubtitles lookup failed; using normal translation')
-                self.close()
-                return None
+            key = (source_lang, source)
+            if key in self._cache:
+                value = self._cache[key]
+                self._cache.move_to_end(key)
+            else:
+                try:
+                    row = self._db.execute('SELECT target FROM phrases WHERE source_lang=? AND source=?',
+                                           key).fetchone()
+                except sqlite3.Error:
+                    logger.warning('OpenSubtitles lookup failed; using normal translation')
+                    self.close()
+                    return None
+                value = row[0] if row and row[0] else None
+                self._cache[key] = value
+                if len(self._cache) > LOOKUP_CACHE_SIZE:
+                    self._cache.popitem(last=False)
+            if value is not None:
+                self.hits += 1
+            return value
 
     def close(self):
         with self._lock:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+            self._cache.clear()
+            self._canonical = False
             self.revision = 'off'
             self.entries = 0
             self.scanned = self.eligible = None

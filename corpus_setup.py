@@ -12,6 +12,20 @@ from tools.build_opensubtitles import build, download
 logger = logging.getLogger(__name__)
 
 
+def configured_scan_limit():
+    # Preserve the 30M default; allow a bounded explicit expansion without
+    # modifying source code or making startup scan the corpus without limit.
+    value = os.getenv('OPENSUBTITLES_MAX_ROWS', '30000000')
+    if not value.isascii() or not value.isdecimal() or len(value) > 8:
+        logger.warning('Invalid OpenSubtitles scan limit; using default')
+        return 30_000_000
+    count = int(value)
+    if not 1_000_000 <= count <= 60_000_000:
+        logger.warning('OpenSubtitles scan limit out of range; using default')
+        return 30_000_000
+    return count
+
+
 def default_corpus_path():
     # /data is persistent only when the Space actually has a persistent mount.
     data = Path('/data')
@@ -23,7 +37,8 @@ def default_corpus_path():
 class CorpusSetup:
     def __init__(self, path, enabled=True, automatic=True, retry_seconds=900,
                  max_attempts=3, reserve_bytes=2 * 1024**3,
-                 max_rows=30_000_000, max_entries=500_000, upgrade_below=100_000):
+                 max_rows=None, max_entries=500_000, upgrade_below=100_000):
+        max_rows = configured_scan_limit() if max_rows is None else max_rows
         self.path = Path(path).resolve()
         self.enabled, self.automatic = enabled, automatic
         self.retry_seconds, self.max_attempts = retry_seconds, max_attempts
