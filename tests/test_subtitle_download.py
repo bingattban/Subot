@@ -431,3 +431,26 @@ class DownloadBudgetRecoveryTests(unittest.TestCase):
         self.assertEqual(result.selected.provider.key,"third")
         for provider in (a,b,c):
             provider.download.assert_called_once()
+
+class DownloadTargetDiagnosticTests(unittest.TestCase):
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_rejected_targets_are_classified_without_raw_values_or_network(self,conn):
+        samples=(
+            ("https://evil.invalid/private-secret","dl.subdl.com","origin"),
+            ("https://dl.subdl.com/private-secret","dl.subdl.com","path"),
+            ("https://dl.subdl.com/subtitle/a.zip?key=private-secret","dl.subdl.com","query"),
+            ("https://dl.subdl.com/subtitle/a.zip#private-secret","dl.subdl.com","fragment"),
+            ("https://www.opensubtitles.com/download/"+"a"*32+"/subfile/private-secret%2Ffile.srt",
+             "www.opensubtitles.com","filename"),
+            ("https://dl.subdl.com/subtitle/private secret.zip","dl.subdl.com","syntax"),
+        )
+        for url,host,reason in samples:
+            with self.subTest(reason=reason):
+                with self.assertLogs("subtitle_download",level="WARNING") as logs:
+                    with self.assertRaises(ProviderError):
+                        request_bytes(url,host)
+                text="\n".join(logs.output)
+                self.assertIn("reason="+reason,text)
+                self.assertNotIn("private",text)
+                self.assertNotIn("evil.invalid",text)
+        conn.assert_not_called()
