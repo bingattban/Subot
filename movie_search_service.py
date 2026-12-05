@@ -1,6 +1,7 @@
 """Reusable movie-search service; no Telegram or translation-engine coupling."""
 from movie_metadata import CombinedMovieResolver
-from providers import MovieIdentity, MovieQuery, ProviderError, ProviderRegistry, extract_http_url
+from providers import (MovieIdentity, MovieQuery, ProviderError, ProviderRegistry,
+                       ProviderAuthError, ProviderRateLimitError, ProviderConfigError, extract_http_url)
 from subtitle_download import validate_srt, safe_failure_detail
 from runtime_safety import runtime_events
 from time import monotonic
@@ -82,8 +83,8 @@ class MovieSearchService:
         """Explicit live probe, independent of normal cache and global ranking.
 
         Verify a fixed public test title. Never print response bodies, URLs,
-        credentials, subtitle text or exception messages. Download one file
-        per provider at most.
+        credentials, subtitle text or exception messages. Try at most two
+        distinct files per provider; stop on success, quota, auth or internal error.
         """
         labels = {"ok": "ناجح", "partial": "نتائج جزئية",
                   "no_valid_results": "لا نتائج مقبولة", "not_configured": "غير مهيأ",
@@ -137,17 +138,42 @@ class MovieSearchService:
                     lines.append("  تشخيص: " + detail)
                 if not outcome.candidates:
                     continue
-                ranked = outcome.candidates[0]
-                start_download = monotonic()
-                try:
-                    data = validate_srt(provider.download(ranked.candidate), ranked.language.code)
-                    runtime_events.record(provider.key, "download", "ok", count=len(data), elapsed=monotonic()-start_download)
-                    lines.append(f"  تنزيل: ناجح | {ranked.language.code} | {len(data)} bytes | {monotonic()-start_download:.1f}s")
-                except Exception as exc:
-                    runtime_events.record(provider.key, "download", getattr(exc, "reason", "internal_error"),
-                                          detail=safe_failure_detail(exc), elapsed=monotonic()-start_download)
-                    lines.append("  تنزيل: " + reason(exc) + " | " + safe_failure_detail(exc))
+                # A single bad payload/link is not proof that a source cannot
+                # deliver any file. Try one alternative only after a recoverable
+                # failure, keeping the normal language priority and identity checks.
+                # Prefer a different upstream source of the same priority when
+                # available, otherwise the next ranked candidate.
+                first = outcome.candidates[0]
+                alternatives = [item for item in outcome.candidates[1:]
+                                if item.candidate.subtitle_id != first.candidate.subtitle_id]
+                second = next((item for item in alternatives
+                               if item.language.priority == first.language.priority
+                               and first.candidate.upstream_source
+                               and item.candidate.upstream_source
+                               and item.candidate.upstream_source != first.candidate.upstream_source),
+                              alternatives[0] if alternatives else None)
+                samples = [first] + ([second] if second is not None else [])
+                for index, ranked in enumerate(samples, 1):
+                    start_download = monotonic()
+                    try:
+                        data = validate_srt(provider.download(ranked.candidate), ranked.language.code)
+                        elapsed = monotonic()-start_download
+                        runtime_events.record(provider.key, "download", "ok", count=len(data), elapsed=elapsed)
+                        lines.append(f"  تنزيل: ناجح | {ranked.language.code} | {len(data)} bytes | {elapsed:.1f}s | محاولة {index}")
+                        if index > 1:
+                            lines.append("  نجحت عينة بديلة بعد فشل الأولى؛ قابلية التنزيل جزئية.")
+                        break
+                    except Exception as exc:
+                        elapsed = monotonic()-start_download
+                        detail = safe_failure_detail(exc)
+                        state = exc.reason if isinstance(exc, ProviderError) else "internal_error"
+                        runtime_events.record(provider.key, "download", state,
+                                              detail=detail, elapsed=elapsed)
+                        lines.append(f"  تنزيل: {reason(exc)} | {detail} | محاولة {index} | {elapsed:.1f}s")
+                        if not isinstance(exc, ProviderError) or isinstance(
+                                exc, (ProviderAuthError, ProviderRateLimitError, ProviderConfigError)):
+                            break
             except Exception as exc:
                 lines.append(label + ": " + reason(exc))
-        lines.append("فحص عينة واحدة لكل مصدر، وليس ضماناً لكل الأفلام. لم يُرسل محتوى الملفات أو المفاتيح.")
+        lines.append("فحص حتى عينتين لكل مصدر عند فشل الأولى، وليس ضماناً لكل الأفلام. لم يُرسل محتوى الملفات أو المفاتيح.")
         return "\n".join(lines)
