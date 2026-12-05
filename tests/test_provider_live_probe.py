@@ -67,10 +67,54 @@ class ProbeTests(TestCase):
         self.assertIn("rows=30 accepted=0 rejected_path=30",report)
         self.assertNotIn("secret",report)
 
-    def test_only_one_candidate_downloaded(self):
+    def test_only_one_candidate_downloaded_on_success(self):
         self.a.search.return_value=ProviderBatch(tuple(SubtitleCandidate(MOVIE,"en",str(i)) for i in range(20)))
         self.s.probe_providers()
         self.a.download.assert_called_once()
+
+    def test_recoverable_failure_tries_one_distinct_alternative(self):
+        self.a.search.return_value=ProviderBatch(tuple(
+            SubtitleCandidate(MOVIE,"ar",str(i)) for i in range(20)))
+        self.a.download.side_effect=[ProviderError("Download HTTP failure",http_status=404),DATA]
+        report=self.s.probe_providers()
+        self.assertIn("http HTTP 404",report)
+        self.assertIn("نجحت عينة بديلة",report)
+        self.assertIn("محاولة 2",report)
+        self.assertEqual(self.a.download.call_count,2)
+        self.assertEqual([c.args[0].subtitle_id for c in self.a.download.call_args_list],["0","1"])
+
+    def test_both_samples_fail_with_strict_limit(self):
+        self.a.search.return_value=ProviderBatch(tuple(
+            SubtitleCandidate(MOVIE,"ar",str(i)) for i in range(20)))
+        self.a.download.side_effect=ProviderError("private-body")
+        report=self.s.probe_providers()
+        self.assertEqual(self.a.download.call_count,2)
+        self.assertNotIn("private-body",report)
+        self.assertNotIn("نجحت عينة بديلة",report)
+
+    def test_terminal_failure_does_not_retry(self):
+        from providers import ProviderConfigError
+        self.a.search.return_value=ProviderBatch(tuple(
+            SubtitleCandidate(MOVIE,"ar",str(i)) for i in range(20)))
+        for error in (ProviderAuthError("private-auth"),ProviderRateLimitError("private-quota"),
+                      ProviderConfigError("private-config"),RuntimeError("private-internal")):
+            with self.subTest(error=type(error).__name__):
+                self.a.download.reset_mock()
+                self.a.download.side_effect=error
+                report=self.s.probe_providers()
+                self.a.download.assert_called_once()
+                self.assertNotIn("private-",report)
+
+    def test_same_priority_different_upstream_is_preferred(self):
+        self.c.search.return_value=ProviderBatch((
+            SubtitleCandidate(MOVIE,"ar","one",downloads=20,upstream_source="a"),
+            SubtitleCandidate(MOVIE,"ar","two",downloads=19,upstream_source="a"),
+            SubtitleCandidate(MOVIE,"ar","three",downloads=18,upstream_source="b"),
+            SubtitleCandidate(MOVIE,"en","four",downloads=30,upstream_source="c")))
+        self.c.download.side_effect=[ProviderError("Download HTTP failure"),DATA]
+        report=self.s.probe_providers()
+        self.assertEqual([c.args[0].subtitle_id for c in self.c.download.call_args_list],["one","three"])
+        self.assertIn("نجحت عينة بديلة",report)
 
 class CommandTests(IsolatedAsyncioTestCase):
     def setUp(self):
