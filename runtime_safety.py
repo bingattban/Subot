@@ -4,12 +4,13 @@ import ipaddress
 import logging
 import os
 import re
+import sys
 from urllib.parse import urlsplit
 
 _TOKEN = re.compile(r'(?<!\d)\d{5,16}:[A-Za-z0-9_-]{20,}')
 _HF = re.compile(r'\bhf_[A-Za-z0-9]{15,}\b')
 _AUTH = re.compile(r'(?i)(\bBearer\s+)[^\s,;\"\']+')
-_QUERY = re.compile(r'(?i)([?&](?:token|tok|access_token|api_key|signature|sig|password|key|auth)=)[^&\s\"\']+')
+_QUERY = re.compile(r'(?i)([?&](?:token|tok|access_token|api_key|apikey|signature|sig|password|key|auth)=)[^&\s\"\']+')
 
 class SecretFormatter(logging.Formatter):
     def format(self, record):
@@ -17,7 +18,8 @@ class SecretFormatter(logging.Formatter):
         message = super().format(record)
         for key in ('BOT_TOKEN', 'SUBOT_HF_TOKEN', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN',
                     'TMDB_API_KEY', 'TMDB_ACCESS_TOKEN', 'SUBDL_API_KEY',
-                    'SUBSOURCE_API_KEY', 'WYZIE_API_KEY'):
+                    'SUBSOURCE_API_KEY', 'WYZIE_API_KEY', 'OMDB_API_KEY',
+                    'OPENSUBTITLES_API_KEY', 'OPENSUBTITLES_USERNAME', 'OPENSUBTITLES_PASSWORD'):
             value = os.getenv(key, '').strip()
             if value:
                 message = message.replace(value, '[REDACTED]')
@@ -98,3 +100,59 @@ def public_url_syntax(url):
 def polling_ready(application):
     return bool(application is not None and getattr(application, 'running', False)
                 and getattr(getattr(application, 'updater', None), 'running', False))
+
+
+# Keep the deployment target in sync with README metadata, Docker and CI.
+TARGET_PYTHON = (3, 11)
+
+def python_runtime(version=None):
+    version = sys.version_info if version is None else version
+    actual = tuple(version[:3])
+    return ".".join(str(part) for part in actual), actual[:2] == TARGET_PYTHON
+
+
+def telegram_builder(builder):
+    """Configure PTB's separate polling and ordinary API connections.
+
+    No new network client, proxy, or application-level upload retries.
+    Preserve the existing concurrent update limit.
+    """
+    return (builder.concurrent_updates(4)
+            .get_updates_connect_timeout(15)
+            .get_updates_read_timeout(20)
+            .connect_timeout(15)
+            .read_timeout(30)
+            .write_timeout(30)
+            .media_write_timeout(120)
+            .pool_timeout(15))
+
+
+def run_telegram_polling(application, allowed_updates):
+    # PTB handles reconnection after startup. Bound bootstrap retries; do
+    # not start a second poller or drop pending updates during recovery.
+    return application.run_polling(allowed_updates=allowed_updates,
+                                   timeout=30, bootstrap_retries=3,
+                                   drop_pending_updates=False)
+
+
+def report_polling_error(update, error, logger):
+    """Distinguish transport failures without logging request contents.
+
+    Only errors from polling (no update) are handled here. PTB owns its
+    reconnect/backoff loop. Other errors remain with the normal handler.
+    """
+    from telegram.error import NetworkError, RetryAfter, Conflict, InvalidToken
+    if update is not None:
+        return False
+    if isinstance(error, NetworkError):
+        logger.warning("Telegram polling connection interrupted (%s); library manages reconnect",
+                       type(error).__name__)
+    elif isinstance(error, RetryAfter):
+        logger.warning("Telegram polling rate limited; library manages backoff")
+    elif isinstance(error, Conflict):
+        logger.error("Telegram polling conflict; check that only one bot instance is active")
+    elif isinstance(error, InvalidToken):
+        logger.error("Telegram authentication failed; check server configuration")
+    else:
+        return False
+    return True

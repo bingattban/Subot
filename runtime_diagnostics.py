@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from runtime_safety import python_runtime
 
 
 def result(name, status, detail=''):
@@ -143,7 +144,9 @@ def render_diagnostics(service, checks):
               'manual': 'تجهيز يدوي', 'waiting': 'في الانتظار', 'downloading': 'جاري التنزيل',
               'indexing': 'جاري الفهرسة', 'preparing': 'جاري التجهيز', 'retry_wait': 'بانتظار إعادة المحاولة',
               'unavailable': 'غير متاح', 'inference_failed': 'تعذر الاستدلال', 'stopped': 'متوقف'}
-    lines = ['🔧 فحص التشغيل المحلي', 'Telegram: تم استلام أمر الفحص']
+    version, expected = python_runtime()
+    lines = ['🔧 فحص التشغيل المحلي', 'Telegram: تم استلام أمر الفحص',
+             f'Python: {version} — ' + ('مطابق للهدف 3.11' if expected else 'مختلف عن الهدف 3.11')]
     labels = {'SQLite WAL roundtrip': 'اختبار SQLite', 'FFmpeg/FFprobe roundtrip': 'اختبار الصوت FFmpeg'}
     for item in checks:
         if item['check'] in labels:
