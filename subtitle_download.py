@@ -326,41 +326,81 @@ def safe_failure_detail(exc):
     return f"{code} HTTP {status}" if type(status) is int and 100 <= status <= 599 else code
 
 def download_best(outcome, max_attempts=12):
-    """Bound retries across sources without changing the global language order."""
-
+    """Fair first pass, then reclaim unused attempts for deferred candidates."""
     if type(max_attempts) is not int or not 1 <= max_attempts <= 50:
         raise ValueError("Invalid download attempt limit")
     failed = 0
     unavailable = set()
     attempts = Counter()
+    logger = logging.getLogger(__name__)
     source_count = len({item.provider.key for item in outcome.candidates})
-    # Share the budget among available sources; retain full budget when
-    # only one has candidates. Skipped higher-priority candidates make
-    # any lower-language fallback incomplete (failed > 0).
     per_source = max(1, (max_attempts + max(1, source_count)-1)//max(1, source_count))
-    for ranked in _fair_candidates(outcome.candidates):
+    deferred = []
+    skipped = False
+
+    def attempt(ranked):
+        nonlocal failed
         key = ranked.provider.key
-        if key in unavailable or attempts[key] >= per_source:
-            continue
-        if failed >= max_attempts:
-            break
         attempts[key] += 1
         started = monotonic()
         try:
             data = ranked.provider.download(ranked.candidate)
             data = validate_srt(data, ranked.language.code)
-        except (ProviderAuthError, ProviderRateLimitError) as exc:
-            logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, safe_failure_detail(exc), monotonic()-started)
-            runtime_events.record(key, "download", exc.reason, detail=safe_failure_detail(exc), elapsed=monotonic()-started)
-            unavailable.add(ranked.provider.key)
-            failed += 1
-            continue
         except ProviderError as exc:
-            logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, safe_failure_detail(exc), monotonic()-started)
-            runtime_events.record(key, "download", exc.reason, detail=safe_failure_detail(exc), elapsed=monotonic()-started)
-            failed += 1
+            detail = safe_failure_detail(exc)
+            elapsed = monotonic()-started
+            logger.warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)",
+                           key, ranked.language.code, exc.reason, detail, elapsed)
+            runtime_events.record(key, "download", exc.reason, detail=detail, elapsed=elapsed)
+            if isinstance(exc, (ProviderAuthError, ProviderRateLimitError)):
+                unavailable.add(key)
+        except Exception:
+            # A broken adapter must not suppress other providers' downloads.
+            # Do not log arbitrary exception text, traceback or request data.
+            elapsed = monotonic()-started
+            logger.warning("Subtitle download %s language=%s failed: internal_error (%.2fs)",
+                           key, ranked.language.code, elapsed)
+            runtime_events.record(key, "download", "internal_error", detail="internal", elapsed=elapsed)
+            unavailable.add(key)
+        else:
+            elapsed = monotonic()-started
+            logger.info("Subtitle download %s language=%s succeeded (%.2fs)",
+                        key, ranked.language.code, elapsed)
+            runtime_events.record(key, "download", "ok", count=len(data), elapsed=elapsed)
+            return DownloadOutcome(ranked, data, failed, outcome.incomplete or failed > 0 or skipped)
+        failed += 1
+        return None
+
+    # Retain the existing language-first, source-fair first pass. Do not retry
+    # rejected files or spend one source's entire budget before other sources.
+    for ranked in _fair_candidates(outcome.candidates):
+        if failed >= max_attempts:
+            break
+        key = ranked.provider.key
+        if key in unavailable:
+            skipped = True
             continue
-        logging.getLogger(__name__).info("Subtitle download %s language=%s succeeded (%.2fs)", ranked.provider.key, ranked.language.code, monotonic()-started)
-        runtime_events.record(key, "download", "ok", count=len(data), elapsed=monotonic()-started)
-        return DownloadOutcome(ranked, data, failed, outcome.incomplete or failed > 0)
+        if attempts[key] >= per_source:
+            skipped = True
+            deferred.append(ranked)
+            continue
+        result = attempt(ranked)
+        if result is not None:
+            return result
+
+    # If every first-pass download failed but some overall budget remains,
+    # try previously unattempted files, in the same language/source order.
+    # An auth/quota/internal failure quarantines that provider for both passes.
+    if deferred and failed < max_attempts:
+        logger.info("Subtitle download reclaiming unused attempt budget: remaining=%d", max_attempts-failed)
+        for ranked in deferred:
+            if failed >= max_attempts:
+                break
+            if ranked.provider.key in unavailable:
+                continue
+            result = attempt(ranked)
+            if result is not None:
+                return result
+
+    logger.warning("Subtitle download exhausted: attempts=%d limit=%d", failed, max_attempts)
     raise ProviderError("No validated subtitle downloaded within attempt limit")
