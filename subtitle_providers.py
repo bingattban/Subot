@@ -10,7 +10,7 @@ import re
 import ssl
 import unicodedata
 from urllib.parse import urlencode, urlsplit
-from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail
+from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail, podnapisi_tls_context, _podnapisi_dh_error
 from collections import Counter
 from threading import Lock
 from time import monotonic
@@ -37,9 +37,14 @@ _SUBDL_PATH = _PATHS["dl.subdl.com"]
 
 
 def request_json(host, path, params, headers):
+    return _request_json(host, path, params, headers)
+
+
+def _request_json(host, path, params, headers, *, secure_dh_retry=False):
     if (host, path) not in API_ENDPOINTS:
         raise ProviderError("Unapproved API endpoint")
-    conn = http.client.HTTPSConnection(host, timeout=10, context=ssl.create_default_context())
+    context = podnapisi_tls_context() if secure_dh_retry and host == "www.podnapisi.net" else ssl.create_default_context()
+    conn = http.client.HTTPSConnection(host, timeout=10, context=context)
     try:
         conn.request("GET", path + "?" + urlencode(params), headers=headers)
         res = conn.getresponse()
@@ -63,6 +68,13 @@ def request_json(host, path, params, headers):
         if len(data) > MAX_JSON:
             raise ProviderError("Provider response too large")
         return json.loads(data)
+    except ssl.SSLError as exc:
+        if not secure_dh_retry and _podnapisi_dh_error(exc, host):
+            conn.close()
+            logging.getLogger(__name__).info("Podnapisi TLS retry without finite-field DH")
+            return _request_json(host, path, params, headers, secure_dh_retry=True)
+        logging.getLogger(__name__).warning("Subtitle API %s TLS validation or handshake failed", host)
+        raise ProviderError("Provider TLS failure") from None
     except (OSError, ValueError, http.client.HTTPException, RecursionError):
         raise ProviderError("Provider transport or JSON failure") from None
     finally:
@@ -255,7 +267,9 @@ class SubdlProvider(_MetadataProvider):
             if row.get("subdl_id") not in (None, "", 0, "0") and _id(row["subdl_id"]) != first_id:
                 rejected["movie_id"] += 1
                 continue
-            if row.get("full_season") not in (None,False,0,"0","") or row.get("ai_translated") not in (None,False,0,"0",""):
+            if (row.get("full_season") not in (None,False,0,"0","")
+                    or row.get("ai_translated") not in (None,False,0,"0","")
+                    or _number(row.get("production_type")) == 3):
                 rejected["episode_or_ai"] += 1
                 continue
             # Positive season/episode values can be uploader defaults for a
@@ -309,8 +323,12 @@ class SubdlProvider(_MetadataProvider):
                 rejected["episode"] += 1
             else:
                 rejected["path_or_language"] += 1
-        logging.getLogger(__name__).info("Subdl rows=%d accepted=%d rejected_invalid=%d rejected_movie=%d rejected_episode=%d rejected_path_or_language=%d rejected_language=%d rejected_pack_or_ai=%d",
-            len(rows), len(output), rejected["invalid_row"], rejected["movie_id"], rejected["episode"], rejected["path_or_language"], rejected["language"], rejected["episode_or_ai"])
+                if not path:
+                    rejected["path"] += 1
+                if not parent_lang:
+                    rejected["missing_language"] += 1
+        logging.getLogger(__name__).info("Subdl rows=%d accepted=%d rejected_invalid=%d rejected_movie=%d rejected_episode=%d rejected_path_or_language=%d rejected_language=%d rejected_pack_or_ai=%d rejected_path=%d missing_language=%d",
+            len(rows), len(output), rejected["invalid_row"], rejected["movie_id"], rejected["episode"], rejected["path_or_language"], rejected["language"], rejected["episode_or_ai"], rejected["path"], rejected["missing_language"])
         return output, len(rows) >= SUBDL_LIMIT
 
     def search(self, movie):
@@ -320,12 +338,16 @@ class SubdlProvider(_MetadataProvider):
         else:
             params["imdb_id"] = movie.imdb_id
         candidates, partial = {}, False
+        completed = 0
+        quota_or_auth = False
 
         def collect(languages):
+            nonlocal completed
             query = dict(params)
             if languages:
                 query["languages"] = languages
             rows, capped = self._search_once(movie, query)
+            completed += 1
             for item in rows:
                 key = (item.subtitle_id, normalize_language(item.language).code)
                 candidates.setdefault(key, item)
@@ -354,9 +376,26 @@ class SubdlProvider(_MetadataProvider):
                 if not candidates:
                     raise
                 partial = True
+                quota_or_auth = True
                 break
             except ProviderError:
                 partial = True
+        # Search a second verified identifier only if the initial search
+        # found no usable files; never relax movie identity or quota guards.
+        if not candidates and completed and not quota_or_auth and movie.tmdb_id and movie.imdb_id:
+            params.pop("tmdb_id", None)
+            params["imdb_id"] = movie.imdb_id
+            logging.getLogger(__name__).info("Subdl alternate verified identifier search")
+            for languages in (grouped, None):
+                try:
+                    partial = collect(languages) or partial
+                except (ProviderRateLimitError, ProviderAuthError):
+                    if not candidates:
+                        raise
+                    partial = True
+                    break
+                except ProviderError:
+                    partial = True
         return ProviderBatch(tuple(candidates.values()), partial)
 
 
@@ -788,13 +827,19 @@ class PodnapisiProvider(SubtitleProvider):
                     if not found:
                         raise
                     return ProviderBatch(tuple(found.values()), True)
+                if isinstance(data, dict) and "page" in data and _number(data["page"]) != page:
+                    partial = True
+                    break
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
                     f = row.get("movie")
-                    if not isinstance(f, dict) or f.get("type") != "movie" or _number(f.get("year")) != movie.year:
+                    if not isinstance(f, dict) or str(f.get("type", "")).casefold() != "movie" or _number(f.get("year")) != movie.year:
                         continue
-                    if f.get("episode_info") not in (None, "", {}, []) or _title_key(f.get("title")) != _title_key(movie.title):
+                    episode = f.get("episode_info")
+                    empty_episode = episode in (None, "", {}, []) or (isinstance(episode, dict)
+                        and set(episode) <= {"season", "episode"} and all(v in (None, "", 0, "0") for v in episode.values()))
+                    if not empty_episode or _title_key(f.get("title")) != _title_key(movie.title):
                         continue
                     explicit = ("imdb_id","imdbId","imdb","tmdb_id","tmdbId")
                     if any(f.get(k) not in (None,"") for k in explicit):
@@ -806,7 +851,9 @@ class PodnapisiProvider(SubtitleProvider):
                     flags = row.get("flags", [])
                     if not isinstance(flags,list) or any(x in flags for x in ("machine_translated","ai_translated","foreign_only")):
                         continue
-                    release = next((v for v in row.get("releases", []) if isinstance(v,str)), "") if isinstance(row.get("releases"),list) else ""
+                    releases = [v for key in ("releases", "custom_releases")
+                                for v in (row[key] if isinstance(row.get(key), list) else []) if isinstance(v, str)]
+                    release = next((v for v in releases if v.strip()), "")
                     item = SubtitleCandidate(movie, lang.code, pid, " ".join(release.split())[:300],
                         _number(row.get("downloads")) or 0, "hearing_impaired" in flags)
                     if pid in found and found[pid].language != item.language:
@@ -827,7 +874,11 @@ class PodnapisiProvider(SubtitleProvider):
         if not self.configured() or not isinstance(candidate, SubtitleCandidate) or not _id(candidate.subtitle_id):
             raise ProviderError("Invalid subtitle candidate")
         url = "https://www.podnapisi.net/subtitles/" + candidate.subtitle_id + "/download?container=zip"
-        return validate_payload(self._download_transport(url, self.host, ""), candidate.language)
+        try:
+            return validate_payload(self._download_transport(url, self.host, ""), candidate.language)
+        except ProviderError as exc:
+            logging.getLogger(__name__).warning("Subtitle source podnapisi download rejected: %s", safe_failure_detail(exc))
+            raise
 
 
 def build_provider_registry():

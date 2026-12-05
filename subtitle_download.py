@@ -70,7 +70,25 @@ def _target(url, host):
         raise ProviderError("Unapproved subtitle download target") from None
 
 
+def podnapisi_tls_context():
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    # Exclude finite-field DH without reducing certificate verification,
+    # hostname verification or the default OpenSSL security level.
+    context.set_ciphers("DEFAULT:!DH:!DHE:!ADH:!aNULL:!eNULL")
+    return context
+
+
+def _podnapisi_dh_error(exc, host):
+    return (host == "www.podnapisi.net" and isinstance(exc, ssl.SSLError)
+            and getattr(exc, "reason", None) == "DH_KEY_TOO_SMALL")
+
+
 def request_bytes(url, host, api_key=""):
+    return _request_bytes(url, host, api_key)
+
+
+def _request_bytes(url, host, api_key="", *, secure_dh_retry=False):
     """HTTPS only, no redirects, no compressed HTTP bodies or cross-host keys."""
     path, params = _target(url, host)
     headers = {"Accept": "application/zip, application/octet-stream, text/plain, application/x-subrip",
@@ -91,7 +109,8 @@ def request_bytes(url, host, api_key=""):
             raise ProviderError("Unapproved subtitle download target")
         headers["User-Agent"] = "Subot v1.0"
     # Subdl anonymous download: avoid paid authentication unless configured later.
-    conn = http.client.HTTPSConnection(host, timeout=30, context=ssl.create_default_context())
+    context = podnapisi_tls_context() if secure_dh_retry and host == "www.podnapisi.net" else ssl.create_default_context()
+    conn = http.client.HTTPSConnection(host, timeout=30, context=context)
     try:
         query = urlsplit(url).query if host == "sub.wyzie.io" and "tok" in params else urlencode(params)
         conn.request("GET", path + ("?" + query if query else ""), headers=headers)
@@ -112,6 +131,13 @@ def request_bytes(url, host, api_key=""):
         if not data or len(data) > MAX_DOWNLOAD or (length is not None and len(data) != int(length)):
             raise ProviderError("Download size invalid")
         return data
+    except ssl.SSLError as exc:
+        if not secure_dh_retry and _podnapisi_dh_error(exc, host):
+            conn.close()
+            logging.getLogger(__name__).info("Podnapisi TLS retry without finite-field DH")
+            return _request_bytes(url, host, api_key, secure_dh_retry=True)
+        logging.getLogger(__name__).warning("Subtitle file %s TLS validation or handshake failed", host)
+        raise ProviderError("Download TLS failure") from None
     except (OSError, ValueError, http.client.HTTPException):
         raise ProviderError("Download transport failure") from None
     finally:
@@ -250,6 +276,7 @@ _FAILURE_CODES = {
     "Download rate limited": "quota",
     "Download HTTP failure": "http",
     "Download transport failure": "transport",
+    "Download TLS failure": "tls",
     "Unexpected HTTP content encoding": "http_encoding",
     "Download size invalid": "size",
     "Invalid download size": "size",
