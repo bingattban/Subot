@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from video_duration import VideoDurationError
 from long_audio import ChunkFallbackError
+from runtime_safety import RuntimeEvents
 
 ROOT=Path(__file__).resolve().parents[1]
 URL="https://example.com/video?sig=synthetic"
@@ -23,7 +24,8 @@ def real_orchestrator():
     env={"ProgressCallback":object,"Dict":dict,"VideoDurationError":VideoDurationError,
          "ChunkFallbackError":ChunkFallbackError,
          "require_video_info":lambda data:data["duration"],"check_audio_duration":Mock(return_value=60),
-         "Path":Path,"shutil":Mock(),"logger":Mock()}
+         "Path":Path,"shutil":Mock(),"logger":Mock(),
+         "runtime_events":RuntimeEvents()}
     exec(compile(ast.Module(body=[fn],type_ignores=[]),"<orchestration>","exec"),env)
     return env[fn.name],env
 
@@ -138,6 +140,7 @@ class WhisperCacheTests(TestCase):
         self.s.gpu_audio.transcribe.side_effect=ChunkFallbackError("synthetic double failure")
         with self.assertRaises(ChunkFallbackError):
             self.run_job()
+        self.assertIn("| video | transcribe | failed",self.env["runtime_events"].report())
         self.s._get_whisper_model.assert_not_called()
         self.s._transcribe_audio.assert_not_called()
         self.s.long_audio.transcribe.assert_not_called()
@@ -172,6 +175,10 @@ class WhisperCacheTests(TestCase):
 
     def test_error_logs_do_not_include_raw_secret(self):
         self.s._download_video_audio_only.side_effect=RuntimeError("private-secret")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError,"private-secret"):
             self.run_job()
         self.assertNotIn("private-secret",str(self.env["logger"].error.call_args))
+        report=self.env["runtime_events"].report()
+        self.assertIn("| video | transcribe | failed",report)
+        self.assertNotIn("private-secret",report)
+        self.assertNotIn(URL,report)
