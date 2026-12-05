@@ -14,7 +14,8 @@ from telegram.ext import (
 )
 
 from config import BOT_TOKEN, LOG_LEVEL
-from runtime_safety import configure_logging, owner_id, owner_only, polling_ready
+from runtime_safety import (configure_logging, owner_id, owner_only, polling_ready,
+                            python_runtime, telegram_builder, run_telegram_polling, report_polling_error)
 
 # إعداد الـ Logging قبل إنشاء الخدمة.
 configure_logging(getattr(logging, LOG_LEVEL, logging.INFO))
@@ -76,6 +77,8 @@ async def error_handler(
 ):
     """تسجيل أي خطأ غير معالج داخل Telegram Application."""
     error = context.error
+    if report_polling_error(update, error, logger):
+        return
 
     if error is not None:
         logger.error(
@@ -95,6 +98,11 @@ async def error_handler(
 def main(serve_web=True):
     """تشغيل خادم Hugging Face وبوت Telegram."""
     global _polling_application
+    version, expected = python_runtime()
+    if expected:
+        logger.info("Python runtime %s matches deployment target 3.11", version)
+    else:
+        logger.warning("Python runtime %s differs from deployment target 3.11; compatibility mode", version)
     owner = owner_id(os.getenv("BOT_OWNER_ID"))
     if owner is None:
         logger.warning("BOT_OWNER_ID is not configured; bot access is unrestricted")
@@ -105,12 +113,7 @@ def main(serve_web=True):
         logger.info("واجهة Gradio تعمل؛ تشغيل Telegram دون خادم Flask إضافي")
 
     # تبقى الطلبات الأخرى في الانتظار بينما تعمل مهمة واحدة.
-    application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .concurrent_updates(4)
-        .build()
-    )
+    application = telegram_builder(Application.builder().token(BOT_TOKEN)).build()
 
     application.add_handler(
         CommandHandler(
@@ -152,7 +155,7 @@ def main(serve_web=True):
     subtitle_service.nllb_setup.start()
     _polling_application = application
     try:
-        application.run_polling(allowed_updates=Update.ALL_TYPES)
+        run_telegram_polling(application, Update.ALL_TYPES)
     finally:
         _polling_application = None
         subtitle_service.corpus_setup.stop()
