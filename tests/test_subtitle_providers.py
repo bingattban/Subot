@@ -252,3 +252,43 @@ class SignedPathTests(unittest.TestCase):
         with self.assertRaises(ProviderError) as err:
             request_json("www.podnapisi.net","/subtitles/search/advanced",{}, {})
         self.assertEqual(safe_failure_detail(err.exception),"dns")
+
+class SubSourceLanguageRecoveryTests(unittest.TestCase):
+    def test_capped_unknown_pages_recover_arabic_without_false_completeness(self):
+        calls=[]
+        def transport(host,path,params,headers):
+            calls.append(dict(params))
+            if path.endswith("/movies/search"):
+                return ss_movie()
+            if "language" not in params:
+                return {"data":[{"subtitleId":i+1,"movieId":9,"language":"English"} for i in range(100)]}
+            if params["language"]=="arabic":
+                return {"data":[{"subtitleId":101,"movieId":9,"language":"Arabic"},
+                                {"subtitleId":102,"movieId":8,"language":"Arabic"},
+                                {"subtitleId":103,"movieId":9,"language":"English"},
+                                {"subtitleId":104,"movieId":9,"language":"Arabic","isForced":True}]}
+            return {"data":[]}
+        p=SubSourceProvider(api_key="synthetic",transport=transport)
+        result=ProviderRegistry([p]).search(MOVIE)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(result.candidates[0].candidate.subtitle_id,"101")
+        self.assertEqual(result.candidates[0].language.code,"ar")
+        self.assertEqual(len(result.candidates),101)
+        self.assertEqual(len(calls),9)
+
+    def test_language_recovery_stops_at_quota_and_preserves_results(self):
+        calls=[]
+        def transport(host,path,params,headers):
+            calls.append(dict(params))
+            if path.endswith("/movies/search"):
+                return ss_movie()
+            if "language" not in params:
+                return {"data":[{"subtitleId":i+1,"movieId":9,"language":"English"} for i in range(100)]}
+            if params["language"]=="arabic":
+                return {"data":[{"subtitleId":101,"movieId":9,"language":"Arabic"}]}
+            raise ProviderRateLimitError("quota")
+        p=SubSourceProvider(api_key="synthetic",transport=transport)
+        result=ProviderRegistry([p]).search(MOVIE)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(result.candidates[0].language.code,"ar")
+        self.assertEqual(len(calls),4)
