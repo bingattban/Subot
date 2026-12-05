@@ -50,9 +50,9 @@ def _request_json(host, path, params, headers, *, secure_dh_retry=False):
         res = conn.getresponse()
         logging.getLogger(__name__).info("Subtitle API %s HTTP %d", host, res.status)
         if res.status in (401, 403):
-            raise ProviderAuthError("Provider authorization failed")
+            raise ProviderAuthError("Provider authorization failed", http_status=res.status)
         if res.status in (402, 429):
-            raise ProviderRateLimitError("Provider rate limit")
+            raise ProviderRateLimitError("Provider rate limit", http_status=res.status)
         if res.status == 404 and host == "sub.wyzie.io" and path == "/search":
             raw = res.read(16385)
             if isinstance(raw, bytes) and len(raw) <= 16384:
@@ -63,7 +63,7 @@ def _request_json(host, path, params, headers, *, secure_dh_retry=False):
                 if isinstance(error, dict) and error.get("message") == "No subtitles found":
                     return []
         if res.status != 200:
-            raise ProviderError("Provider HTTP failure")
+            raise ProviderError("Provider HTTP failure", http_status=res.status)
         data = res.read(MAX_JSON + 1)
         if len(data) > MAX_JSON:
             raise ProviderError("Provider response too large")
@@ -235,7 +235,7 @@ class SubdlProvider(_MetadataProvider):
             raise ProviderError("Invalid Subdl candidate")
         return self._download(candidate, "https://dl.subdl.com" + candidate.subtitle_id, "dl.subdl.com")
 
-    def _search_once(self, movie, params):
+    def _search_once(self, movie, params, diagnostics=None):
         data = self._request("/api/v1/subtitles", params, False)
         if not isinstance(data, dict) or data.get("status") is not True:
             # The service can report a title miss as HTTP 200/status=false.
@@ -329,6 +329,10 @@ class SubdlProvider(_MetadataProvider):
                     rejected["missing_language"] += 1
         logging.getLogger(__name__).info("Subdl rows=%d accepted=%d rejected_invalid=%d rejected_movie=%d rejected_episode=%d rejected_path_or_language=%d rejected_language=%d rejected_pack_or_ai=%d rejected_path=%d missing_language=%d",
             len(rows), len(output), rejected["invalid_row"], rejected["movie_id"], rejected["episode"], rejected["path_or_language"], rejected["language"], rejected["episode_or_ai"], rejected["path"], rejected["missing_language"])
+        if diagnostics is not None:
+            diagnostics.update(rows=len(rows), accepted=len(output), rejected_path=rejected["path"],
+                               rejected_episode=rejected["episode"] + rejected["episode_or_ai"],
+                               rejected_language=rejected["language"] + rejected["missing_language"])
         return output, len(rows) >= SUBDL_LIMIT
 
     def search(self, movie):
@@ -340,13 +344,14 @@ class SubdlProvider(_MetadataProvider):
         candidates, partial = {}, False
         completed = 0
         quota_or_auth = False
+        diagnostics = Counter()
 
         def collect(languages):
             nonlocal completed
             query = dict(params)
             if languages:
                 query["languages"] = languages
-            rows, capped = self._search_once(movie, query)
+            rows, capped = self._search_once(movie, query, diagnostics)
             completed += 1
             for item in rows:
                 key = (item.subtitle_id, normalize_language(item.language).code)
@@ -396,7 +401,8 @@ class SubdlProvider(_MetadataProvider):
                     break
                 except ProviderError:
                     partial = True
-        return ProviderBatch(tuple(candidates.values()), partial)
+        detail = " ".join(f"{k}={diagnostics[k]}" for k in ("rows", "accepted", "rejected_path", "rejected_episode", "rejected_language"))
+        return ProviderBatch(tuple(candidates.values()), partial, detail)
 
 
 class SubSourceProvider(_MetadataProvider):
@@ -483,7 +489,7 @@ class SubSourceProvider(_MetadataProvider):
             else:
                 # Pagination schema not verified live: retain candidates and
                 # avoid claiming completeness on unpaginated/unknown payloads.
-                return ProviderBatch(tuple(output), True)
+                return ProviderBatch(tuple(output), True, "pagination_unknown")
             if not rows or not new:
                 return ProviderBatch(tuple(output), True)
         return ProviderBatch(tuple(output), True)
@@ -646,13 +652,13 @@ def request_opensubtitles(host, method, path, params, headers, payload=None):
         if 300 <= res.status < 400:
             # The Location may contain a signed link or private data. Do not
             # read, log, or follow it. Distinguish this from an empty search.
-            raise ProviderError("OpenSubtitles unexpected redirect")
+            raise ProviderError("OpenSubtitles unexpected redirect", http_status=res.status)
         if res.status in (401, 403):
-            raise ProviderAuthError("Provider authorization failed")
+            raise ProviderAuthError("Provider authorization failed", http_status=res.status)
         if res.status in (402, 406, 429):
-            raise ProviderRateLimitError("Provider rate limit")
+            raise ProviderRateLimitError("Provider rate limit", http_status=res.status)
         if res.status != 200:
-            raise ProviderError("Provider HTTP failure")
+            raise ProviderError("Provider HTTP failure", http_status=res.status)
         raw = res.read(MAX_JSON + 1)
         if len(raw) > MAX_JSON:
             raise ProviderError("Provider response too large")
@@ -750,7 +756,10 @@ class OpenSubtitlesProvider(SubtitleProvider):
                    _number(a.get("download_count")) or 0, a.get("hearing_impaired") in (True, 1, "1"))]
 
     def search(self, movie):
-        base = {"type": "movie", "ai_translated": "exclude", "machine_translated": "exclude",
+        # machine_translated=exclude is the documented default; explicitly
+        # sending default parameters triggers canonical HTTP redirects.
+        # The candidate filter still rejects machine-translated rows.
+        base = {"type": "movie", "ai_translated": "exclude",
                 "order_by": "download_count", "order_direction": "desc"}
         if movie.imdb_id:
             base["imdb_id"] = int(movie.imdb_id[2:])

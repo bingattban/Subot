@@ -1,7 +1,7 @@
 """Reusable movie-search service; no Telegram or translation-engine coupling."""
 from movie_metadata import CombinedMovieResolver
 from providers import MovieIdentity, MovieQuery, ProviderError, ProviderRegistry, extract_http_url
-from subtitle_download import validate_srt
+from subtitle_download import validate_srt, safe_failure_detail
 from time import monotonic
 from subtitle_download import download_best
 from subtitle_providers import build_provider_registry
@@ -131,6 +131,9 @@ class MovieSearchService:
                 outcome = ProviderRegistry([provider]).search(movie)
                 status = labels.get(outcome.notes[0][1], labels["internal_error"])
                 lines.append(f"{label}: {status} | نتائج مقبولة: {len(outcome.candidates)} | {monotonic()-started:.1f}s")
+                detail = dict(outcome.details).get(provider.key)
+                if detail:
+                    lines.append("  تشخيص: " + detail)
                 if not outcome.candidates:
                     continue
                 ranked = outcome.candidates[0]
@@ -139,7 +142,7 @@ class MovieSearchService:
                     data = validate_srt(provider.download(ranked.candidate), ranked.language.code)
                     lines.append(f"  تنزيل: ناجح | {ranked.language.code} | {len(data)} bytes | {monotonic()-start_download:.1f}s")
                 except Exception as exc:
-                    lines.append("  تنزيل: " + reason(exc))
+                    lines.append("  تنزيل: " + reason(exc) + " | " + safe_failure_detail(exc))
             except Exception as exc:
                 lines.append(label + ": " + reason(exc))
         lines.append("فحص عينة واحدة لكل مصدر، وليس ضماناً لكل الأفلام. لم يُرسل محتوى الملفات أو المفاتيح.")

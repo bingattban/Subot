@@ -117,11 +117,11 @@ def _request_bytes(url, host, api_key="", *, secure_dh_retry=False):
         res = conn.getresponse()
         logging.getLogger(__name__).info("Subtitle file %s HTTP %d", host, res.status)
         if res.status in (401, 403):
-            raise ProviderAuthError("Download authorization failed")
+            raise ProviderAuthError("Download authorization failed", http_status=res.status)
         if res.status in (402, 429):
-            raise ProviderRateLimitError("Download rate limited")
+            raise ProviderRateLimitError("Download rate limited", http_status=res.status)
         if res.status != 200:
-            raise ProviderError("Download HTTP failure")
+            raise ProviderError("Download HTTP failure", http_status=res.status)
         if (res.getheader("Content-Encoding") or "identity").lower() != "identity":
             raise ProviderError("Unexpected HTTP content encoding")
         length = res.getheader("Content-Length")
@@ -262,6 +262,20 @@ def _fair_candidates(candidates):
 # Only fixed, locally defined messages may become diagnostic codes.
 # Never log a third-party exception body, URL, token or subtitle contents.
 _FAILURE_CODES = {
+    "Provider authorization failed": "auth",
+    "Provider rate limit": "quota",
+    "Provider HTTP failure": "http",
+    "Provider TLS failure": "tls",
+    "Provider transport or JSON failure": "transport_or_json",
+    "Provider response too large": "size",
+    "Unexpected provider response": "schema",
+    "OpenSubtitles unexpected redirect": "redirect",
+    "Subdl rejected search": "search_rejected",
+    "Invalid Subdl response": "schema",
+    "Subdl movie identity mismatch": "wrong_movie",
+    "Subdl subtitles lack movie identity": "wrong_movie",
+    "Provider rejected search": "search_rejected",
+    "Ambiguous SubSource movie identity": "ambiguous_movie",
     "Invalid Subdl candidate": "candidate",
     "Invalid SubSource candidate": "candidate",
     "Invalid Wyzie candidate": "candidate",
@@ -298,7 +312,11 @@ _FAILURE_CODES = {
 }
 
 def safe_failure_detail(exc):
-    return _FAILURE_CODES.get(str(exc), "unspecified") if isinstance(exc, ProviderError) else "internal"
+    if not isinstance(exc, ProviderError):
+        return "internal"
+    code = _FAILURE_CODES.get(str(exc), "unspecified")
+    status = getattr(exc, "http_status", None)
+    return f"{code} HTTP {status}" if type(status) is int and 100 <= status <= 599 else code
 
 def download_best(outcome, max_attempts=12):
     """Bound retries across sources without changing the global language order."""
