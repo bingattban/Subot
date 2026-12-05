@@ -36,6 +36,21 @@ class IntegrationTests(IsolatedAsyncioTestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    async def test_stage_logging_no_title_or_raw_error(self):
+        u=update(text="Private Test Title 2010")
+        with self.assertLogs("movie_telegram", level="INFO") as logs:
+            await self.bot.handle(u,None)
+        output="\n".join(logs.output)
+        for stage in ("metadata_search", "resolve", "subtitle_search", "delivery"):
+            self.assertIn("stage="+stage,output)
+        self.assertIn("outcome=ok bytes=",output)
+        self.assertNotIn("Private Test Title",output)
+        self.s.search_movies.side_effect=ProviderError("private-secret-message")
+        with self.assertLogs("movie_telegram",level="INFO") as errors:
+            await self.bot.handle(u,None)
+        self.assertIn("outcome=failed_or_cancelled", "\n".join(errors.output))
+        self.assertNotIn("private-secret-message","\n".join(errors.output))
+
     async def test_original_file_and_language_caption(self):
         u=update()
         sent=[]

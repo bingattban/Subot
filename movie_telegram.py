@@ -139,7 +139,8 @@ class MovieTelegram:
             self._prune()
             self._clear_owner(owner)
             await message.reply_text("جاري البحث عن الفيلم والترجمات الجاهزة…")
-            matches = await asyncio.to_thread(self.service.search_movies, query)
+            matches = await self._timed_stage("metadata_search", self.service.search_movies, query)
+            logger.info("Movie metadata choices=%d incomplete=%s",len(matches.choices),matches.incomplete)
             if not matches.choices:
                 await message.reply_text("لم أجد فيلماً مطابقاً." if not matches.incomplete else
                                          "تعذر التحقق من جميع نتائج البحث. حاول مجدداً.")
@@ -202,10 +203,25 @@ class MovieTelegram:
                 self._pending[token] = replace(pending, expires=self._clock()+SELECTION_TTL)
             self._active.discard(owner)
 
+    async def _timed_stage(self, stage, fn, *args):
+        # Callers supply only fixed stage labels; never log args or results.
+        started = self._clock()
+        logger.info("Movie request stage=%s started", stage)
+        try:
+            result = await asyncio.to_thread(fn, *args)
+        except BaseException:
+            logger.info("Movie request stage=%s outcome=failed_or_cancelled elapsed=%.2fs",
+                        stage, max(0,self._clock()-started))
+            raise
+        logger.info("Movie request stage=%s outcome=returned elapsed=%.2fs",
+                    stage, max(0,self._clock()-started))
+        return result
+
     async def _deliver(self, message, matches, tmdb_id=None):
-        movie = await asyncio.to_thread(self.service.resolve_movie, matches, tmdb_id)
-        result = await asyncio.to_thread(self.service.find_subtitle, movie)
+        movie = await self._timed_stage("resolve", self.service.resolve_movie, matches, tmdb_id)
+        result = await self._timed_stage("subtitle_search", self.service.find_subtitle, movie)
         if result is None:
+            logger.info("Movie request outcome=no_subtitle")
             await message.reply_text("لم أجد ترجمة جاهزة لدى المصادر المفعلة.")
             return False
         selected = result.selected
@@ -222,9 +238,17 @@ class MovieTelegram:
         )
         if result.incomplete:
             caption += "\nتنبيه: لم يكتمل التحقق من كل النتائج أو التنزيلات."
-        with io.BytesIO(result.data) as data:
-            await message.reply_document(document=data,
-                filename=_filename(movie,selected.language),caption=caption,parse_mode=None)
+        started = self._clock()
+        try:
+            with io.BytesIO(result.data) as data:
+                await message.reply_document(document=data,
+                    filename=_filename(movie,selected.language),caption=caption,parse_mode=None)
+        except BaseException:
+            logger.info("Movie request stage=delivery outcome=failed_or_cancelled elapsed=%.2fs",
+                        max(0,self._clock()-started))
+            raise
+        logger.info("Movie request stage=delivery outcome=ok bytes=%d incomplete=%s elapsed=%.2fs",
+                    len(result.data),result.incomplete,max(0,self._clock()-started))
         return True
 
 movie_telegram = MovieTelegram()

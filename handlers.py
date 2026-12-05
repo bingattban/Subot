@@ -543,6 +543,8 @@ async def _handle_job(update, url, resume_url, record):
     async with job_semaphore:
         record.activate()
         if resume_url and await _run_service(subtitle_service.resume_store.latest, _resume_owner(update)) != resume_url:
+            record.note("failed")
+            logger.info("Video resume request no matching pending job")
             await _safe_edit(processing_msg, "لا توجد مهمة مطابقة تحتاج إلى الاستئناف الآن.")
             return
         job_id = secrets.token_hex(8)
@@ -563,6 +565,8 @@ async def _handle_job(update, url, resume_url, record):
             )
 
             if not is_valid:
+                record.note("failed")
+                logger.info("Video request rejected: invalid URL syntax")
                 await _safe_edit(processing_msg,
                     "❌ رابط غير صالح. الرجاء إرسال رابط فيديو صحيح."
                 )
@@ -591,6 +595,7 @@ async def _handle_job(update, url, resume_url, record):
             )
 
             if not video_info:
+                record.note("failed")
                 await _safe_edit(processing_msg,
                     "❌ فشل في استخراج معلومات الفيديو."
                 )

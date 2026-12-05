@@ -2,6 +2,10 @@
 from dataclasses import dataclass, field
 import math
 import time
+import logging
+import secrets
+
+logger = logging.getLogger(__name__)
 
 STAGES = {
     'queued': 'في الانتظار', 'validate': 'التحقق من الرابط',
@@ -39,16 +43,52 @@ class JobStatus:
     stage: str = 'queued'
     percent: int | None = None
     engines: set = field(default_factory=set)
+    trace: str = field(default_factory=lambda: secrets.token_hex(6), init=False, repr=False)
+    _stage_started: float = field(init=False, repr=False)
+    _logged_bucket: int = field(default=-1, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+
     def __post_init__(self):
         self.created = self.clock()
+        self._stage_started = self.created
+        logger.info("Video job %s stage=queued", self.trace)
+
     def activate(self):
         self.started = self.clock()
         self.note('validate')
+
     def note(self, stage, percent=None, engines=()):
-        self.stage = stage if stage in STAGES else 'validate'
+        if self._closed:
+            return
+        # Only log known stage identifiers, finite progress and elapsed time.
+        # The random trace is unrelated to the URL, title or Telegram identity.
+        stage = stage if isinstance(stage, str) and stage in STAGES else 'validate'
+        now = self.clock()
+        if stage != self.stage:
+            logger.info("Video job %s stage=%s ended elapsed=%.2fs next=%s",
+                        self.trace, self.stage, max(0, now-self._stage_started), stage)
+            self._stage_started = now
+            self._logged_bucket = -1
+            logger.info("Video job %s stage=%s started", self.trace, stage)
+        self.stage = stage
         n = number(percent)
         self.percent = min(100, int(n)) if n is not None else None
         self.engines.update(e for e in engines if isinstance(e, str) and e in ENGINES)
+        if self.percent is not None:
+            bucket = self.percent // 10
+            if bucket > self._logged_bucket:
+                self._logged_bucket = bucket
+                logger.info("Video job %s stage=%s progress=%d%% elapsed=%.2fs",
+                            self.trace, self.stage, self.percent, max(0, now-self._stage_started))
+
+    def finish(self):
+        if self._closed:
+            return
+        self._closed = True
+        outcome = self.stage if self.stage in ("done", "failed") else "ended_without_completion"
+        logger.info("Video job %s outcome=%s final_stage=%s elapsed=%.2fs stage_elapsed=%.2fs",
+                    self.trace, outcome, self.stage, max(0,self.elapsed()),
+                    max(0,self.clock()-self._stage_started))
     def event(self, payload):
         self.note(payload.get('stage'), payload.get('percent'), payload.get('engines') or ())
     def elapsed(self):
@@ -70,6 +110,7 @@ class JobRegistry:
         self.jobs.append(item)
         return item
     def remove(self, item):
+        item.finish()
         self.jobs = [j for j in self.jobs if j is not item]
     def render(self, owner):
         jobs = [j for j in self.jobs if owner is not None and j.owner == owner]
