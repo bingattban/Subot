@@ -369,27 +369,29 @@ def download_best(outcome, max_attempts=12):
     # Stable ordering preserves the registry's quality tie-breaks.
     ordered = sorted(outcome.candidates, key=lambda item: item.language.priority)
     groups = [tuple(group) for _, group in groupby(ordered, key=lambda item: item.language.priority)]
+    group_sources = [{item.provider.key for item in group} for group in groups]
     for index, group in enumerate(groups):
-        group_attempted = False
+        tried_sources = set()
         for ranked in _fair_candidates(group):
             if failed >= max_attempts:
                 break
             if ranked.provider.key in unavailable:
                 skipped = True
                 continue
-            # Reserve one attempt per reachable lower-priority group, up to
-            # the remaining budget minus one. Always try at least one file
-            # in the current group before reserving space for later groups.
+            # The first round across distinct providers in the current
+            # language takes precedence over reserving lower-language attempts.
+            # Only repeated attempts may consume the fallback reserve after
+            # all reachable providers in this group have had a first chance.
             # Recompute availability after auth/quota/internal failures.
-            reachable = sum(any(item.provider.key not in unavailable for item in later)
-                            for later in groups[index+1:])
+            reachable = sum(bool(sources - unavailable)
+                            for sources in group_sources[index+1:])
             remaining = max_attempts - failed
-            if group_attempted and remaining <= reachable:
+            if ranked.provider.key in tried_sources and remaining <= reachable:
                 skipped = True
                 logger.info("Subtitle download priority fallback: remaining=%d lower_groups=%d",
                             remaining, reachable)
                 break
-            group_attempted = True
+            tried_sources.add(ranked.provider.key)
             result = attempt(ranked)
             if result is not None:
                 return result
