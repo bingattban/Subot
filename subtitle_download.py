@@ -326,7 +326,7 @@ def safe_failure_detail(exc):
     return f"{code} HTTP {status}" if type(status) is int and 100 <= status <= 599 else code
 
 def download_best(outcome, max_attempts=12):
-    """Try language groups in priority order, rotating sources within each group."""
+    """Prefer higher languages while reserving bounded fallback attempts."""
     if type(max_attempts) is not int or not 1 <= max_attempts <= 50:
         raise ValueError("Invalid download attempt limit")
     failed = 0
@@ -366,21 +366,35 @@ def download_best(outcome, max_attempts=12):
         failed += 1
         return None
 
-    # The registry normally supplies sorted results. Sort defensively by
-    # priority only (stable: keep existing quality and provider tie-breaks).
+    # Stable ordering preserves the registry's quality tie-breaks.
     ordered = sorted(outcome.candidates, key=lambda item: item.language.priority)
-    # Each language group is exhausted before considering a lower priority,
-    # unless the total attempt budget runs out. No per-provider quota can
-    # defer an otherwise eligible Arabic file behind a foreign-language file.
-    for ranked in _fair_candidates(ordered):
+    groups = [tuple(group) for _, group in groupby(ordered, key=lambda item: item.language.priority)]
+    for index, group in enumerate(groups):
+        group_attempted = False
+        for ranked in _fair_candidates(group):
+            if failed >= max_attempts:
+                break
+            if ranked.provider.key in unavailable:
+                skipped = True
+                continue
+            # Reserve one attempt per reachable lower-priority group, up to
+            # the remaining budget minus one. Always try at least one file
+            # in the current group before reserving space for later groups.
+            # Recompute availability after auth/quota/internal failures.
+            reachable = sum(any(item.provider.key not in unavailable for item in later)
+                            for later in groups[index+1:])
+            remaining = max_attempts - failed
+            if group_attempted and remaining <= reachable:
+                skipped = True
+                logger.info("Subtitle download priority fallback: remaining=%d lower_groups=%d",
+                            remaining, reachable)
+                break
+            group_attempted = True
+            result = attempt(ranked)
+            if result is not None:
+                return result
         if failed >= max_attempts:
             break
-        if ranked.provider.key in unavailable:
-            skipped = True
-            continue
-        result = attempt(ranked)
-        if result is not None:
-            return result
 
     logger.warning("Subtitle download exhausted: attempts=%d limit=%d", failed, max_attempts)
     raise ProviderError("No validated subtitle downloaded within attempt limit")
