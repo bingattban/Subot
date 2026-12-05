@@ -17,6 +17,7 @@ import wave
 from pathlib import Path
 from threading import RLock
 from video_duration import require_duration, VideoDurationError, MAX_VIDEO_SECONDS
+from zero_gpu import GPUCooldownActive
 
 log = logging.getLogger(__name__)
 SCHEMA = 1
@@ -359,8 +360,11 @@ class LongAudio:
                         except Exception as exc:
                             if fallback_factory is None:
                                 raise
-                            log.warning('ASR chunk offset_ms=%d primary failed (%s); recovering this chunk only',
-                                        start, type(exc).__name__)
+                            if isinstance(exc, GPUCooldownActive):
+                                log.info('ASR chunk offset_ms=%d GPU cooldown active; using CPU without remote request', start)
+                            else:
+                                log.warning('ASR chunk offset_ms=%d primary failed (%s); recovering this chunk only',
+                                            start, type(exc).__name__)
                             try:
                                 if fallback_model is None:
                                     fallback_model = fallback_factory()
