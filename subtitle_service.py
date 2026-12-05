@@ -120,7 +120,7 @@ class SubtitleService:
         self.opus_batch_size = 16
         self._opus_fallback = False
         self._metadata = {}
-        self._ready_routes = set()
+        self._ready_routes = {}
         self._cache_lock = RLock()
         self.temp_dir = Path(temp_dir)
         self.cache_dir = self.temp_dir / "cache"
@@ -248,7 +248,7 @@ class SubtitleService:
 
     def _memory_namespace(self, opus_revision):
         return hashlib.sha256(repr((
-            "subot-v6" if self.nllb.revision == "off" else "subot-v9:" + self.nllb.revision, opus_revision, self.argos_version, self.model_revision,
+            "subot-v10-pivot" if self.nllb.revision == "off" else "subot-v10-pivot:" + self.nllb.revision, opus_revision, self.argos_version, self.model_revision,
             self.local_argos_revision, self.personal_glossary.revision,
             self.glossary_revision, self.use_glossary, self.context_translation, TRANSLATION_VALIDATION_REVISION,
         )).encode("utf-8")).hexdigest()
@@ -384,7 +384,7 @@ class SubtitleService:
     # ------------------------- Cache: 3 hours -------------------------
 
     def _cache_key(self, *parts: str) -> str:
-        raw = "||".join(str(x) for x in ("subot-v6" if self.nllb.revision == "off" else "subot-v9:" + self.nllb.revision, self.opus.revision, self.subtitle_corpus.revision, self.whisper_model_name, self.whisper_beam, self.context_translation, self.use_glossary, self.personal_glossary.revision, self.glossary_revision, self.hotwords, self.model_revision, self.local_argos_revision, self.argos_version, TRANSLATION_VALIDATION_REVISION, *parts))
+        raw = "||".join(str(x) for x in ("subot-v10-pivot" if self.nllb.revision == "off" else "subot-v10-pivot:" + self.nllb.revision, self.opus.revision, self.subtitle_corpus.revision, self.whisper_model_name, self.whisper_beam, self.context_translation, self.use_glossary, self.personal_glossary.revision, self.glossary_revision, self.hotwords, self.model_revision, self.local_argos_revision, self.argos_version, TRANSLATION_VALIDATION_REVISION, *parts))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _cache_valid(self, path: Path) -> bool:
@@ -500,219 +500,140 @@ class SubtitleService:
             "ji": "yi",
         }.get(base, base)
 
-    def _translation_available(
-        self,
-        source: str,
-        target: str,
-    ) -> bool:
+    def _argos_pair(self, source, target):
+        languages = argostranslate.translate.get_installed_languages()
+        source_obj = next((item for item in languages if item.code == source), None)
+        target_obj = next((item for item in languages if item.code == target), None)
+        if source_obj is None or target_obj is None:
+            return None
+        # Argos 1.11.0 can reuse translation objects whose language references
+        # predate a new package installation. Resolve a matching target code
+        # in the current source's graph rather than relying on object identity.
+        for translator in getattr(source_obj, "translations_from", ()):
+            if getattr(getattr(translator, "to_lang", None), "code", None) == target:
+                return translator
+        return source_obj.get_translation(target_obj)
+
+    def _translation_available(self, source: str, target: str) -> bool:
         try:
-            languages = argostranslate.translate.get_installed_languages()
-
-            source_obj = next(
-                (language for language in languages if language.code == source),
-                None,
-            )
-            target_obj = next(
-                (language for language in languages if language.code == target),
-                None,
-            )
-
-            if not source_obj or not target_obj:
-                return False
-
-            return source_obj.get_translation(target_obj) is not None
-
+            return self._argos_pair(source, target) is not None
         except Exception:
             return False
 
-    def _install_argos_package(
-        self,
-        source: str,
-        target: str,
-    ) -> bool:
+    def _install_argos_package(self, source: str, target: str) -> bool:
         if self._translation_available(source, target):
             return True
-
         if self._available_packages is None:
             self._refresh_argos_packages()
-
-        package = next(
-            (
-                pkg
-                for pkg in self._available_packages
-                if pkg.from_code == source and pkg.to_code == target
-            ),
-            None,
-        )
-
+        package = next((pkg for pkg in self._available_packages
+                        if pkg.from_code == source and pkg.to_code == target), None)
         if not package:
             return False
-
-        logger.info(f"جاري تثبيت حزمة Argos: {source} -> {target}")
+        logger.info("جاري تثبيت حزمة Argos: %s -> %s", source, target)
         argostranslate.package.install_from_path(package.download())
-
         return self._translation_available(source, target)
 
     def _ensure_translation_route_unlocked(self, source_lang: str):
         source = self._normalize_lang(source_lang)
-
         if not source:
             raise RuntimeError("تعذر تحديد لغة مصدر الترجمة")
-
         if source == "ar":
-            return
-
+            return "identity"
         if self._translation_available(source, "ar"):
-            return
-
+            return "direct"
         try:
             if self._install_argos_package(source, "ar"):
-                return
-        except Exception as e:
-            logger.warning(
-                f"تعذر تجهيز الترجمة المباشرة {source} -> ar: {e}"
-            )
+                return "direct"
+        except Exception as exc:
+            logger.warning("Direct Argos route unavailable (%s)", type(exc).__name__)
 
         if source != "en":
             try:
-                source_to_en = (
-                    self._translation_available(source, "en")
-                    or self._install_argos_package(source, "en")
-                )
-                en_to_ar = (
-                    self._translation_available("en", "ar")
-                    or self._install_argos_package("en", "ar")
-                )
-
-                if source_to_en and en_to_ar:
-                    if self._translation_available(source, "ar"):
-                        return
-
-                    languages = (
-                        argostranslate.translate.get_installed_languages()
-                    )
-                    source_obj = next(
-                        (
-                            language
-                            for language in languages
-                            if language.code == source
-                        ),
-                        None,
-                    )
-                    arabic_obj = next(
-                        (
-                            language
-                            for language in languages
-                            if language.code == "ar"
-                        ),
-                        None,
-                    )
-
-                    if source_obj and arabic_obj:
-                        if source_obj.get_translation(arabic_obj) is not None:
-                            return
-
-            except Exception as e:
-                logger.warning(
-                    f"تعذر تجهيز {source} -> en -> ar: {e}"
-                )
-
-        raise RuntimeError(
-            f"لا توجد حزمة ترجمة مناسبة من {source} إلى العربية"
-        )
+                first = self._translation_available(source, "en") or self._install_argos_package(source, "en")
+                if first:
+                    # OPUS already supplies the second leg when ready. Do
+                    # not require an Argos composite object or install an
+                    # unnecessary English-Arabic package for this case.
+                    if self.opus.supports("en"):
+                        return "pivot"
+                    second = self._translation_available("en", "ar") or self._install_argos_package("en", "ar")
+                    if second:
+                        return "pivot"
+            except Exception as exc:
+                logger.warning("Argos pivot route unavailable (%s)", type(exc).__name__)
+        raise RuntimeError(f"لا توجد حزمة ترجمة مناسبة من {source} إلى العربية")
 
     def _ensure_translation_route(self, source_lang: str):
-        """
-        تجهيز حزم Argos بشكل آمن عند وجود مهمتين متزامنتين.
-
-        القفل يقتصر على فحص/تثبيت الحزم فقط، ولا يقفل ترجمة المقاطع نفسها.
-        """
         source = self._normalize_lang(source_lang)
         with self._argos_lock:
             if self.local_argos_path and not self._local_argos_installed and source != "ar":
                 argostranslate.package.install_from_path(Path(self.local_argos_path))
                 self._local_argos_installed = True
             if source not in self._ready_routes:
-                self._ensure_translation_route_unlocked(source)
-                self._ready_routes.add(source)
+                self._ready_routes[source] = self._ensure_translation_route_unlocked(source)
+            return self._ready_routes[source]
 
-    def _get_translation_object(
-        self,
-        source_lang: str,
-        target_lang: str = "ar",
-    ):
-        """
-        الحصول على مترجم Argos خاص بالـ Thread وإعادة استخدامه داخله.
-
-        بهذه الطريقة تستطيع مهمتان الترجمة بالتوازي دون مشاركة كائن
-        مترجم واحد بين Threadين.
-        """
+    def _get_translation_object(self, source_lang: str, target_lang: str = "ar"):
         source = self._normalize_lang(source_lang)
         target = self._normalize_lang(target_lang)
-
         if not source or not target:
-            raise RuntimeError(
-                "لغة الترجمة غير صالحة"
-            )
-
-        objects = getattr(
-            self._translator_local,
-            "objects",
-            None,
-        )
-
+            raise RuntimeError("لغة الترجمة غير صالحة")
+        objects = getattr(self._translator_local, "objects", None)
         if objects is None:
             objects = {}
             self._translator_local.objects = objects
+        cache_key = (source, target)
+        if cache_key in objects:
+            return objects[cache_key]
 
-        cache_key = (
-            source,
-            target,
-        )
+        if target != "ar":
+            with self._argos_lock:
+                translator = self._argos_pair(source, target)
+        else:
+            route = self._ensure_translation_route(source)
+            with self._argos_lock:
+                if route == "pivot":
+                    first = self._argos_pair(source, "en")
+                    if first is None:
+                        raise RuntimeError("Missing intermediate translation route")
+                    service = self
 
-        cached = objects.get(
-            cache_key
-        )
+                    class EnglishPivot:
+                        def translate(self, text):
+                            intermediate = first.translate(text)
+                            # Use the existing conservative guard; it detects
+                            # invalid output and obvious echoes, not semantics.
+                            if not usable_translation(text, intermediate, source):
+                                raise RuntimeError("تعذر إنشاء ترجمة وسيطة صالحة")
+                            intermediate = intermediate.strip()
+                            if service.opus.supports("en"):
+                                values = service.opus.translate_batch([intermediate])
+                                if len(values) == 1 and usable_translation(intermediate, values[0], "en"):
+                                    if usable_translation(text, values[0], source):
+                                        _used_source("OPUS-MT")
+                                        return values[0].strip()
+                            # The neural leg may be unavailable or fail at
+                            # runtime. Install/resolve just the second leg.
+                            # Keep the mixed/fallback result out of the primary
+                            # cache and resume store.
+                            service._opus_fallback = True
+                            with service._argos_lock:
+                                if not (service._translation_available("en", "ar")
+                                        or service._install_argos_package("en", "ar")):
+                                    raise RuntimeError("تعذر تجهيز مسار الإنجليزية إلى العربية")
+                                second = service._argos_pair("en", "ar")
+                            if second is None:
+                                raise RuntimeError("Missing Arabic translation route")
+                            result = second.translate(intermediate)
+                            if not usable_translation(intermediate, result, "en"):
+                                raise RuntimeError("محرك الترجمة لم يُنتج تعريباً صالحاً للمقطع")
+                            return result
 
-        if cached is not None:
-            return cached
-
-        self._ensure_translation_route(
-            source
-        )
-
-        with self._argos_lock:
-            languages = (
-                argostranslate.translate.get_installed_languages()
-            )
-
-            source_obj = next(
-                (
-                    language
-                    for language in languages
-                    if language.code == source
-                ),
-                None,
-            )
-            target_obj = next(
-                (
-                    language
-                    for language in languages
-                    if language.code == target
-                ),
-                None,
-            )
-
-            if not source_obj or not target_obj:
-                raise RuntimeError(
-                    f"تعذر تجهيز كائن الترجمة "
-                    f"{source} -> {target}"
-                )
-
-            translator = source_obj.get_translation(
-                target_obj
-            )
-
+                    translator = EnglishPivot()
+                elif route == "identity":
+                    translator = self._argos_pair(source, target)
+                else:
+                    translator = self._argos_pair(source, target)
         if translator is None:
             raise RuntimeError(f"No translation route: {source} -> {target}")
         objects[cache_key] = translator
@@ -814,7 +735,7 @@ class SubtitleService:
                     _used_source("Argos")
                 if not usable_translation(text, translated, source):
                     raise RuntimeError("لم تتوفر ترجمة صالحة للمقطع")
-                if not fallback:
+                if not fallback and not self._opus_fallback:
                     cache_entries.append((text, translated))
                 results[text] = translated
             if cache_entries:
