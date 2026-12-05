@@ -754,13 +754,16 @@ async def _handle_job(update, url, resume_url, record):
 
         except Exception as e:
             runtime_events.record("video", "processing", "blocked" if isinstance(e, VideoDurationError) else "failed",
-                                  detail="duration_policy" if isinstance(e, VideoDurationError) else "")
+                                  detail=e.reason if isinstance(e, VideoDurationError) else "")
             record.note("failed")
-            logger.exception(
-                "Processing failed for job %s: %s",
-                job_id,
-                e,
-            )
+            if isinstance(e, VideoDurationError):
+                logger.warning("Video processing stopped: reason=%s trace=%s", e.reason, record.trace)
+            else:
+                logger.exception(
+                    "Processing failed for job %s: %s",
+                    job_id,
+                    e,
+                )
 
             if progress_reporter is not None:
                 try:

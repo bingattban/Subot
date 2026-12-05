@@ -219,7 +219,9 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "language","content","cue","timing","cue_order","cue_limit","archive_limit","unsafe_archive",
     "ambiguous_archive","no_valid_srt","invalid_archive","pagination_unknown",
     "pagination_inconsistent","page_limit","internal","unspecified","missing_credential",
-    "duration_policy","metadata_unavailable","cpu_fallback"))
+    "duration_policy","duration_unknown","duration_over_limit","duration_playlist",
+    "duration_live","duration_probe_timeout","duration_probe_failed",
+    "duration_size_exceeded","duration_incomplete_file","metadata_unavailable","cpu_fallback"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
