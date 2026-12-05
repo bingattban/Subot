@@ -60,7 +60,7 @@ class BudgetTests(TestCase):
         a,b=source("a",["ar"]*20),source("b",["en"])
         a.download.side_effect=ProviderError("invalid")
         result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=4)
-        self.assertEqual(a.download.call_count,2)
+        self.assertEqual(a.download.call_count,3)
         self.assertEqual(b.download.call_count,1)
         self.assertEqual(result.selected.language.code,"en")
         self.assertTrue(result.incomplete)

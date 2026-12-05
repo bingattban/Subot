@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import http.client
 import io
-from collections import Counter, deque
+from collections import deque
 from itertools import groupby
 import logging
 from time import monotonic
@@ -326,22 +326,17 @@ def safe_failure_detail(exc):
     return f"{code} HTTP {status}" if type(status) is int and 100 <= status <= 599 else code
 
 def download_best(outcome, max_attempts=12):
-    """Fair first pass, then reclaim unused attempts for deferred candidates."""
+    """Prefer higher languages while reserving bounded fallback attempts."""
     if type(max_attempts) is not int or not 1 <= max_attempts <= 50:
         raise ValueError("Invalid download attempt limit")
     failed = 0
     unavailable = set()
-    attempts = Counter()
     logger = logging.getLogger(__name__)
-    source_count = len({item.provider.key for item in outcome.candidates})
-    per_source = max(1, (max_attempts + max(1, source_count)-1)//max(1, source_count))
-    deferred = []
     skipped = False
 
     def attempt(ranked):
         nonlocal failed
         key = ranked.provider.key
-        attempts[key] += 1
         started = monotonic()
         try:
             data = ranked.provider.download(ranked.candidate)
@@ -371,36 +366,37 @@ def download_best(outcome, max_attempts=12):
         failed += 1
         return None
 
-    # Retain the existing language-first, source-fair first pass. Do not retry
-    # rejected files or spend one source's entire budget before other sources.
-    for ranked in _fair_candidates(outcome.candidates):
-        if failed >= max_attempts:
-            break
-        key = ranked.provider.key
-        if key in unavailable:
-            skipped = True
-            continue
-        if attempts[key] >= per_source:
-            skipped = True
-            deferred.append(ranked)
-            continue
-        result = attempt(ranked)
-        if result is not None:
-            return result
-
-    # If every first-pass download failed but some overall budget remains,
-    # try previously unattempted files, in the same language/source order.
-    # An auth/quota/internal failure quarantines that provider for both passes.
-    if deferred and failed < max_attempts:
-        logger.info("Subtitle download reclaiming unused attempt budget: remaining=%d", max_attempts-failed)
-        for ranked in deferred:
+    # Stable ordering preserves the registry's quality tie-breaks.
+    ordered = sorted(outcome.candidates, key=lambda item: item.language.priority)
+    groups = [tuple(group) for _, group in groupby(ordered, key=lambda item: item.language.priority)]
+    group_sources = [{item.provider.key for item in group} for group in groups]
+    for index, group in enumerate(groups):
+        tried_sources = set()
+        for ranked in _fair_candidates(group):
             if failed >= max_attempts:
                 break
             if ranked.provider.key in unavailable:
+                skipped = True
                 continue
+            # The first round across distinct providers in the current
+            # language takes precedence over reserving lower-language attempts.
+            # Only repeated attempts may consume the fallback reserve after
+            # all reachable providers in this group have had a first chance.
+            # Recompute availability after auth/quota/internal failures.
+            reachable = sum(bool(sources - unavailable)
+                            for sources in group_sources[index+1:])
+            remaining = max_attempts - failed
+            if ranked.provider.key in tried_sources and remaining <= reachable:
+                skipped = True
+                logger.info("Subtitle download priority fallback: remaining=%d lower_groups=%d",
+                            remaining, reachable)
+                break
+            tried_sources.add(ranked.provider.key)
             result = attempt(ranked)
             if result is not None:
                 return result
+        if failed >= max_attempts:
+            break
 
     logger.warning("Subtitle download exhausted: attempts=%d limit=%d", failed, max_attempts)
     raise ProviderError("No validated subtitle downloaded within attempt limit")

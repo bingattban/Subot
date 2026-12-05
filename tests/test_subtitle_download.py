@@ -300,12 +300,134 @@ class DownloadBudgetRecoveryTests(unittest.TestCase):
         self.assertIn("internal_error","\n".join(logs.output))
         self.assertNotIn("private-synthetic-message","\n".join(logs.output))
 
-    def test_first_pass_language_fallback_is_preserved(self):
-        a=self.make_provider("first",["ar"]*10)
+    def test_arabic_beyond_old_provider_share_precedes_english(self):
+        a=self.make_provider("first",["ar"]*4)
+        b=self.make_provider("second",["en"])
+        a.download.side_effect=[ProviderError("failed")]*3+[DATA]
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(result.selected.language.code,"ar")
+        self.assertEqual(a.download.call_count,4)
+        b.download.assert_not_called()
+        self.assertTrue(result.incomplete)
+
+    def test_fallback_after_all_higher_priority_candidates_fail(self):
+        a=self.make_provider("first",["ar"]*4)
         b=self.make_provider("second",["en"])
         a.download.side_effect=ProviderError("failed")
         b.download.return_value=DATA
         result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
         self.assertEqual(result.selected.language.code,"en")
-        self.assertEqual(a.download.call_count,3)
+        self.assertEqual(a.download.call_count,4)
+        b.download.assert_called_once()
         self.assertTrue(result.incomplete)
+
+    def test_budget_reserves_english_after_arabic_failures(self):
+        a=self.make_provider("first",["ar"]*10)
+        b=self.make_provider("second",["en"])
+        a.download.side_effect=ProviderError("failed")
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(a.download.call_count,5)
+        b.download.assert_called_once()
+        self.assertEqual(result.selected.language.code,"en")
+        self.assertEqual(result.failed,5)
+        self.assertTrue(result.incomplete)
+
+    def test_budget_reserves_multiple_language_groups(self):
+        a=self.make_provider("first",["ar"]*10+["en"]*10+["fr"])
+        def download(candidate):
+            if candidate.language=="fr":
+                return DATA
+            raise ProviderError("failed")
+        a.download.side_effect=download
+        result=download_best(ProviderRegistry([a]).search(MOVIE),max_attempts=5)
+        self.assertEqual([c.args[0].language for c in a.download.call_args_list],
+                         ["ar","ar","ar","en","fr"])
+        self.assertEqual(result.selected.language.code,"fr")
+        self.assertTrue(result.incomplete)
+
+    def test_one_attempt_always_prefers_arabic(self):
+        a=self.make_provider("first",["ar"])
+        b=self.make_provider("second",["en"])
+        a.download.side_effect=ProviderError("failed")
+        b.download.return_value=DATA
+        with self.assertRaises(ProviderError):
+            download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=1)
+        a.download.assert_called_once()
+        b.download.assert_not_called()
+
+    def test_quarantine_reclaims_unreachable_lower_language_reserve(self):
+        from providers import ProviderRateLimitError
+        a=self.make_provider("first",["ar"]*5)
+        b=self.make_provider("second",["ar","en","fr"])
+        a.download.side_effect=[ProviderError("failed")]*3+[DATA]
+        b.download.side_effect=ProviderRateLimitError("quota")
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=5)
+        self.assertEqual(result.selected.language.code,"ar")
+        self.assertEqual(a.download.call_count,4)
+        b.download.assert_called_once()
+
+    def test_all_priority_groups_preserved_even_if_input_unsorted(self):
+        from dataclasses import replace
+        a=self.make_provider("first",["ja","fr","en","ar"])
+        a.download.side_effect=[ProviderError("failed")]*3+[DATA]
+        outcome=ProviderRegistry([a]).search(MOVIE)
+        result=download_best(replace(outcome,candidates=tuple(reversed(outcome.candidates))),max_attempts=6)
+        self.assertEqual([c.args[0].language for c in a.download.call_args_list],["ar","en","fr","ja"])
+        self.assertEqual(result.selected.language.code,"ja")
+
+    def test_small_budget_gives_each_arabic_provider_first_chance(self):
+        a=self.make_provider("first",["ar"]*10)
+        b=self.make_provider("second",["ar","en"])
+        a.download.side_effect=ProviderError("failed")
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=2)
+        self.assertEqual(result.selected.language.code,"ar")
+        a.download.assert_called_once()
+        b.download.assert_called_once()
+        self.assertEqual(b.download.call_args.args[0].language,"ar")
+
+    def test_first_round_then_reserve_lower_language(self):
+        from unittest.mock import Mock
+        a=self.make_provider("first",["ar"]*10)
+        b=self.make_provider("second",["ar"]*10)
+        c=self.make_provider("third",["en"])
+        trace=Mock()
+        trace.attach_mock(a.download,"a")
+        trace.attach_mock(b.download,"b")
+        trace.attach_mock(c.download,"c")
+        a.download.side_effect=b.download.side_effect=ProviderError("failed")
+        c.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b,c]).search(MOVIE),max_attempts=3)
+        self.assertEqual([call[0] for call in trace.mock_calls],["a","b","c"])
+        self.assertEqual(result.selected.language.code,"en")
+        self.assertEqual(result.failed,2)
+        self.assertTrue(result.incomplete)
+
+    def test_budget_never_exceeds_limit_when_sources_outnumber_attempts(self):
+        a=self.make_provider("first",["ar","en"])
+        b=self.make_provider("second",["ar"])
+        c=self.make_provider("third",["ar"])
+        for provider in (a,b,c):
+            provider.download.side_effect=ProviderError("failed")
+        with self.assertRaises(ProviderError):
+            download_best(ProviderRegistry([a,b,c]).search(MOVIE),max_attempts=2)
+        a.download.assert_called_once()
+        b.download.assert_called_once()
+        c.download.assert_not_called()
+        self.assertEqual(a.download.call_args.args[0].language,"ar")
+
+    def test_unavailable_source_does_not_prevent_first_round_in_current_group(self):
+        from providers import ProviderRateLimitError
+        a=self.make_provider("first",["ar"]*4)
+        b=self.make_provider("second",["ar","en"])
+        c=self.make_provider("third",["ar","fr"])
+        a.download.side_effect=ProviderRateLimitError("quota")
+        b.download.side_effect=ProviderError("failed")
+        c.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b,c]).search(MOVIE),max_attempts=3)
+        self.assertEqual(result.selected.language.code,"ar")
+        self.assertEqual(result.selected.provider.key,"third")
+        for provider in (a,b,c):
+            provider.download.assert_called_once()
