@@ -798,6 +798,7 @@ class SubtitleService:
                 raise
             local = self._probe_finite_direct_media(url, info)
             if local is None:
+                logger.info("Duration verification: direct-file fallback not applicable")
                 raise
             info = dict(info, duration=local[1], _subot_local_media=local[0])
         if job:
@@ -824,7 +825,7 @@ class SubtitleService:
         folder = self._new_temp_dir("duration_probe")
         def check_size(data):
             if (data.get("downloaded_bytes") or 0) > size:
-                raise VideoDurationError("حجم الملف يتجاوز الحجم المعلن؛ تعذر التحقق الآمن من المدة.")
+                raise VideoDurationError("حجم الملف يتجاوز الحجم المعلن؛ تعذر التحقق الآمن من المدة.", reason="duration_size_exceeded")
         try:
             opts = dict(quiet=True, no_warnings=True, noplaylist=True,
                         logger=logger, format="best", max_filesize=size,
@@ -834,7 +835,7 @@ class SubtitleService:
                 ydl.download([url])
             files = [p for p in folder.glob("media.*") if p.is_file() and p.suffix == "." + info["ext"]]
             if len(files) != 1 or files[0].stat().st_size != size:
-                raise VideoDurationError("تعذر التحقق من اكتمال الملف المباشر.")
+                raise VideoDurationError("تعذر التحقق من اكتمال الملف المباشر.", reason="duration_incomplete_file")
             duration = check_audio_duration(files[0])
             logger.info("Direct media duration verified locally: %.3f seconds; probe elapsed %.2fs", duration, time.monotonic()-started)
             return str(files[0]), duration
@@ -847,8 +848,9 @@ class SubtitleService:
             info = self._get_full_video_info(self._normalize_url(url))
             runtime_events.record("video", "metadata", "ok")
             return {"title": info.get("title") or "فيديو بدون عنوان", "duration": info.get("duration") or 0}
-        except VideoDurationError:
-            runtime_events.record("video", "duration", "blocked", detail="duration_policy")
+        except VideoDurationError as exc:
+            runtime_events.record("video", "duration", "blocked", detail=exc.reason)
+            logger.warning("Video duration verification blocked: reason=%s", exc.reason)
             raise
         except Exception:
             runtime_events.record("video", "metadata", "failed", detail="metadata_unavailable")
