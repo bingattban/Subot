@@ -8,8 +8,10 @@ import logging
 import os
 import re
 import ssl
+import socket
+from dataclasses import replace
 import unicodedata
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, parse_qsl
 from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail, podnapisi_tls_context, _podnapisi_dh_error
 from collections import Counter
 from threading import Lock
@@ -75,6 +77,12 @@ def _request_json(host, path, params, headers, *, secure_dh_retry=False):
             return _request_json(host, path, params, headers, secure_dh_retry=True)
         logging.getLogger(__name__).warning("Subtitle API %s TLS validation or handshake failed", host)
         raise ProviderError("Provider TLS failure") from None
+    except socket.gaierror:
+        raise ProviderError("Provider DNS failure") from None
+    except json.JSONDecodeError:
+        raise ProviderError("Provider invalid JSON") from None
+    except TimeoutError:
+        raise ProviderError("Provider timeout") from None
     except (OSError, ValueError, http.client.HTTPException, RecursionError):
         raise ProviderError("Provider transport or JSON failure") from None
     finally:
@@ -188,15 +196,28 @@ class _MetadataProvider(SubtitleProvider):
             raise
 
 
-def _subdl_path(raw):
-    """Normalize only the known download host; reject query strings and traversal."""
-    if not isinstance(raw, str) or len(raw) > 1024 or any(ord(c) < 33 or ord(c) == 127 for c in raw):
-        return None
-    if raw.startswith("https://dl.subdl.com/"):
-        raw = raw[len("https://dl.subdl.com"):]
-    elif raw.startswith("subtitle/"):
+def _subdl_link(raw):
+    """Strip a documented api_key query before retaining a verified path."""
+    if not isinstance(raw, str) or len(raw) > 8192 or any(ord(c) < 33 or ord(c) == 127 for c in raw) or "\\" in raw:
+        return None, False
+    if raw.startswith("subtitle/"):
         raw = "/" + raw
-    return raw if _SUBDL_PATH.fullmatch(raw) else None
+    try:
+        u = urlsplit(raw)
+        if (u.scheme or u.netloc) and (u.scheme != "https" or u.netloc != "dl.subdl.com"):
+            return None, False
+        if u.fragment or not _SUBDL_PATH.fullmatch(u.path):
+            return None, False
+        params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+        if u.query and (len(params) != 1 or params[0][0] != "api_key" or not params[0][1] or len(params[0][1]) > 4096):
+            return None, False
+        return u.path, bool(params)
+    except (ValueError, TypeError):
+        return None, False
+
+
+def _subdl_path(raw):
+    return _subdl_link(raw)[0]
 
 
 def _subdl_language(row):
@@ -233,7 +254,8 @@ class SubdlProvider(_MetadataProvider):
     def download(self, candidate):
         if not isinstance(candidate, SubtitleCandidate) or not _SUBDL_PATH.fullmatch(candidate.subtitle_id):
             raise ProviderError("Invalid Subdl candidate")
-        return self._download(candidate, "https://dl.subdl.com" + candidate.subtitle_id, "dl.subdl.com")
+        return self._download(candidate, "https://dl.subdl.com" + candidate.subtitle_id, "dl.subdl.com",
+                              self._key if candidate.authenticated_download is True else "")
 
     def _search_once(self, movie, params, diagnostics=None):
         data = self._request("/api/v1/subtitles", params, False)
@@ -279,13 +301,15 @@ class SubdlProvider(_MetadataProvider):
             if _subdl_episode_name(row) or not _subdl_default_episode_fields(row):
                 rejected["episode"] += 1
                 continue
-            path = _subdl_path(row.get("url"))
+            path, signed = _subdl_link(row.get("url"))
             parent_lang = _subdl_language(row)
             parent_has_language = any(row.get(k) not in (None,"") for k in ("language","lang","language_code"))
             if parent_has_language and parent_lang is None:
                 rejected["language"] += 1
                 continue
             candidate = _candidate(dict(row, lang=parent_lang), identity, path) if path and parent_lang else None
+            if candidate and signed:
+                candidate = replace(candidate, authenticated_download=True)
             files = row.get("unpack_files")
             direct = []
             if isinstance(files,list) and len(files) <= 64:
@@ -301,7 +325,7 @@ class SubdlProvider(_MetadataProvider):
                         if (len(files) != 1 or str(results[0].get("type","")).casefold() != "movie"
                                 or not isinstance(file.get("name"),str) or not file["name"].lower().endswith(".srt")):
                             continue
-                    target = _subdl_path(file.get("url"))
+                    target, child_signed = _subdl_link(file.get("url"))
                     if not target or target.endswith(".zip"):
                         continue
                     fid = file.get("file_n_id")
@@ -314,7 +338,7 @@ class SubdlProvider(_MetadataProvider):
                         continue
                     item = _candidate(dict(file, lang=child_lang), identity, target)
                     if item:
-                        direct.append(item)
+                        direct.append(replace(item, authenticated_download=True) if child_signed else item)
             if direct:
                 output.extend(direct)
             elif candidate and not episode_metadata:
@@ -636,13 +660,39 @@ _OS_HOSTS = {"api.opensubtitles.com", "vip-api.opensubtitles.com"}
 _OS_ENDPOINTS = {("POST", "/api/v1/login"), ("GET", "/api/v1/subtitles"),
                  ("POST", "/api/v1/download")}
 
-def request_opensubtitles(host, method, path, params, headers, payload=None):
+def _canonical_os_redirect(location, host, path, params, previous_query):
+    """Allow one canonical GET on the original trusted origin, preserving identity."""
+    if not isinstance(location, str) or not location or len(location) > 4096 or any(ord(c) < 33 or ord(c) == 127 for c in location) or "\\" in location:
+        return None
+    try:
+        u = urlsplit(location)
+        if (u.scheme or u.netloc) and (u.scheme != "https" or u.netloc != host):
+            return None
+        if u.path != path or u.fragment or not u.query or u.query == previous_query:
+            return None
+        pairs = parse_qsl(u.query, strict_parsing=True, keep_blank_values=True, max_num_fields=12)
+        new = dict(pairs)
+        old = {k: str(v) for k,v in params.items()}
+        if len(new) != len(pairs) or any(k not in old or old[k] != v for k,v in new.items()):
+            return None
+        removable = {"page": "1", "order_direction": "desc", "order_by": "download_count",
+                     "machine_translated": "exclude"}
+        if any(k not in new and removable.get(k) != v for k,v in old.items()):
+            return None
+        if not any(k in new for k in ("imdb_id", "tmdb_id")):
+            return None
+        return u.query
+    except (ValueError, TypeError):
+        return None
+
+
+def request_opensubtitles(host, method, path, params, headers, payload=None, *, _redirect_query=None):
     if host not in _OS_HOSTS or (method, path) not in _OS_ENDPOINTS:
         raise ProviderError("Unapproved API endpoint")
     # OpenSubtitles canonical GET query strings require alphabetical keys
     # and form-encoded spaces (+). Sending the canonical request directly
-    # avoids a 301 and an extra request. Never follow a redirect with secrets.
-    query = urlencode(sorted(params.items())) if params else ""
+    # avoids a 301 and an extra request. Only the same-origin canonical GET may retry.
+    query = _redirect_query if _redirect_query is not None else (urlencode(sorted(params.items())) if params else "")
     conn = http.client.HTTPSConnection(host, timeout=15, context=ssl.create_default_context())
     try:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -650,8 +700,14 @@ def request_opensubtitles(host, method, path, params, headers, payload=None):
         res = conn.getresponse()
         logging.getLogger(__name__).info("Subtitle API %s HTTP %d endpoint=%s method=%s", host, res.status, path, method)
         if 300 <= res.status < 400:
-            # The Location may contain a signed link or private data. Do not
-            # read, log, or follow it. Distinguish this from an empty search.
+            if (res.status in (301, 308) and method == "GET" and path == "/api/v1/subtitles"
+                    and _redirect_query is None and any(k in params for k in ("imdb_id", "tmdb_id"))):
+                canonical = _canonical_os_redirect(res.getheader("Location"), host, path, params, query)
+                if canonical is not None:
+                    conn.close()
+                    return request_opensubtitles(host, method, path, params, headers, payload,
+                                                 _redirect_query=canonical)
+            # Never follow cross-origin, changed identity or POST redirects.
             raise ProviderError("OpenSubtitles unexpected redirect", http_status=res.status)
         if res.status in (401, 403):
             raise ProviderAuthError("Provider authorization failed", http_status=res.status)

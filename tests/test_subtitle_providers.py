@@ -224,3 +224,31 @@ class AdapterTests(unittest.TestCase):
         p=self.make(SubdlProvider,[dl(rows=[row]),dl(rows=[])])
         found=p.search(MOVIE)
         self.assertEqual([(x.language,x.subtitle_id) for x in found.candidates],[("AR","/subtitle/parent/file123")])
+
+class SignedPathTests(unittest.TestCase):
+    def test_subdl_signed_download_path_is_sanitized(self):
+        rows=[{"language":"AR","url":"https://dl.subdl.com/subtitle/123.zip?api_key=private-token"},
+              {"language":"EN","url":"/subtitle/456.zip?api_key=private-token&extra=1"},
+              {"language":"EN","url":"https://evil.invalid/subtitle/789.zip?api_key=private-token"}]
+        replies=iter([dl(rows=rows),dl(rows=[])])
+        p=SubdlProvider(api_key="configured-key",transport=lambda *args:next(replies))
+        found=p.search(MOVIE).candidates
+        self.assertEqual(len(found),1)
+        self.assertEqual(found[0].subtitle_id,"/subtitle/123.zip")
+        self.assertTrue(found[0].authenticated_download)
+        self.assertNotIn("private-token",repr(found))
+
+    @patch("subtitle_providers.http.client.HTTPSConnection")
+    def test_differentiate_dns_from_invalid_json(self,conn):
+        import socket
+        from subtitle_download import safe_failure_detail
+        res=conn.return_value.getresponse.return_value
+        res.status=200
+        res.read.return_value=b"<html>not json</html>"
+        with self.assertRaises(ProviderError) as err:
+            request_json("www.podnapisi.net","/subtitles/search/advanced",{}, {})
+        self.assertEqual(safe_failure_detail(err.exception),"invalid_json")
+        conn.return_value.request.side_effect=socket.gaierror("private details")
+        with self.assertRaises(ProviderError) as err:
+            request_json("www.podnapisi.net","/subtitles/search/advanced",{}, {})
+        self.assertEqual(safe_failure_detail(err.exception),"dns")

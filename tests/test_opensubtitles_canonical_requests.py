@@ -90,3 +90,34 @@ class CanonicalOpenSubtitlesTests(TestCase):
         self.assertEqual(call.args,("GET","/download/"+"A"*64+"/subfile/Example%20Movie.srt"))
         self.assertNotIn("Api-Key",call.kwargs["headers"])
         self.assertNotIn("Authorization",call.kwargs["headers"])
+
+class CanonicalRedirectRecoveryTests(TestCase):
+    @patch("subtitle_providers.http.client.HTTPSConnection")
+    def test_same_origin_canonical_get(self,conn):
+        from unittest.mock import Mock
+        redirect=Mock(status=301)
+        redirect.getheader.return_value="/api/v1/subtitles?imdb_id=1234567&languages=ar&type=movie"
+        ok=Mock(status=200)
+        ok.read.return_value=b'{"data":[],"total_pages":1}'
+        conn.return_value.getresponse.side_effect=[redirect,ok]
+        headers={"Api-Key":"synthetic","Authorization":"Bearer synthetic"}
+        request_opensubtitles("api.opensubtitles.com","GET","/api/v1/subtitles",
+                             {"imdb_id":1234567,"languages":"ar","type":"movie","page":1},headers)
+        self.assertEqual(conn.call_count,2)
+        self.assertEqual(conn.return_value.request.call_args.args[1],redirect.getheader.return_value)
+        self.assertEqual(conn.return_value.request.call_args.kwargs["headers"],headers)
+
+    @patch("subtitle_providers.http.client.HTTPSConnection")
+    def test_reject_changed_scope_and_foreign_origin(self,conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=301
+        for location in ("https://evil.invalid/api/v1/subtitles?imdb_id=1234567&languages=ar",
+                         "/api/v1/subtitles?imdb_id=7654321&languages=ar",
+                         "/api/v1/subtitles?imdb_id=1234567",
+                         "/api/v1/subtitles?imdb_id=1234567&languages=ar&api_key=secret"):
+            conn.reset_mock()
+            res.getheader.return_value=location
+            with self.assertRaises(ProviderError):
+                request_opensubtitles("api.opensubtitles.com","GET","/api/v1/subtitles",
+                                     {"imdb_id":1234567,"languages":"ar","page":1},{})
+            conn.assert_called_once()

@@ -161,6 +161,7 @@ class SubtitleCandidate:
     downloads: int = 0
     hearing_impaired: bool = False
     upstream_source: str = ""
+    authenticated_download: bool = False
 
 
 class ProviderError(RuntimeError):
