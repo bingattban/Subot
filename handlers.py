@@ -6,6 +6,7 @@ import secrets
 import io
 from job_status import JobRegistry, duration, number
 from runtime_diagnostics import local_probes, render_diagnostics
+from runtime_safety import runtime_events
 from contextlib import suppress
 from typing import Optional, Dict, Any
 
@@ -453,6 +454,7 @@ async def start_command(
         "لمتابعة حالة طلباتك: /status\n"
         "للمساعدة: /help\n"
         "لفحص بيئة التشغيل: /diagnostics (عند ضبط BOT_OWNER_ID)\n"
+        "لتنزيل تقرير التشغيل الآمن للمالك: /report\n"
         "لاستئناف آخر مهمة غير مكتملة: /resume"
     )
 
@@ -745,6 +747,8 @@ async def _handle_job(update, url, resume_url, record):
             )
 
         except Exception as e:
+            runtime_events.record("video", "processing", "blocked" if isinstance(e, VideoDurationError) else "failed",
+                                  detail="duration_policy" if isinstance(e, VideoDurationError) else "")
             record.note("failed")
             logger.exception(
                 "Processing failed for job %s: %s",

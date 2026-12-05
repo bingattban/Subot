@@ -15,6 +15,7 @@ import zipfile
 import zlib
 
 from providers import ProviderError, ProviderAuthError, ProviderRateLimitError, normalize_language
+from runtime_safety import runtime_events
 
 MAX_DOWNLOAD = 8 * 1024 * 1024
 MAX_SRT = 2 * 1024 * 1024
@@ -350,13 +351,16 @@ def download_best(outcome, max_attempts=12):
             data = validate_srt(data, ranked.language.code)
         except (ProviderAuthError, ProviderRateLimitError) as exc:
             logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, safe_failure_detail(exc), monotonic()-started)
+            runtime_events.record(key, "download", exc.reason, detail=safe_failure_detail(exc), elapsed=monotonic()-started)
             unavailable.add(ranked.provider.key)
             failed += 1
             continue
         except ProviderError as exc:
             logging.getLogger(__name__).warning("Subtitle download %s language=%s failed: %s detail=%s (%.2fs)", ranked.provider.key, ranked.language.code, type(exc).__name__, safe_failure_detail(exc), monotonic()-started)
+            runtime_events.record(key, "download", exc.reason, detail=safe_failure_detail(exc), elapsed=monotonic()-started)
             failed += 1
             continue
         logging.getLogger(__name__).info("Subtitle download %s language=%s succeeded (%.2fs)", ranked.provider.key, ranked.language.code, monotonic()-started)
+        runtime_events.record(key, "download", "ok", count=len(data), elapsed=monotonic()-started)
         return DownloadOutcome(ranked, data, failed, outcome.incomplete or failed > 0)
     raise ProviderError("No validated subtitle downloaded within attempt limit")

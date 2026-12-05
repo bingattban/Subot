@@ -33,7 +33,7 @@ from subtitle_quality import timing_parts, context_groups, usable_translation, T
 from long_audio import LongAudio, ChunkFallbackError
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
-from runtime_safety import public_url_syntax, read_env_int
+from runtime_safety import public_url_syntax, read_env_int, runtime_events
 from storage_paths import default_memory_path
 
 logger = logging.getLogger(__name__)
@@ -845,10 +845,13 @@ class SubtitleService:
     def get_video_info(self, url):
         try:
             info = self._get_full_video_info(self._normalize_url(url))
+            runtime_events.record("video", "metadata", "ok")
             return {"title": info.get("title") or "فيديو بدون عنوان", "duration": info.get("duration") or 0}
         except VideoDurationError:
+            runtime_events.record("video", "duration", "blocked", detail="duration_policy")
             raise
         except Exception:
+            runtime_events.record("video", "metadata", "failed", detail="metadata_unavailable")
             logger.warning("Video metadata unavailable")
             return None
 
@@ -1324,6 +1327,7 @@ class SubtitleService:
             return result
         finally:
             logger.info("Arabic translation finished: success=%s elapsed=%.2fs", success, time.monotonic()-started)
+            runtime_events.record("video", "translate", "ok" if success else "failed", elapsed=time.monotonic()-started)
             _TRANSLATION_SOURCES.reset(token)
 
     def _translate_subtitle_content_impl(
@@ -1829,6 +1833,7 @@ class SubtitleService:
 
         except Exception as e:
             # No URLs, subtitle text or signed credentials in failure logs.
+            runtime_events.record("video", "transcribe", "failed")
             logger.error("فشل توليد الترجمات الصوتية (%s)", type(e).__name__)
             raise
 
@@ -1980,6 +1985,7 @@ class SubtitleService:
                 shutil.rmtree(folder, ignore_errors=True)
             raise
         except Exception as e:
+            runtime_events.record("video", "download", "failed")
             logger.error("فشل تحميل الصوت (%s)", type(e).__name__)
 
             if folder:

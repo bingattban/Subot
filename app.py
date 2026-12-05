@@ -15,7 +15,8 @@ from telegram.ext import (
 
 from config import BOT_TOKEN, LOG_LEVEL
 from runtime_safety import (configure_logging, owner_id, owner_only, polling_ready,
-                            python_runtime, telegram_builder, run_telegram_polling, report_polling_error)
+                            python_runtime, telegram_builder, run_telegram_polling, report_polling_error,
+                            runtime_report_command)
 
 # إعداد الـ Logging قبل إنشاء الخدمة.
 configure_logging(getattr(logging, LOG_LEVEL, logging.INFO))
@@ -140,6 +141,7 @@ def main(serve_web=True):
 
     if owner is not None:
         application.add_handler(CommandHandler("diagnostics", owner_only(diagnostics_command, owner), block=False))
+        application.add_handler(CommandHandler("report", owner_only(runtime_report_command, owner), block=False))
         application.add_handler(CommandHandler(["testproviders", "testprovides"], owner_only(movie_telegram.test_providers, owner), block=False))
 
     application.add_error_handler(
