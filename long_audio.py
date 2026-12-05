@@ -64,7 +64,10 @@ def chunk_cues(segments, actual_ms, length_ms):
     cues = []
     adjusted = 0
     last = -1
-    for segment in segments:
+    # Materialize the bounded chunk's cues, not the audio, so only the
+    # final nonempty cue can use the special near-boundary drift allowance.
+    items = [segment for segment in segments if (segment.text or '').strip()]
+    for index, segment in enumerate(items):
         text = (segment.text or '').strip()
         if not text:
             continue
@@ -72,10 +75,15 @@ def chunk_cues(segments, actual_ms, length_ms):
             a, b = float(segment.start) * 1000, float(segment.end) * 1000
         except (ValueError, TypeError, OverflowError) as exc:
             raise ChunkTimingError('Non-numeric Whisper timestamps') from exc
-        # One second of end drift is tolerated only for a cue that intersects
-        # the real audio. Gross errors and wholly out-of-range cues are retried.
+        # One second of end drift is tolerated for intersecting cues. For
+        # the final cue beginning within 250 ms of the audio boundary, a
+        # decoder can overshoot by up to 2 s (observed 1.89 s in production).
+        # Clamp only that interval; never drop text or skip a chunk retry
+        # when timestamps are otherwise invalid.
+        tail = index == len(items) - 1 and limit - 250 <= a < limit
+        end_slack = 2000 if tail else 1000
         if (not math.isfinite(a) or not math.isfinite(b) or a < -250
-                or b < a or b > limit + 1000 or a >= limit or b < 0):
+                or b < a or b > limit + end_slack or a >= limit or b < 0):
             raise ChunkTimingError(f'Invalid Whisper chunk timing: start_ms={a:.3f}, end_ms={b:.3f}, limit_ms={limit}')
         start = max(0, min(limit - 1, round(a)))
         end = min(limit, max(start + 1, round(b)))
