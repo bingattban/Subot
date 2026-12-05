@@ -39,10 +39,22 @@ class SecretFormatter(logging.Formatter):
         return _QUERY.sub(r'\1[REDACTED]', message)
 
 
+class RuntimeNoiseFilter(logging.Filter):
+    """Handler-side protection against libraries resetting their logger levels."""
+    def filter(self, record):
+        name = record.name
+        return not (isinstance(name, str)
+                    and (name == "argostranslate" or name.startswith("argostranslate."))
+                    and record.levelno < logging.WARNING)
+
+
 def configure_logging(level):
     logging.basicConfig(level=level)
     for handler in logging.getLogger().handlers:
-        handler.setFormatter(SecretFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        if handler is not _runtime_log:
+            handler.setFormatter(SecretFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        if not any(isinstance(f, RuntimeNoiseFilter) for f in handler.filters):
+            handler.addFilter(RuntimeNoiseFilter())
     install_runtime_log_capture()
     for name in ('httpx', 'httpcore', 'argostranslate', 'argostranslate.utils'):
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -373,6 +385,7 @@ class RollingRuntimeLog(logging.Handler):
         self._format_errors = 0
         self._archive_lock = Lock()
         self.setFormatter(ArchiveFormatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s"))
+        self.addFilter(RuntimeNoiseFilter())
 
     def _remove_oldest(self):
         _, data = self._rows.popleft()
@@ -436,6 +449,8 @@ class RollingRuntimeLog(logging.Handler):
             f"Oversized records truncated since process start: {truncated}\n"
             f"Capture errors since process start: {errors}\n"
             "If any loss counter is nonzero, the complete six-hour history is not guaranteed.\n"
+            "Argos INFO/DEBUG intentionally excluded (verbose translation internals); "
+            "application stages and warnings/errors retained.\n"
             "Known secrets and URLs redacted; review before sharing.\n\n"
         ).encode("utf-8")
         document = BytesIO()

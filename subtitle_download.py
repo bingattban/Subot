@@ -38,21 +38,36 @@ _LEGACY = {"ar": "cp1256", "ru": "cp1251", "uk": "cp1251", "ja": "cp932",
 
 
 def _target(url, host):
+    # Fixed rejection categories only; never record the supplied URL, host,
+    # path, query, filename, credentials or an upstream exception message.
+    reason = "syntax"
     try:
         if not isinstance(url, str) or len(url) > 8192 or any(ord(c) < 33 or ord(c) == 127 for c in url) or "\\" in url:
             raise ValueError
         u = urlsplit(url)
-        if host not in _PATHS or u.scheme != "https" or u.netloc != host or u.fragment or not _PATHS[host].fullmatch(u.path):
+        reason = "origin"
+        if host not in _PATHS or u.scheme != "https" or u.netloc != host:
             raise ValueError
+        reason = "fragment"
+        if u.fragment:
+            raise ValueError
+        reason = "path"
+        if not _PATHS[host].fullmatch(u.path):
+            raise ValueError
+        reason = "query"
         params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
         if host == "www.podnapisi.net":
             if params != [("container", "zip")]:
                 raise ValueError
             return u.path, dict(params)
         if host == "www.opensubtitles.com":
-            filename = unquote(u.path.rsplit("/", 1)[-1])
-            if params or filename in (".", "..") or any(c in filename for c in "/\\") or any(ord(c) < 32 or ord(c) == 127 for c in filename):
+            if params:
                 raise ValueError
+            reason = "filename"
+            filename = unquote(u.path.rsplit("/", 1)[-1])
+            if filename in (".", "..") or any(c in filename for c in "/\\") or any(ord(c) < 32 or ord(c) == 127 for c in filename):
+                raise ValueError
+            reason = "query"
         if host != "sub.wyzie.io" and params:
             raise ValueError
         if any(k not in {"tok", "format", "encoding", "id", "lang"} or not v or len(v) > 4096 for k,v in params):
@@ -68,6 +83,8 @@ def _target(url, host):
             raise ValueError
         return u.path, values
     except (ValueError, TypeError):
+        label = host if isinstance(host, str) and host in _PATHS else "unknown"
+        logging.getLogger(__name__).warning("Subtitle target rejected: provider_host=%s reason=%s", label, reason)
         raise ProviderError("Unapproved subtitle download target") from None
 
 

@@ -151,3 +151,42 @@ class LogsCommandTests(IsolatedAsyncioTestCase):
             self.assertTrue(u.message.reply_document.call_args.kwargs["document"].closed)
             import runtime_safety
             self.assertFalse(runtime_safety._logs_active)
+
+class ArgosNoiseRegressionTests(TestCase):
+    def test_archive_filter_survives_library_logger_level_reset(self):
+        archive = RollingRuntimeLog()
+        library = logging.getLogger("argostranslate.utils")
+        old_level, old_handlers, old_propagate = library.level, library.handlers[:], library.propagate
+        try:
+            library.handlers = [archive]
+            library.propagate = False
+            library.setLevel(logging.INFO)
+            for _ in range(100):
+                library.info("private-translated-text")
+            library.warning("synthetic warning")
+            library.error("synthetic error")
+            archive.handle(record("application stage"))
+            rows, dropped, truncated, errors = archive.snapshot()
+            text = b"".join(rows).decode()
+            self.assertEqual(len(rows), 3)
+            self.assertEqual((dropped,truncated,errors),(0,0,0))
+            self.assertNotIn("private-translated-text",text)
+            self.assertIn("synthetic warning",text)
+            self.assertIn("synthetic error",text)
+            self.assertIn("application stage",text)
+        finally:
+            library.handlers = old_handlers
+            library.propagate = old_propagate
+            library.setLevel(old_level)
+
+    def test_filter_is_namespace_exact_and_preserves_application_info(self):
+        from runtime_safety import RuntimeNoiseFilter
+        gate = RuntimeNoiseFilter()
+        for name, level, expected in (
+                ("argostranslate",logging.DEBUG,False),
+                ("argostranslate.utils",logging.INFO,False),
+                ("argostranslate.child",logging.WARNING,True),
+                ("argostranslate_other",logging.INFO,True),
+                ("subtitle_service",logging.INFO,True)):
+            entry = logging.LogRecord(name,level,"",1,"synthetic",(),None)
+            self.assertEqual(gate.filter(entry),expected)
