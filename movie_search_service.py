@@ -1,5 +1,5 @@
 """Reusable movie-search service; no Telegram or translation-engine coupling."""
-from movie_metadata import TMDBResolver
+from movie_metadata import CombinedMovieResolver
 from providers import MovieIdentity, MovieQuery, ProviderError, ProviderRegistry, extract_http_url
 from subtitle_download import validate_srt
 from time import monotonic
@@ -19,7 +19,7 @@ class MovieSearchService:
     failed higher-priority download are never cached for later requests.
     """
     def __init__(self, resolver=None, registry=None, cache=None):
-        self.resolver = resolver if resolver is not None else TMDBResolver()
+        self.resolver = resolver if resolver is not None else CombinedMovieResolver()
         self.registry = registry if registry is not None else build_provider_registry()
         self.cache = cache if cache is not None else BoundedCache()
 
@@ -42,7 +42,7 @@ class MovieSearchService:
     def resolve_movie(self, matches, tmdb_id=None):
         # Check offered selection before reading any cached identity.
         choice = matches.automatic if tmdb_id is None else next(
-            (c for c in matches.choices if type(tmdb_id) is int and c.tmdb_id==tmdb_id),None)
+            (c for c in matches.choices if type(tmdb_id) is type(c.selection_id) and c.selection_id==tmdb_id),None)
         if choice is None or choice not in matches.choices:
             raise ValueError("Movie selection required")
         key = ("identity",choice)
@@ -89,10 +89,11 @@ class MovieSearchService:
         lines = ["فحص اتصال حقيقي — Inception (2010)"]
         start = monotonic()
         try:
-            matches = self.resolver.search(MovieQuery("Inception", 2010))
+            tmdb = self.resolver.tmdb if isinstance(self.resolver, CombinedMovieResolver) else self.resolver
+            matches = tmdb.search(MovieQuery("Inception", 2010))
             if not any(c.tmdb_id == 27205 for c in matches.choices):
                 raise ProviderError("Known fixture missing")
-            movie = self.resolver.resolve(matches, 27205)
+            movie = tmdb.resolve(matches, 27205)
             if movie.tmdb_id != 27205 or movie.imdb_id != "tt1375666":
                 raise ProviderError("Known fixture identity mismatch")
             lines.append(f"TMDB: ناجح ({monotonic()-start:.1f}s)")
@@ -102,6 +103,15 @@ class MovieSearchService:
             # only, never used as a fallback for arbitrary user queries.
             movie = MovieIdentity("Inception",2010,27205,"tt1375666")
             lines.append("استُخدمت هوية فيلم الاختبار الثابتة لفحص بقية المصادر.")
+        if isinstance(self.resolver, CombinedMovieResolver):
+            started = monotonic()
+            try:
+                item = self.resolver.omdb.by_id("tt1375666",2010)
+                if item is None or item.imdb_id != "tt1375666":
+                    raise ProviderError("Known fixture identity mismatch")
+                lines.append(f"OMDb: ناجح ({monotonic()-started:.1f}s)")
+            except Exception as exc:
+                lines.append("OMDb: " + reason(exc))
         for provider in self.registry.providers:
             if provider.key not in names:
                 continue

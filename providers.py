@@ -129,6 +129,7 @@ class MovieIdentity:
     year: Optional[int] = None
     tmdb_id: Optional[int] = None
     imdb_id: Optional[str] = None
+    aliases: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.tmdb_id is not None and (type(self.tmdb_id) is not int or self.tmdb_id <= 0):

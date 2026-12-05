@@ -153,8 +153,8 @@ class MovieTelegram:
             self._pending[token] = Pending(owner, matches, self._clock()+SELECTION_TTL)
             buttons = [[InlineKeyboardButton(
                 f"{c.title[:65]} ({c.year or '؟'})",
-                callback_data=f"ms:{token}:{c.tmdb_id}")]
-                for c in matches.choices if len(f"ms:{token}:{c.tmdb_id}".encode()) <= 64]
+                callback_data=f"ms:{token}:{c.selection_id}")]
+                for c in matches.choices if len(f"ms:{token}:{c.selection_id}".encode()) <= 64]
             if not buttons:
                 self._pending.pop(token,None)
                 raise ProviderError("No selectable movie")
@@ -176,11 +176,12 @@ class MovieTelegram:
             return
         self._prune()
         owner = _owner(update)
-        match = re.fullmatch(r"ms:([0-9a-f]{24}):([1-9][0-9]{0,19})", callback.data or "")
+        match = re.fullmatch(r"ms:([0-9a-f]{24}):([1-9][0-9]{0,19}|tt[0-9]{7,12})", callback.data or "")
         pending = self._pending.get(match[1]) if match else None
+        selection = (match[2] if match[2].startswith('tt') else int(match[2])) if match else None
         if (not movie_search_enabled() or owner is None or pending is None or
                 pending.owner != owner or callback.message is None or
-                not any(c.tmdb_id == int(match[2]) for c in pending.matches.choices)):
+                not any(c.selection_id == selection for c in pending.matches.choices)):
             await callback.answer("انتهى الاختيار أو أنه غير صالح.", show_alert=True)
             return
         if not self._acquire(owner):
@@ -192,7 +193,7 @@ class MovieTelegram:
         token = match[1]
         try:
             await callback.answer()
-            if await self._deliver(callback.message, pending.matches, int(match[2])):
+            if await self._deliver(callback.message, pending.matches, selection):
                 self._pending.pop(token, None)
         except Exception as exc:
             await self._error(callback.message, exc)
