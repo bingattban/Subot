@@ -20,7 +20,7 @@ import zipfile
 from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from opensubtitles_memory import SCHEMA, normalize_source
+from opensubtitles_memory import SCHEMA, normalize_source, canonical_source, CANONICAL_POLICY
 
 BASE = 'https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/moses/'
 LANG = re.compile(r'[a-z]{2,3}')
@@ -132,6 +132,8 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                         if value is not None:
                             eligible += 1
                             source, target, film = value
+                            if expanded:
+                                source = canonical_source(source)
                             key = target_vote_key(target) if expanded else target
                             batch.append((source,key,film,target,len(source.split())))
                         if progress and scanned % 50000 == 0:
@@ -163,16 +165,37 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                 ORDER BY (films>=5 AND films*100>=total*90) DESC,films DESC,support.source LIMIT ?'''
                 if guard:
                     guard()
-                with out:
-                    out.executemany('INSERT INTO phrases VALUES (?,?,?,?)',
-                                    ((lang,*r) for r in db.execute(query,(min_films,min_films,min_agreement,min_agreement,max_entries))))
+                # Long SQLite aggregation must be interruptible too. The
+                # callback records only the exception, never data. SQLite
+                # aborts the statement; the old index stays untouched.
+                guard_error = []
+                def check_query():
+                    try:
+                        guard()
+                    except Exception as exc:
+                        guard_error.append(exc)
+                        return 1
+                    return 0
+                if guard:
+                    db.set_progress_handler(check_query, 250000)
+                try:
+                    with out:
+                        out.executemany('INSERT INTO phrases VALUES (?,?,?,?)',
+                                        ((lang,*r) for r in db.execute(query,(min_films,min_films,min_agreement,min_agreement,max_entries))))
+                except sqlite3.Error:
+                    if guard_error:
+                        raise guard_error[0] from None
+                    raise
+                finally:
+                    if guard:
+                        db.set_progress_handler(None, 0)
                 count = out.execute('SELECT count(*) FROM phrases WHERE source_lang=?',(lang,)).fetchone()[0]
                 stats[lang] = {'scanned':scanned,'eligible':eligible,'indexed':count,'source':BASE+pair_name(lang)+'.txt.zip'}
             total = sum(v['indexed'] for v in stats.values())
             if total < min_indexed:
                 raise ValueError('Insufficient supported pairs; existing index was not replaced')
             with out:
-                out.executemany('INSERT INTO metadata VALUES (?,?)', [('schema',SCHEMA),('revision',uuid.uuid4().hex),('statistics',json.dumps(stats)),('source','Helsinki-NLP/open_subtitles; OPUS v2018; https://www.opensubtitles.org/'),('min_films',str(min_films)),('min_agreement',str(min_agreement)),('policy','expanded-v1' if expanded else 'strict')])
+                out.executemany('INSERT INTO metadata VALUES (?,?)', [('schema',SCHEMA),('revision',uuid.uuid4().hex),('statistics',json.dumps(stats)),('source','Helsinki-NLP/open_subtitles; OPUS v2018; https://www.opensubtitles.org/'),('min_films',str(min_films)),('min_agreement',str(min_agreement)),('policy',CANONICAL_POLICY if expanded else 'strict')])
             if out.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise ValueError('Index integrity check failed')
         if guard:
