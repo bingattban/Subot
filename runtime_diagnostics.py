@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from runtime_safety import python_runtime
+from runtime_safety import python_runtime, source_fingerprint
 
 
 def result(name, status, detail=''):
@@ -147,6 +147,7 @@ def render_diagnostics(service, checks):
     version, expected = python_runtime()
     lines = ['🔧 فحص التشغيل المحلي', 'Telegram: تم استلام أمر الفحص',
              f'Python: {version} — ' + ('مطابق للهدف 3.11' if expected else 'مختلف عن الهدف 3.11')]
+    lines.append('بصمة المصدر v1: ' + source_fingerprint())
     labels = {'SQLite WAL roundtrip': 'اختبار SQLite', 'FFmpeg/FFprobe roundtrip': 'اختبار الصوت FFmpeg'}
     for item in checks:
         if item['check'] in labels:
