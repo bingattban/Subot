@@ -454,3 +454,28 @@ class DownloadTargetDiagnosticTests(unittest.TestCase):
                 self.assertNotIn("private",text)
                 self.assertNotIn("evil.invalid",text)
         conn.assert_not_called()
+
+
+class DownloadNetworkCompatibilityTests(unittest.TestCase):
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_dns_timeout_and_other_transport_are_distinct(self, conn):
+        import socket
+        from subtitle_download import safe_failure_detail
+        from runtime_safety import RuntimeEvents
+        transport=conn.return_value
+        for error, expected in (
+            (socket.gaierror(-2,"private-dns-detail"),"dns"),
+            (TimeoutError("private-timeout-detail"),"timeout"),
+            (ConnectionResetError("private-transport-detail"),"transport")):
+            with self.subTest(code=expected):
+                transport.reset_mock()
+                transport.request.side_effect=error
+                with self.assertRaises(ProviderError) as caught:
+                    request_bytes("https://dl.subdl.com/subtitle/a.zip","dl.subdl.com")
+                self.assertEqual(safe_failure_detail(caught.exception),expected)
+                self.assertNotIn("private",str(caught.exception))
+                transport.close.assert_called_once()
+                events=RuntimeEvents()
+                events.record("subdl","download","provider_error",detail=safe_failure_detail(caught.exception))
+                self.assertIn(" | "+expected,events.report())
+                self.assertNotIn("private",events.report())

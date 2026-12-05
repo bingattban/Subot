@@ -21,7 +21,12 @@ class RuntimeStabilityTests(TestCase):
     def test_deployment_and_ci_declarations_match(self):
         self.assertIn('python_version: "3.11"', (ROOT/"README.md").read_text(encoding="utf-8"))
         self.assertIn("FROM python:3.11-slim", (ROOT/"Dockerfile").read_text())
-        self.assertEqual((ROOT/".github/workflows/ci.yml").read_text().count("python-version: '3.11'"),2)
+        workflow=(ROOT/".github/workflows/ci.yml").read_text()
+        self.assertEqual(workflow.count("python-version: '3.11'"),2)
+        self.assertIn("  compatibility-310:",workflow)
+        self.assertEqual(workflow.count("python-version: '3.10'"),1)
+        self.assertIn("assert version('yt-dlp') == '2026.10.21'",workflow)
+        self.assertIn("python -m pip install -r requirements.txt",workflow)
 
     def test_real_builder_constructs_ptb_application_offline(self):
         # Construction must not call Telegram; close both HTTP clients.
