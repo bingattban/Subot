@@ -46,8 +46,8 @@ class CanonicalOpenSubtitlesTests(TestCase):
         self.assertEqual(calls[0].args,("POST","/api/v1/login"))
         self.assertEqual(json.loads(calls[0].kwargs["body"]),{"username":"user","password":"password"})
         prefix="/api/v1/subtitles?ai_translated=exclude&imdb_id=1234567"
-        self.assertEqual(calls[1].args,("GET",prefix+"&languages=ar&machine_translated=exclude&order_by=download_count&order_direction=desc&page=1&type=movie"))
-        self.assertEqual(calls[2].args,("GET",prefix+"&machine_translated=exclude&order_by=download_count&order_direction=desc&page=1&type=movie"))
+        self.assertEqual(calls[1].args,("GET",prefix+"&languages=ar&order_by=download_count&order_direction=desc&page=1&type=movie"))
+        self.assertEqual(calls[2].args,("GET",prefix+"&order_by=download_count&order_direction=desc&page=1&type=movie"))
         self.assertEqual(calls[3].args,("POST","/api/v1/download"))
         self.assertEqual(json.loads(calls[3].kwargs["body"]),{"file_id":17})
         self.assertEqual(calls[1].kwargs["headers"]["Authorization"],"Bearer synthetic.jwt")

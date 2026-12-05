@@ -167,6 +167,10 @@ class ProviderError(RuntimeError):
     """Recoverable provider failure. Raw error details are never displayed."""
     reason = "provider_error"
 
+    def __init__(self, *args, http_status=None):
+        super().__init__(*args)
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+
 
 class ProviderRateLimitError(ProviderError):
     reason = "rate_limited"
@@ -214,6 +218,7 @@ class SearchOutcome:
     candidates: tuple[RankedCandidate, ...]
     notes: tuple[tuple[str, str], ...]
     incomplete: bool
+    details: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -221,6 +226,7 @@ class ProviderBatch:
     """Partial enumeration retains usable candidates but never claims completeness."""
     candidates: tuple[SubtitleCandidate, ...]
     incomplete: bool = False
+    detail: str = ""
 
 
 class ProviderRegistry:
@@ -239,10 +245,14 @@ class ProviderRegistry:
     def _search_one(index, provider, movie):
         started = monotonic()
         ranked = []
+        detail = ""
         try:
             found = provider.search(movie)
             partial = isinstance(found, ProviderBatch) and found.incomplete
             if isinstance(found, ProviderBatch):
+                # Only locally defined, numeric aggregate summaries are exposed.
+                if isinstance(found.detail, str) and re.fullmatch(r"(?:rows=[0-9]{1,7} accepted=[0-9]{1,7} rejected_path=[0-9]{1,7} rejected_episode=[0-9]{1,7} rejected_language=[0-9]{1,7}|pagination_unknown|pagination_inconsistent|page_limit)", found.detail):
+                    detail = found.detail
                 found = found.candidates
             seen = set()
             for item in found:
@@ -260,16 +270,17 @@ class ProviderRegistry:
         except ProviderError as exc:
             logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
                 provider.key, type(exc).__name__, monotonic()-started)
-            return [], (provider.key, exc.reason), True
+            from subtitle_download import safe_failure_detail
+            return [], (provider.key, exc.reason), True, safe_failure_detail(exc)
         except Exception as exc:
             # A defective adapter must not hide the results of other providers.
             logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
                 provider.key, type(exc).__name__, monotonic()-started)
-            return [], (provider.key, "internal_error"), True
+            return [], (provider.key, "internal_error"), True, "internal"
         note = (provider.key, "partial" if partial else ("ok" if ranked else "no_valid_results"))
         logging.getLogger(__name__).info("Subtitle source %s: candidates=%d partial=%s elapsed=%.2fs",
             provider.key, len(ranked), partial, monotonic()-started)
-        return ranked, note, partial
+        return ranked, note, partial, detail
 
     def search(self, movie: MovieIdentity) -> SearchOutcome:
         active = [(i, p) for i,p in enumerate(self.providers) if p.configured()]
@@ -286,15 +297,17 @@ class ProviderRegistry:
                                     thread_name_prefix="subtitle-search") as pool:
                 futures = {i:pool.submit(self._search_one,i,p,movie) for i,p in active}
                 results = {i:future.result() for i,future in futures.items()}
-        ranked, notes = [], []
+        ranked, notes, details = [], [], []
         incomplete = False
         for i,p in enumerate(self.providers):
             if i not in results:
                 notes.append((p.key,"not_configured"))
                 continue
-            items,note,partial = results[i]
+            items,note,partial,detail = results[i]
+            if detail:
+                details.append((p.key, detail))
             ranked.extend(items)
             notes.append(note)
             incomplete = incomplete or partial
         ranked.sort(key=lambda row: row[0])
-        return SearchOutcome(tuple(row[1] for row in ranked), tuple(notes), incomplete)
+        return SearchOutcome(tuple(row[1] for row in ranked), tuple(notes), incomplete, tuple(details))

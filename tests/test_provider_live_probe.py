@@ -6,7 +6,7 @@ from unittest.mock import Mock, AsyncMock, patch
 from movie_search_service import MovieSearchService
 from movie_metadata import MovieChoice, MovieMatches
 from movie_telegram import MovieTelegram
-from providers import MovieIdentity, SubtitleCandidate, ProviderRegistry, ProviderBatch, ProviderAuthError, ProviderRateLimitError
+from providers import MovieIdentity, SubtitleCandidate, ProviderRegistry, ProviderBatch, ProviderAuthError, ProviderRateLimitError, ProviderError
 
 MOVIE = MovieIdentity("Inception",2010,27205,"tt1375666")
 CHOICE = MovieChoice(27205,"Inception","Inception",2010)
@@ -50,6 +50,22 @@ class ProbeTests(TestCase):
         self.b.search.assert_called_once_with(MOVIE)
         self.a.download.assert_not_called()
         self.c.search.assert_not_called()
+
+    def test_safe_http_and_payload_details(self):
+        self.a.search.side_effect=ProviderError("OpenSubtitles unexpected redirect", http_status=301)
+        self.b.download.side_effect=ProviderError("Download HTTP failure", http_status=503)
+        self.c.download.side_effect=ProviderError("secret upstream response", http_status="secret")
+        report=self.s.probe_providers()
+        for phrase in ("redirect HTTP 301", "http HTTP 503", "unspecified"):
+            self.assertIn(phrase, report)
+        self.assertNotIn("secret", report)
+
+    def test_partial_numeric_diagnostics_only(self):
+        self.a.search.return_value=ProviderBatch((),True,"rows=30 accepted=0 rejected_path=30 rejected_episode=0 rejected_language=0")
+        self.b.search.return_value=ProviderBatch((),True,"secret URL")
+        report=self.s.probe_providers()
+        self.assertIn("rows=30 accepted=0 rejected_path=30",report)
+        self.assertNotIn("secret",report)
 
     def test_only_one_candidate_downloaded(self):
         self.a.search.return_value=ProviderBatch(tuple(SubtitleCandidate(MOVIE,"en",str(i)) for i in range(20)))
