@@ -28,7 +28,8 @@ from opus_setup import OpusSetup, default_opus_path
 from nllb_engine import NllbEngine, LANGS
 from nllb_setup import NllbSetup, default_nllb_path
 from itertools import islice
-from video_duration import VideoDurationError, require_video_info, require_duration, check_audio_duration
+from video_duration import (VideoDurationError, require_video_info, require_duration, check_audio_duration,
+                            direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES)
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio, ChunkFallbackError
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
@@ -812,28 +813,36 @@ class SubtitleService:
         Unknown-size, adaptive streams and playlists retain the duration guard.
         No remote URLs are passed to FFprobe.
         """
-        size = info.get("filesize")
         started = time.monotonic()
-        if (str(info.get("extractor_key") or "").lower() != "generic"
-                or info.get("_type", "video") != "video"
-                or info.get("protocol") not in ("http", "https")
-                or info.get("ext") not in ("mp4", "webm", "mkv", "mov", "avi", "m4v", "mp3", "m4a", "wav", "ogg", "flac")
-                or type(size) is not int or size <= 0
-                or not public_url_syntax(url)
-                or not public_url_syntax(info.get("url") or url)):
+        selected = direct_probe_metadata(info)
+        if (selected is None or not public_url_syntax(url)
+                or not public_url_syntax(selected["url"])):
             return None
+        size = selected["filesize"]
+        if size > DIRECT_PROBE_MAX_BYTES:
+            raise VideoDurationError("حجم الملف المباشر يتجاوز حد التحقق الآمن من المدة.",
+                                     reason="duration_size_exceeded")
         folder = self._new_temp_dir("duration_probe")
         def check_size(data):
             if (data.get("downloaded_bytes") or 0) > size:
                 raise VideoDurationError("حجم الملف يتجاوز الحجم المعلن؛ تعذر التحقق الآمن من المدة.", reason="duration_size_exceeded")
         try:
+            if shutil.disk_usage(folder).free < size + DIRECT_PROBE_RESERVE_BYTES:
+                raise VideoDurationError("المساحة المتاحة لا تكفي للتحقق الآمن من مدة الملف المباشر.",
+                                         reason="duration_size_exceeded")
             opts = dict(quiet=True, no_warnings=True, noplaylist=True,
                         logger=logger, format="best", max_filesize=size,
                         progress_hooks=[check_size], socket_timeout=20,
                         http_headers=COMMON_HEADERS, outtmpl=str(folder / "media.%(ext)s"))
+            # Reuse the already checked single-format metadata rather than
+            # extracting a potentially changed media URL a second time.
+            verified = deepcopy(selected)
+            for key in ("requested_downloads", "requested_formats", "requested_subtitles"):
+                verified.pop(key, None)
             with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
-            files = [p for p in folder.glob("media.*") if p.is_file() and p.suffix == "." + info["ext"]]
+                ydl.process_ie_result(verified, download=True)
+            files = [p for p in folder.glob("media.*") if p.is_file() and not p.is_symlink()
+                     and p.suffix == "." + selected["ext"]]
             if len(files) != 1 or files[0].stat().st_size != size:
                 raise VideoDurationError("تعذر التحقق من اكتمال الملف المباشر.", reason="duration_incomplete_file")
             duration = check_audio_duration(files[0])
