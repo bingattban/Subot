@@ -75,13 +75,57 @@ def normalize_chunk_source(source, target, expected_duration):
     return duration
 
 
+def _extract_pcm_chunk(source, target, start_ms, length_ms):
+    """Copy already compatible PCM samples, without invoking another decoder.
+
+    Only uncompressed mono, signed 16-bit little-endian WAV at 16 kHz is
+    eligible. Other formats retain the existing FFmpeg path. Copy at most
+    32,768 frames per iteration, and never pad a missing tail with silence.
+    """
+    if (type(start_ms) is not int or type(length_ms) is not int
+            or start_ms < 0 or length_ms <= 0):
+        return False
+    try:
+        reader = wave.open(str(source), 'rb')
+    except (wave.Error, EOFError):
+        return False
+    with reader:
+        if (reader.getnchannels()!=1 or reader.getsampwidth()!=2
+                or reader.getframerate()!=16000 or reader.getcomptype()!='NONE'):
+            return False
+        # Exactly 16 samples per millisecond. WAV has a continuous sample
+        # timeline; no container timestamp interpretation or resampling.
+        start = start_ms * 16
+        requested = length_ms * 16
+        available = max(0, reader.getnframes()-start)
+        remaining = min(requested, available)
+        reader.setpos(min(start, reader.getnframes()))
+        with wave.open(str(target), 'wb') as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(16000)
+            while remaining:
+                count = min(remaining,32768)
+                data = reader.readframes(count)
+                if len(data) != count*2:
+                    # A corrupt/truncated WAV must not be mistaken for a
+                    # complete source just because its header claims a size.
+                    raise AudioChunkDurationError('تعذر مطابقة عينات الملف الصوتي الفعلية.')
+                writer.writeframesraw(data)
+                remaining -= count
+    return True
+
+
 def extract_chunk(source, target, start_ms, length_ms):
-    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss',
-                    f'{start_ms / 1000:.3f}', '-i', str(source), '-t',
-                    f'{length_ms / 1000:.3f}', '-map', '0:a:0', '-vn', '-sn',
-                    '-dn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
-                    str(target)], check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE)
+    started = time.monotonic()
+    direct = _extract_pcm_chunk(source, target, start_ms, length_ms)
+    if not direct:
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss',
+                        f'{start_ms / 1000:.3f}', '-i', str(source), '-t',
+                        f'{length_ms / 1000:.3f}', '-map', '0:a:0', '-vn', '-sn',
+                        '-dn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+                        str(target)], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE)
     # Verify actual samples without loading them into memory.
     with wave.open(str(target), 'rb') as wav:
         actual_ms = wav.getnframes() * 1000 / wav.getframerate()
@@ -89,6 +133,8 @@ def extract_chunk(source, target, start_ms, length_ms):
         log.warning('Audio extraction mismatch: offset_ms=%d requested_ms=%d actual_ms=%.3f',
                     start_ms,length_ms,actual_ms)
         raise AudioChunkDurationError('تعذر مطابقة مدة الجزء الصوتي للمدة المطلوبة.')
+    log.info('Audio extraction: offset_ms=%d requested_ms=%d method=%s elapsed=%.3fs',
+             start_ms,length_ms,'pcm_copy' if direct else 'ffmpeg',time.monotonic()-started)
     return actual_ms
 
 
