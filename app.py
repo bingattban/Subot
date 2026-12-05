@@ -16,7 +16,7 @@ from telegram.ext import (
 from config import BOT_TOKEN, LOG_LEVEL
 from runtime_safety import (configure_logging, owner_id, owner_only, polling_ready,
                             python_runtime, telegram_builder, run_telegram_polling, report_polling_error,
-                            runtime_report_command)
+                            runtime_report_command, source_fingerprint)
 
 # إعداد الـ Logging قبل إنشاء الخدمة.
 configure_logging(getattr(logging, LOG_LEVEL, logging.INFO))
@@ -99,6 +99,7 @@ async def error_handler(
 def main(serve_web=True):
     """تشغيل خادم Hugging Face وبوت Telegram."""
     global _polling_application
+    logger.info("Public source fingerprint v1: %s", source_fingerprint())
     version, expected = python_runtime()
     if expected:
         logger.info("Python runtime %s matches deployment target 3.11", version)

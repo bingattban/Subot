@@ -27,6 +27,8 @@ jobs:
         run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Compile Python
         run: python -m compileall -q .
+      - name: Record public source fingerprint
+        run: python -c "from runtime_safety import source_fingerprint; value=source_fingerprint(); assert value != 'unavailable'; print('Public source fingerprint v1:', value)"
       - name: Offline regression and privacy checks
         run: python -m unittest discover -s tests -v
   dependencies:

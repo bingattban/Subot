@@ -1,5 +1,7 @@
 """Local access policy and log sanitization; no content or task-duration filtering."""
 import functools
+import hashlib
+from pathlib import Path
 from collections import deque
 from datetime import datetime, timezone
 from io import BytesIO
@@ -106,6 +108,41 @@ def public_url_syntax(url):
 def polling_ready(application):
     return bool(application is not None and getattr(application, 'running', False)
                 and getattr(getattr(application, 'updater', None), 'running', False))
+
+
+# Hash a fixed set of public source files, never environment values, private
+# dictionaries, runtime data, or arbitrary directory contents. No network.
+FINGERPRINT_FILES = (
+    "app.py", "handlers.py", "space_app.py", "runtime_safety.py",
+    "runtime_diagnostics.py", "subtitle_service.py", "subtitle_providers.py",
+    "subtitle_download.py", "providers.py", "movie_search_service.py",
+    "movie_metadata.py", "movie_telegram.py", "video_duration.py",
+    "long_audio.py", "requirements.txt", "README.md",
+)
+
+
+def compute_source_fingerprint(root=None):
+    root = Path(__file__).resolve().parent if root is None else Path(root).resolve()
+    digest = hashlib.sha256(b"Subot public source fingerprint v1\0")
+    try:
+        for name in sorted(FINGERPRINT_FILES):
+            path = root / name
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+                return None
+            with path.open("rb") as stream:
+                data = stream.read(2 * 1024 * 1024 + 1)
+            if len(data) > 2 * 1024 * 1024:
+                return None
+            digest.update(name.encode("ascii") + b"\0" + hashlib.sha256(data).digest())
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return digest.hexdigest()
+
+
+@functools.lru_cache(maxsize=1)
+def source_fingerprint():
+    # Capture once per process; main() primes the cache before polling.
+    return compute_source_fingerprint() or "unavailable"
 
 
 # Keep the deployment target in sync with README metadata, Docker and CI.
@@ -222,6 +259,7 @@ class RuntimeEvents:
         header = ("Subot structured runtime report (UTC)\n"
                   "Process-local only; not the full server log. No user content or credentials.\n"
                   f"Python: {version}; target 3.11; match={expected}\n"
+                  f"Public source fingerprint v1: {source_fingerprint()}\n"
                   f"Events retained: {len(rows)}; total since process start: {total}\n"
                   "source | stage | outcome | optional fixed code and metrics\n")
         return header + "\n".join(rows) + "\n"
