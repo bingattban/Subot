@@ -42,7 +42,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_subdl_external_url_and_wrong_title_id_rejected(self):
         bad=[{"lang":"AR","url":"https://evil.invalid/x.zip"},{"lang":"AR","url":"/subtitle/a.zip","subdl_id":99}]
-        p=self.make(SubdlProvider,[dl(rows=bad)]*2)
+        p=self.make(SubdlProvider,[dl(rows=bad)]*4)
         self.assertEqual(p.search(MOVIE).candidates,())
 
     def test_subdl_subtitle_id_is_not_movie_id(self):
@@ -52,11 +52,11 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result.candidates[0].subtitle_id,"/subtitle/a.zip")
 
     def test_subdl_episode_not_accepted_as_movie(self):
-        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","season":1,"episode":2}])]+[dl(rows=[])]*1)
+        p=self.make(SubdlProvider,[dl(rows=[{"lang":"AR","url":"/subtitle/a.zip","season":1,"episode":2}])]+[dl(rows=[])]*3)
         self.assertEqual(p.search(MOVIE).candidates,())
 
     def test_subdl_documented_title_miss(self):
-        p=self.make(SubdlProvider,[{"status":False,"error":"can't find movie or tv"}]*2)
+        p=self.make(SubdlProvider,[{"status":False,"error":"can't find movie or tv"}]*4)
         result=p.search(MOVIE)
         self.assertEqual(result.candidates,())
         self.assertFalse(result.incomplete)
@@ -207,7 +207,7 @@ class AdapterTests(unittest.TestCase):
               dict(base,unpack_files=[dict(safe,name="Example.S01E01.srt")]),
               dict(base,unpack_files=[safe,dict(safe,url="/subtitle/parent/other")]),
               {"lang":"English","language":"AR","url":"/subtitle/conflict.zip"}]
-        p=self.make(SubdlProvider,[dl(rows=rows),dl(rows=[])])
+        p=self.make(SubdlProvider,[dl(rows=rows)]+[dl(rows=[])]*3)
         self.assertEqual(p.search(MOVIE).candidates,())
 
     def test_subdl_untrusted_urls_never_accepted(self):
@@ -215,7 +215,7 @@ class AdapterTests(unittest.TestCase):
             "https://evil.invalid/subtitle/123.zip","https://dl.subdl.com.evil.invalid/subtitle/123.zip",
             "https://dl.subdl.com/subtitle/123.zip?secret=x","/subtitle/../123.zip",
             "http://dl.subdl.com/subtitle/123.zip")]
-        p=self.make(SubdlProvider,[dl(rows=rows),dl(rows=[])])
+        p=self.make(SubdlProvider,[dl(rows=rows)]+[dl(rows=[])]*3)
         self.assertEqual(p.search(MOVIE).candidates,())
 
     def test_subdl_inherits_known_parent_language_only_when_missing(self):
