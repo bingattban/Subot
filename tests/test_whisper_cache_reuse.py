@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from video_duration import VideoDurationError
+from long_audio import ChunkFallbackError
 
 ROOT=Path(__file__).resolve().parents[1]
 URL="https://example.com/video?sig=synthetic"
@@ -20,6 +21,7 @@ def real_orchestrator():
     fn=next(n for n in service.body if isinstance(n,ast.FunctionDef) and n.name=="generate_subtitles_with_whisper")
     # Avoid importing Whisper/Argos/torch and constructing the real service.
     env={"ProgressCallback":object,"Dict":dict,"VideoDurationError":VideoDurationError,
+         "ChunkFallbackError":ChunkFallbackError,
          "require_video_info":lambda data:data["duration"],"check_audio_duration":Mock(return_value=60),
          "Path":Path,"shutil":Mock(),"logger":Mock()}
     exec(compile(ast.Module(body=[fn],type_ignores=[]),"<orchestration>","exec"),env)
@@ -117,6 +119,33 @@ class WhisperCacheTests(TestCase):
         self.assertEqual(self.run_job(),OUTPUTS)
         self.s._get_whisper_model.assert_not_called()
         self.s._translate_subtitle_content.assert_not_called()
+        self.env["shutil"].rmtree.assert_called_once_with(Path("job"),ignore_errors=True)
+
+    def test_mixed_decode_preserves_output_without_pure_decoder_cache(self):
+        self.s.gpu_audio.transcribe.return_value=(RAW,"en",60,True)
+        self.assertEqual(self.run_job(),OUTPUTS)
+        self.s._translate_subtitle_content.assert_called_once_with(RAW,"en",progress_callback=None)
+        self.s._generate_output_formats.assert_called_once_with(AR)
+        self.s._write_transcript.assert_not_called()
+        self.s._store_cached_outputs.assert_not_called()
+        self.s._transcribe_audio.assert_not_called()
+        kwargs=self.s.gpu_audio.transcribe.call_args.kwargs
+        self.assertEqual(kwargs["fallback_profile"],"cpu")
+        self.assertEqual(kwargs["fallback_options"],{"beam_size":5,"vad_filter":True})
+        self.assertTrue(callable(kwargs["fallback_factory"]))
+
+    def test_double_chunk_failure_does_not_restart_entire_audio(self):
+        self.s.gpu_audio.transcribe.side_effect=ChunkFallbackError("synthetic double failure")
+        with self.assertRaises(ChunkFallbackError):
+            self.run_job()
+        self.s._get_whisper_model.assert_not_called()
+        self.s._transcribe_audio.assert_not_called()
+        self.s.long_audio.transcribe.assert_not_called()
+        self.s._write_transcript.assert_not_called()
+        self.s._store_cached_outputs.assert_not_called()
+        self.s._generate_output_formats.assert_not_called()
+        self.s._translate_subtitle_content.assert_not_called()
+        self.assertEqual(self.s._get_cached_outputs.call_count,2)
         self.env["shutil"].rmtree.assert_called_once_with(Path("job"),ignore_errors=True)
 
     def test_cpu_only_no_duplicate_cache_lookup(self):
