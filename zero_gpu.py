@@ -20,7 +20,7 @@ REVISION = '4b5b137daa212e76d53e2923d1bf5837d3a9adf4'
 CHUNK_SECONDS = 60
 LEASE_SECONDS = 60
 GPU_RETRY_COOLDOWN = 120
-PROFILE = f'zerogpu-transformers-v1:{MODEL}:{REVISION}:{CHUNK_SECONDS}'
+PROFILE = f'zerogpu-transformers-v2:{MODEL}:{REVISION}:{CHUNK_SECONDS}'
 TICKET = re.compile(r'[a-f0-9]{64}')
 LANG = re.compile(r'[a-z]{2,3}')
 
@@ -73,6 +73,49 @@ def pack_pipeline_result(result, language_map, expected=''):
     if len(languages)>1 or (expected and languages and languages != {expected}):
         raise ValueError('Mixed or unexpected GPU language')
     return {'segments':rows, 'language':expected or next(iter(languages),'')}
+
+
+def repair_pipeline_boundary(packed, duration, expected=None):
+    """Normalize only a bounded trailing cue at the measured audio boundary.
+
+    Whisper sometimes omits its final timestamp at a chunk cut. An end can
+    be bounded by the actual samples only when the final cue starts within
+    the last ten seconds. Never infer a start, reorder cues, drop text,
+    or repair non-finite timestamps. Gross errors still trigger fallback.
+    """
+    if (type(duration) not in (int, float) or not math.isfinite(duration)
+            or duration <= 0 or duration > CHUNK_SECONDS + .25):
+        raise ValueError('Invalid GPU audio duration')
+    if not isinstance(packed, dict) or not isinstance(packed.get('segments'), list):
+        raise ValueError('Invalid GPU response')
+    rows = []
+    adjusted = 0
+    segments = packed['segments']
+    for i, item in enumerate(segments):
+        if not isinstance(item, list) or len(item) != 3:
+            raise ValueError('Invalid GPU cue')
+        a, b, text = item
+        final = i == len(segments) - 1
+        valid_start = type(a) in (float, int) and math.isfinite(a) and 0 <= a < duration
+        if not valid_start:
+            raise ValueError('Invalid GPU timing or text')
+        if b is None:
+            if not final or duration - a > 10:
+                raise ValueError('Missing GPU end timestamp')
+            b = duration
+            adjusted += 1
+        elif (type(b) in (int, float) and math.isfinite(b) and b > duration
+              and final and b - duration <= 2):
+            b = duration
+            adjusted += 1
+        if type(b) not in (int, float) or not math.isfinite(b) or not a < b <= duration:
+            raise ValueError('Invalid GPU timing or text')
+        rows.append([a, b, text])
+    result = dict(packed, segments=rows)
+    validated_result(result, duration, expected)
+    if adjusted:
+        log.info('Normalized %d GPU trailing cue intervals (timestamps only)', adjusted)
+    return result
 
 
 def read_ticket(root, ticket):
@@ -186,7 +229,6 @@ def build_worker(spaces, enabled, root):
         result = pipe({'raw':samples,'sampling_rate':16000},return_timestamps=True,
                       return_language=True,generate_kwargs=kwargs)
         packed = pack_pipeline_result(result,language_map,language)
-        validated_result(packed,len(samples)/16000,language or None)
-        return packed
+        return repair_pipeline_boundary(packed, len(samples)/16000, language or None)
 
     return gpu_event, pipe is not None
