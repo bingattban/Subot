@@ -292,3 +292,54 @@ class SubSourceLanguageRecoveryTests(unittest.TestCase):
         self.assertTrue(result.incomplete)
         self.assertEqual(result.candidates[0].language.code,"ar")
         self.assertEqual(len(calls),4)
+
+class SubSourceShortPageRecoveryTests(unittest.TestCase):
+    def run_search(self, initial, replies):
+        calls=[]
+        pending=iter(replies)
+        def transport(host,path,params,headers):
+            calls.append(dict(params))
+            if path.endswith("/movies/search"):
+                return ss_movie()
+            if "language" not in params:
+                return initial
+            value=next(pending)
+            if isinstance(value,Exception):
+                raise value
+            return value
+        provider=SubSourceProvider(api_key="synthetic",transport=transport)
+        return ProviderRegistry([provider]).search(MOVIE), calls
+
+    def test_short_unknown_page_recovers_arabic_only(self):
+        initial={"data":[{"subtitleId":i+1,"movieId":9,"language":"English"} for i in range(89)]}
+        arabic={"data":[{"subtitleId":90,"movieId":9,"language":"Arabic"},
+                        {"subtitleId":91,"movieId":8,"language":"Arabic"},
+                        {"subtitleId":92,"movieId":9,"language":"French"},
+                        {"subtitleId":93,"movieId":9,"language":"Arabic","ai_translated":True}]}
+        result,calls=self.run_search(initial,[arabic])
+        self.assertTrue(result.incomplete)
+        self.assertEqual(len(result.candidates),90)
+        self.assertEqual(result.candidates[0].candidate.subtitle_id,"90")
+        self.assertEqual([c["language"] for c in calls if "language" in c],["arabic"])
+
+    def test_short_arabic_and_complete_pages_skip_recovery(self):
+        for initial in ({"data":ss_subs("Arabic")["data"]}, ss_subs("English")):
+            result,calls=self.run_search(initial,[])
+            self.assertEqual(len(calls),2)
+            self.assertEqual(len(result.candidates),1)
+            self.assertEqual(result.incomplete,"pagination" not in initial)
+
+    def test_only_languages_above_best_candidate_are_probed(self):
+        initial={"data":ss_subs("French")["data"]}
+        result,calls=self.run_search(initial,[{"data":[]},{"data":[
+            {"subtitleId":16,"movieId":9,"language":"English"}]}])
+        self.assertTrue(result.incomplete)
+        self.assertEqual(result.candidates[0].language.code,"en")
+        self.assertEqual([c["language"] for c in calls if "language" in c],["arabic","english"])
+
+    def test_short_page_quota_retains_existing_candidates(self):
+        initial={"data":ss_subs("Japanese")["data"]}
+        result,calls=self.run_search(initial,[ProviderRateLimitError("quota")])
+        self.assertTrue(result.incomplete)
+        self.assertEqual(result.candidates[0].language.code,"ja")
+        self.assertEqual(len(calls),3)
