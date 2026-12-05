@@ -148,21 +148,34 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                 # The representative is an observed original target, not rewritten text.
                 # Prioritize the previous 5-film/90% threshold. Two-word phrases
                 # never qualify at the broader threshold.
-                query = '''WITH film_votes AS (
+                # Materialize only one summary per distinct source. This gives
+                # mutually exclusive rejection counts without repeating the
+                # expensive grouping of the raw vote table.
+                query = '''CREATE TEMP TABLE consensus AS
+                WITH film_votes AS (
                     SELECT source,film,MIN(target_key) AS target_key,
                            MIN(target) AS target,MAX(words) AS words,COUNT(*) AS variants
                     FROM votes GROUP BY source,film
                 ), totals AS (
-                    SELECT source,COUNT(*) AS total FROM film_votes GROUP BY source
+                    SELECT source,COUNT(*) AS total,MAX(words) AS words,
+                           SUM(variants>1) AS ambiguous FROM film_votes GROUP BY source
                 ), support AS (
-                    SELECT source,target_key,MIN(target) AS target,MAX(words) AS words,COUNT(*) AS films
+                    SELECT source,target_key,MIN(target) AS target,COUNT(*) AS films
                     FROM film_votes WHERE variants=1 GROUP BY source,target_key
+                ), best AS (
+                    SELECT source,target,films,
+                           ROW_NUMBER() OVER (PARTITION BY source ORDER BY films DESC,target_key) AS rank
+                    FROM support
                 )
-                SELECT support.source,support.target,support.films
-                FROM support JOIN totals USING(source)
-                WHERE films>=CASE WHEN words=2 THEN MAX(5,?) ELSE ? END
-                  AND films*100>=total*CASE WHEN words=2 THEN MAX(90,?) ELSE ? END
-                ORDER BY (films>=5 AND films*100>=total*90) DESC,films DESC,support.source LIMIT ?'''
+                SELECT totals.source,best.target,COALESCE(best.films,0) AS films,
+                       total,ambiguous,
+                       CASE WHEN total<CASE WHEN words=2 THEN MAX(5,?) ELSE ? END THEN 'few_films'
+                            WHEN COALESCE(best.films,0)<CASE WHEN words=2 THEN MAX(5,?) ELSE ? END THEN 'few_votes'
+                            WHEN best.films*100<total*CASE WHEN words=2 THEN MAX(90,?) ELSE ? END THEN 'agreement'
+                            ELSE 'qualified' END AS decision
+                FROM totals LEFT JOIN best ON totals.source=best.source AND best.rank=1'''
+                selected = '''SELECT source,target,films FROM consensus WHERE decision='qualified'
+                              ORDER BY (films>=5 AND films*100>=total*90) DESC,films DESC,source LIMIT ?'''
                 if guard:
                     guard()
                 # Long SQLite aggregation must be interruptible too. The
@@ -179,9 +192,14 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                 if guard:
                     db.set_progress_handler(check_query, 250000)
                 try:
+                    db.execute('DROP TABLE IF EXISTS temp.consensus')
+                    db.execute(query,(min_films,min_films,min_films,min_films,min_agreement,min_agreement))
+                    counts = dict(db.execute('SELECT decision,COUNT(*) FROM consensus GROUP BY decision'))
+                    ambiguous = db.execute('SELECT COUNT(*) FROM consensus WHERE ambiguous>0').fetchone()[0]
                     with out:
                         out.executemany('INSERT INTO phrases VALUES (?,?,?,?)',
-                                        ((lang,*r) for r in db.execute(query,(min_films,min_films,min_agreement,min_agreement,max_entries))))
+                                        ((lang,*r) for r in db.execute(selected,(max_entries,))))
+                    db.execute('DROP TABLE temp.consensus')
                 except sqlite3.Error:
                     if guard_error:
                         raise guard_error[0] from None
@@ -190,7 +208,15 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                     if guard:
                         db.set_progress_handler(None, 0)
                 count = out.execute('SELECT count(*) FROM phrases WHERE source_lang=?',(lang,)).fetchone()[0]
-                stats[lang] = {'scanned':scanned,'eligible':eligible,'indexed':count,'source':BASE+pair_name(lang)+'.txt.zip'}
+                qualified = counts.get('qualified',0)
+                voting = {'unique_sources':sum(counts.values()),
+                          'few_films':counts.get('few_films',0),
+                          'few_votes':counts.get('few_votes',0),
+                          'agreement':counts.get('agreement',0),
+                          'qualified':qualified, 'capacity_excluded':qualified-count,
+                          'ambiguous_sources':ambiguous}
+                stats[lang] = {'scanned':scanned,'eligible':eligible,'indexed':count,
+                               'voting':voting,'source':BASE+pair_name(lang)+'.txt.zip'}
             total = sum(v['indexed'] for v in stats.values())
             if total < min_indexed:
                 raise ValueError('Insufficient supported pairs; existing index was not replaced')

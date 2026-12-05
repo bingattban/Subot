@@ -11,6 +11,21 @@ logger = logging.getLogger(__name__)
 SCHEMA = 'subot-opensubtitles-1'
 CANONICAL_POLICY = 'expanded-v2'
 LOOKUP_CACHE_SIZE = 4096
+VOTING_FIELDS = ('unique_sources','few_films','few_votes','agreement','qualified',
+                 'capacity_excluded','ambiguous_sources')
+
+
+def verified_voting(stats):
+    """Accept only consistent numeric counts; old indexes lack this metadata."""
+    values = stats.get('voting')
+    if not isinstance(values,dict) or any(type(values.get(k)) is not int or values[k]<0 for k in VOTING_FIELDS):
+        return None
+    v = {k:values[k] for k in VOTING_FIELDS}
+    if (v['unique_sources'] != v['few_films']+v['few_votes']+v['agreement']+v['qualified']
+            or v['qualified'] != stats['indexed']+v['capacity_excluded']
+            or v['ambiguous_sources']>v['unique_sources'] or v['unique_sources']>stats['eligible']):
+        return None
+    return v
 
 
 def normalize_source(text):
@@ -33,6 +48,7 @@ class SubtitleCorpus:
         self.entries = 0
         self.scanned = None
         self.eligible = None
+        self.voting = None
         if not path:
             return
         try:
@@ -59,6 +75,9 @@ class SubtitleCorpus:
                     if sum(v['indexed'] for v in values) == self.entries:
                         self.scanned = sum(v['scanned'] for v in values)
                         self.eligible = sum(v['eligible'] for v in values)
+                        voting = [verified_voting(v) for v in values]
+                        if all(v is not None for v in voting):
+                            self.voting = {k:sum(v[k] for v in voting) for k in VOTING_FIELDS}
             except (ValueError, TypeError, RecursionError):
                 pass
             self._canonical = meta.get('policy') == CANONICAL_POLICY
@@ -104,3 +123,4 @@ class SubtitleCorpus:
             self.revision = 'off'
             self.entries = 0
             self.scanned = self.eligible = None
+            self.voting = None
