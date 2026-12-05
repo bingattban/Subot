@@ -46,8 +46,15 @@ class MovieSearchService:
         if choice is None or choice not in matches.choices:
             raise ValueError("Movie selection required")
         key = ("identity",choice)
-        return self.cache.get_or_load(key,lambda:self.resolver.resolve(matches,tmdb_id),
-                                      lambda result:(SUCCESS_TTL,2048))
+        def policy(result):
+            # A verified IMDb-only identity is usable, but an unavailable
+            # TMDB link must not suppress a later successful enrichment.
+            if (isinstance(self.resolver, CombinedMovieResolver)
+                    and self.resolver.tmdb.configured()
+                    and result.tmdb_id is None):
+                return EMPTY_TTL,2048
+            return SUCCESS_TTL,2048
+        return self.cache.get_or_load(key,lambda:self.resolver.resolve(matches,tmdb_id),policy)
 
     def find_subtitle(self, movie):
         if not isinstance(movie,MovieIdentity):
