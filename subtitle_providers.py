@@ -502,10 +502,10 @@ class SubSourceProvider(_MetadataProvider):
                 new += 1
             return new
 
-        def recover_priority_languages():
+        def recover_priority_languages(codes):
             # Reference catalog documents one request per language with limit=100.
-            # Only supplement a capped list without documented pagination.
-            for code in LANGUAGE_PRIORITY:
+            # Keep the bounded recovery budget even if pagination is missing.
+            for code in codes:
                 language = normalize_language(code)
                 if language is None:
                     continue
@@ -539,9 +539,16 @@ class SubSourceProvider(_MetadataProvider):
             elif not rows:
                 return ProviderBatch(tuple(output), False)
             else:
-                # A capped unpaginated response can hide preferred languages.
+                # A response without pagination can hide preferred languages
+                # even below the requested cap. For a short response, only
+                # probe languages ranked above its best validated candidate.
+                # Do not spend extra calls when Arabic is already available.
                 if len(rows) >= 100:
-                    recover_priority_languages()
+                    recover_priority_languages(LANGUAGE_PRIORITY)
+                else:
+                    best = min((normalize_language(item.language).priority
+                                for item in output), default=len(LANGUAGE_PRIORITY))
+                    recover_priority_languages(LANGUAGE_PRIORITY[:best])
                 return ProviderBatch(tuple(output), True, "pagination_unknown")
             if not rows or not new:
                 return ProviderBatch(tuple(output), True)
