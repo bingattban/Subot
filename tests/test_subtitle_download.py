@@ -196,3 +196,29 @@ class DownloadTests(unittest.TestCase):
         from subtitle_download import safe_failure_detail
         self.assertEqual(safe_failure_detail(ProviderError("Unapproved subtitle download target")),"rejected_link")
         self.assertEqual(safe_failure_detail(ProviderError("secret=private")),"unspecified")
+
+class SignedTransportTests(unittest.TestCase):
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_subdl_signed_download_uses_configured_key_only(self,conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=200
+        res.getheader.return_value=None
+        res.read.return_value=DATA
+        p=SubdlProvider(api_key="configured-key")
+        candidate=SubtitleCandidate(MOVIE,"en","/subtitle/123.zip",authenticated_download=True)
+        self.assertEqual(p.download(candidate),DATA)
+        call=conn.return_value.request.call_args
+        self.assertEqual(call.args,("GET","/subtitle/123.zip"))
+        self.assertEqual(call.kwargs["headers"]["X-API-Key"],"configured-key")
+
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_subsource_real_transport_fixed_download_path(self,conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=200
+        res.getheader.return_value=None
+        res.read.return_value=DATA
+        p=SubSourceProvider(api_key="configured-key")
+        self.assertEqual(p.download(SubtitleCandidate(MOVIE,"en","abc_123-456")),DATA)
+        call=conn.return_value.request.call_args
+        self.assertEqual(call.args,("GET","/api/v1/subtitles/abc_123-456/download"))
+        self.assertEqual(call.kwargs["headers"]["X-API-Key"],"configured-key")
