@@ -30,7 +30,7 @@ from nllb_setup import NllbSetup, default_nllb_path
 from itertools import islice
 from video_duration import VideoDurationError, require_video_info, require_duration, check_audio_duration
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
-from long_audio import LongAudio
+from long_audio import LongAudio, ChunkFallbackError
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
 from runtime_safety import public_url_syntax, read_env_int
@@ -1792,10 +1792,15 @@ class SubtitleService:
                             {"beam_size": self.whisper_beam}, self._normalize_lang, self._format_timestamp,
                             lambda done, total: self._emit_progress(progress_callback, "transcribe",
                                 100 * done / total, current=done, total=total,
-                                message="تم تفريغ جزء باستخدام ZeroGPU", engines=("ZeroGPU / Whisper",)))
+                                message="تم تفريغ جزء من الصوت", engines=("ZeroGPU / Whisper", "CPU عند الحاجة")),
+                            fallback_factory=lambda: self._get_whisper_model(progress_callback=progress_callback),
+                            fallback_profile=cpu_key,
+                            fallback_options={"beam_size": self.whisper_beam, "vad_filter": True})
                         self._validate_transcript(srt_content, language, measured)
                         gpu_done = True
-                    except VideoDurationError:
+                    except (VideoDurationError, ChunkFallbackError):
+                        # A failed CPU recovery must not trigger a second decode
+                        # of the whole file. Retain the per-chunk checkpoints.
                         raise
                     except Exception as exc:
                         logger.warning("ZeroGPU failed (%s); continuing on CPU", type(exc).__name__)

@@ -15,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 from threading import RLock
-from video_duration import require_duration
+from video_duration import require_duration, VideoDurationError
 
 log = logging.getLogger(__name__)
 SCHEMA = 1
@@ -99,6 +99,10 @@ def chunk_cues(segments, actual_ms, length_ms):
     if adjusted:
         log.info('Normalized %d Whisper cue intervals (timestamps only)', adjusted)
     return cues
+
+
+class ChunkFallbackError(RuntimeError):
+    """Both decoders failed for a chunk; preserve completed checkpoints."""
 
 
 class LongAudio:
@@ -190,8 +194,39 @@ class LongAudio:
                 except OSError:
                     pass
 
+    @staticmethod
+    def _decode(model, wav, actual, length, start, language, options, normalize_language):
+        kwargs = dict(options, condition_on_previous_text=True)
+        if language:
+            kwargs['language'] = language
+        try:
+            segments, info = model.transcribe(str(wav), **kwargs)
+            cues = chunk_cues(segments, actual, length)
+        except ChunkTimingError as exc:
+            if not kwargs.get('vad_filter'):
+                raise
+            log.warning('Whisper chunk offset_ms=%d: %s; retrying this chunk without VAD', start, exc)
+            kwargs['vad_filter'] = False
+            segments, info = model.transcribe(str(wav), **kwargs)
+            cues = chunk_cues(segments, actual, length)
+            if not cues:
+                raise ChunkTimingError("Whisper timing retry returned no speech") from exc
+        detected = language or (normalize_language(info.language) if cues else '')
+        data = dict(schema=SCHEMA, start_ms=start, length_ms=length,
+                    input_language=language, language=detected, cues=cues)
+        return LongAudio._validate(data, start, length, language), data
+
     def transcribe(self, model, source, duration, profile, options, normalize_language,
-                   timestamp, progress=None):
+                   timestamp, progress=None, *, fallback_factory=None, fallback_profile=None,
+                   fallback_options=None):
+        if (fallback_factory is None) != (fallback_profile is None):
+            raise ValueError('Fallback requires a separate decoder profile')
+        if fallback_factory is not None and not callable(fallback_factory):
+            raise ValueError('Invalid fallback decoder factory')
+        # CPU recovery is stored separately from GPU checkpoints, keyed by
+        # both primary audio identity and the fallback decoder configuration.
+        fallback_tag = hashlib.sha256(json.dumps(
+            [fallback_profile, fallback_options], sort_keys=True).encode()).hexdigest() if fallback_factory else None
         with self.lock:
             duration = require_duration(duration)
             total = round(duration * 1000)
@@ -207,35 +242,47 @@ class LongAudio:
                 log.warning('Checkpoint maintenance unavailable')
             language = None
             lines = []
+            recovered = 0
+            fallback_model = None
             with tempfile.TemporaryDirectory(prefix='asr-chunk-', dir=Path(source).parent) as temp:
                 wav = Path(temp) / 'audio.wav'
                 for start in range(0, total, self.chunk_seconds * 1000):
                     length = min(self.chunk_seconds * 1000, total - start)
                     path = folder / f'{start:08d}.json'
                     hit = self._read(path, start, length, language)
+                    cpu_path = folder / fallback_tag / path.name if fallback_tag else None
+                    if hit is None and cpu_path is not None:
+                        hit = self._read(cpu_path, start, length, language)
+                        if hit is not None:
+                            recovered += 1
                     if hit is None:
                         actual = extract_chunk(source, wav, start, length)
-                        kwargs = dict(options, condition_on_previous_text=True)
-                        if language:
-                            kwargs['language'] = language
                         try:
-                            segments, info = model.transcribe(str(wav), **kwargs)
-                            cues = chunk_cues(segments, actual, length)
-                        except ChunkTimingError as exc:
-                            if not kwargs.get('vad_filter'):
+                            hit, data = self._decode(model, wav, actual, length, start,
+                                                     language, options, normalize_language)
+                            self._save(path, data)
+                        except VideoDurationError:
+                            raise
+                        except Exception as exc:
+                            if fallback_factory is None:
                                 raise
-                            log.warning('Whisper chunk offset_ms=%d: %s; retrying this chunk without VAD', start, exc)
-                            kwargs['vad_filter'] = False
-                            segments, info = model.transcribe(str(wav), **kwargs)
-                            cues = chunk_cues(segments, actual, length)
-                            if not cues:
-                                raise ChunkTimingError("Whisper timing retry returned no speech") from exc
-                        detected = language or (normalize_language(info.language) if cues else '')
-                        data = dict(schema=SCHEMA, start_ms=start, length_ms=length,
-                                    input_language=language, language=detected, cues=cues)
-                        hit = self._validate(data, start, length, language)
-                        self._save(path, data)
-                        wav.unlink(missing_ok=True)
+                            log.warning('ASR chunk offset_ms=%d primary failed (%s); recovering this chunk only',
+                                        start, type(exc).__name__)
+                            try:
+                                if fallback_model is None:
+                                    fallback_model = fallback_factory()
+                                hit, data = self._decode(fallback_model, wav, actual, length, start,
+                                    language, fallback_options or {}, normalize_language)
+                                self._save(cpu_path, data)
+                                recovered += 1
+                            except VideoDurationError:
+                                raise
+                            except Exception as fallback_exc:
+                                log.warning('ASR chunk offset_ms=%d recovery failed (%s); checkpoints retained',
+                                            start, type(fallback_exc).__name__)
+                                raise ChunkFallbackError('ASR chunk recovery failed; retry can resume') from None
+                        finally:
+                            wav.unlink(missing_ok=True)
                     detected, cues = hit
                     if cues and language is None:
                         language = detected
@@ -247,4 +294,6 @@ class LongAudio:
             if not lines:
                 raise RuntimeError('Whisper لم يستخرج أي كلام من الصوت')
             content = '\n\n'.join(f'{i}\n{timing}\n{text}' for i, (timing, text) in enumerate(lines, 1)) + '\n'
-            return content, language, duration, False
+            if recovered:
+                log.info('ASR completed with %d fallback chunks; primary checkpoints retained', recovered)
+            return content, language, duration, bool(recovered)
