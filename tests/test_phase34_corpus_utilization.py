@@ -78,15 +78,20 @@ class CorpusUtilizationTests(TestCase):
                     self.assertEqual(configured_scan_limit(),expected)
 
     def test_guard_abort_during_upgrade_preserves_database(self):
-        rows=[row("We must leave now.","علينا أن نغادر.",i) for i in range(1,4)]
-        c=self.make(rows)
+        initial=[row("We must leave now.","علينا أن نغادر.",i) for i in range(1,4)]
+        c=self.make(initial)
         c.close()
         original=self.path.read_bytes()
+        rows=[row(f"We must leave place {i}.","علينا أن نغادر.",j)
+              for i in range(4000) for j in range(1,4)]
         calls=[]
         def guard():
             calls.append(1)
-            raise InterruptedError("stop")
+            # Two scan checks, one before aggregation, then the SQLite
+            # progress callback. Interrupt inside the SQL query itself.
+            if len(calls)>=4:
+                raise InterruptedError("stop")
         with self.assertRaises(InterruptedError):
             self.make(rows,guard=guard)
-        self.assertTrue(calls)
+        self.assertEqual(len(calls),4)
         self.assertEqual(self.path.read_bytes(),original)
