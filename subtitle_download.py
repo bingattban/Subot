@@ -108,9 +108,10 @@ def _request_bytes(url, host, api_key="", *, secure_dh_retry=False):
         if api_key:
             raise ProviderError("Unapproved subtitle download target")
         headers["User-Agent"] = "Subot v1.0"
-    # A signed Subdl result is authorized only on its fixed host.
+    # Signed Subdl URLs use query authentication. _target has already
+    # verified the exact HTTPS origin and rejected caller-supplied queries.
     if host == "dl.subdl.com" and api_key:
-        headers["X-API-Key"] = api_key
+        params["api_key"] = api_key
     context = podnapisi_tls_context() if secure_dh_retry and host == "www.podnapisi.net" else ssl.create_default_context()
     conn = http.client.HTTPSConnection(host, timeout=30, context=context)
     try:

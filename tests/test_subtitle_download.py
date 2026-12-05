@@ -208,8 +208,8 @@ class SignedTransportTests(unittest.TestCase):
         candidate=SubtitleCandidate(MOVIE,"en","/subtitle/123.zip",authenticated_download=True)
         self.assertEqual(p.download(candidate),DATA)
         call=conn.return_value.request.call_args
-        self.assertEqual(call.args,("GET","/subtitle/123.zip"))
-        self.assertEqual(call.kwargs["headers"]["X-API-Key"],"configured-key")
+        self.assertEqual(call.args,("GET","/subtitle/123.zip?api_key=configured-key"))
+        self.assertNotIn("X-API-Key",call.kwargs["headers"])
 
     @patch("subtitle_download.http.client.HTTPSConnection")
     def test_subsource_real_transport_fixed_download_path(self,conn):
@@ -222,3 +222,21 @@ class SignedTransportTests(unittest.TestCase):
         call=conn.return_value.request.call_args
         self.assertEqual(call.args,("GET","/api/v1/subtitles/abc_123-456/download"))
         self.assertEqual(call.kwargs["headers"]["X-API-Key"],"configured-key")
+
+class SubdlQueryAuthenticationTests(unittest.TestCase):
+    @patch("subtitle_download.http.client.HTTPSConnection")
+    def test_query_encoded_and_never_redirected(self,conn):
+        res=conn.return_value.getresponse.return_value
+        res.status=302
+        p=SubdlProvider(api_key="test+key&x=1")
+        candidate=SubtitleCandidate(MOVIE,"en","/subtitle/123.zip",authenticated_download=True)
+        with self.assertRaises(ProviderError):
+            p.download(candidate)
+        self.assertEqual(conn.return_value.request.call_args.args[1],
+                         "/subtitle/123.zip?api_key=test%2Bkey%26x%3D1")
+        conn.assert_called_once()
+        res.getheader.assert_not_called()
+        conn.reset_mock()
+        with self.assertRaises(ProviderError):
+            request_bytes("https://evil.invalid/subtitle/123.zip","dl.subdl.com","test")
+        conn.assert_not_called()

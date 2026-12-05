@@ -477,6 +477,47 @@ class SubSourceProvider(_MetadataProvider):
             raise ProviderError("Ambiguous SubSource movie identity")
         movie_id, identity = next(iter(matches.items()))
         output, seen = [], set()
+
+        def collect_rows(rows, expected_language=None):
+            new = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("movieId") is not None and _id(row["movieId"]) != movie_id:
+                    continue
+                if any(row.get(k) not in (None, "", False, 0, "0")
+                       for k in ("forced", "isForced", "ai_translated", "machine_translated",
+                                 "seasonNumber", "episodeNumber")):
+                    continue
+                sub_id = _id(row.get("subtitleId") or row.get("id") or row.get("_id"))
+                if not sub_id or sub_id in seen:
+                    continue
+                candidate = _candidate(row, identity, sub_id)
+                if candidate is None:
+                    continue
+                if expected_language is not None and normalize_language(candidate.language).code != expected_language:
+                    continue
+                seen.add(sub_id)
+                output.append(candidate)
+                new += 1
+            return new
+
+        def recover_priority_languages():
+            # Reference catalog documents one request per language with limit=100.
+            # Only supplement a capped list without documented pagination.
+            for code in LANGUAGE_PRIORITY:
+                language = normalize_language(code)
+                if language is None:
+                    continue
+                try:
+                    data = self._request("/api/v1/subtitles",
+                        {"movieId": movie_id, "limit": 100, "language": language.name.lower()}, True)
+                    collect_rows(_rows(data, ("data", "subtitles", "results")), code)
+                except (ProviderAuthError, ProviderRateLimitError):
+                    break
+                except ProviderError:
+                    continue
+
         for page in range(1, MAX_PAGES + 1):
             try:
                 data = self._request("/api/v1/subtitles", {"movieId": movie_id, "page": page, "limit": 100}, True)
@@ -485,20 +526,7 @@ class SubSourceProvider(_MetadataProvider):
                 if not output:
                     raise
                 return ProviderBatch(tuple(output), True)
-            new = 0
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                if row.get("movieId") is not None and _id(row["movieId"]) != movie_id:
-                    continue
-                sub_id = _id(row.get("subtitleId") or row.get("id") or row.get("_id"))
-                if sub_id in seen or not sub_id:
-                    continue
-                seen.add(sub_id)
-                new += 1
-                candidate = _candidate(row, identity, sub_id)
-                if candidate:
-                    output.append(candidate)
+            new = collect_rows(rows)
             meta = data.get("pagination", data) if isinstance(data, dict) else {}
             if not isinstance(meta, dict):
                 return ProviderBatch(tuple(output), True)
@@ -511,8 +539,9 @@ class SubSourceProvider(_MetadataProvider):
             elif not rows:
                 return ProviderBatch(tuple(output), False)
             else:
-                # Pagination schema not verified live: retain candidates and
-                # avoid claiming completeness on unpaginated/unknown payloads.
+                # A capped unpaginated response can hide preferred languages.
+                if len(rows) >= 100:
+                    recover_priority_languages()
                 return ProviderBatch(tuple(output), True, "pagination_unknown")
             if not rows or not new:
                 return ProviderBatch(tuple(output), True)
