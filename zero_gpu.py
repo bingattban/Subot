@@ -20,6 +20,8 @@ REVISION = '4b5b137daa212e76d53e2923d1bf5837d3a9adf4'
 CHUNK_SECONDS = 60
 LEASE_SECONDS = 60
 GPU_RETRY_COOLDOWN = 120
+GPU_INVALID_RESULT_COOLDOWN = 30
+GPU_INVALID_RESULT_LIMIT = 2
 PROFILE = f'zerogpu-transformers-v2:{MODEL}:{REVISION}:{CHUNK_SECONDS}'
 TICKET = re.compile(r'[a-f0-9]{64}')
 LANG = re.compile(r'[a-z]{2,3}')
@@ -135,6 +137,28 @@ def read_ticket(root, ticket):
         claimed.unlink(missing_ok=True)
 
 
+class GPUCooldownActive(RuntimeError):
+    """No remote request was made; CPU may handle this interval."""
+
+
+class GPUChunkRejected(ValueError):
+    """The worker returned an invalid transcript for this interval."""
+
+
+def worker_result(result, language_map, duration, language):
+    """Return a fixed rejection marker instead of an opaque remote AppError.
+
+    Never return rejected text, raw timestamps or exception messages.
+    Validation and the accepted transcript format are unchanged.
+    """
+    try:
+        packed = pack_pipeline_result(result, language_map, language)
+        return repair_pipeline_boundary(packed, duration, language or None)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        log.warning("ZeroGPU worker rejected chunk result")
+        return {"error": "invalid_result"}
+
+
 class ZeroGPUClient:
     def __init__(self, root, space_id, token, client_factory=None, clock=monotonic):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',space_id or '') or not token:
@@ -146,11 +170,12 @@ class ZeroGPUClient:
         self.state = 'ready'
         self._clock = clock
         self._retry_after = 0.0
+        self._invalid_results = 0
 
     def transcribe(self, path, **options):
         started = self._clock()
         if started < self._retry_after:
-            raise RuntimeError('ZeroGPU recovery cooldown active')
+            raise GPUCooldownActive('ZeroGPU recovery cooldown active')
         language = options.get('language') or ''
         if language and not LANG.fullmatch(language):
             raise ValueError('Invalid source language')
@@ -174,14 +199,35 @@ class ZeroGPUClient:
                                        download_files=False, analytics_enabled=False)
             response = self._client.predict(ticket,language,int(options.get('beam_size',5)),
                                             api_name='/subot_asr')
-            result = validated_result(response,duration,language or None)
+            if isinstance(response, dict) and response == {"error": "invalid_result"}:
+                raise GPUChunkRejected("GPU worker rejected chunk result")
+            try:
+                result = validated_result(response,duration,language or None)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise GPUChunkRejected("Invalid GPU chunk result") from None
             self.state = 'success'
             self._retry_after = 0.0
+            self._invalid_results = 0
             log.info('ZeroGPU request succeeded: audio=%.2fs elapsed=%.2fs', duration, self._clock()-started)
             return result
+        except GPUChunkRejected:
+            # A malformed transcript does not by itself indicate an unavailable
+            # GPU. Recover this interval on CPU and give the next one a chance.
+            # A repeated rejection still opens a short circuit to avoid thrashing.
+            self.state = 'fallback'
+            self._invalid_results += 1
+            cooldown = 0
+            if self._invalid_results >= GPU_INVALID_RESULT_LIMIT:
+                cooldown = GPU_INVALID_RESULT_COOLDOWN
+                self._retry_after = self._clock() + cooldown
+                self._invalid_results = 0
+            log.warning('ZeroGPU chunk result rejected: elapsed=%.2fs; cooldown=%ds',
+                        self._clock()-started, cooldown)
+            raise
         except Exception as exc:
             self.state = 'fallback'
             self._client = None
+            self._invalid_results = 0
             self._retry_after = self._clock() + GPU_RETRY_COOLDOWN
             log.warning('ZeroGPU request failed (%s): elapsed=%.2fs; cooldown=%ds',
                         type(exc).__name__, self._clock()-started, GPU_RETRY_COOLDOWN)
@@ -228,7 +274,6 @@ def build_worker(spaces, enabled, root):
             kwargs['language'] = language
         result = pipe({'raw':samples,'sampling_rate':16000},return_timestamps=True,
                       return_language=True,generate_kwargs=kwargs)
-        packed = pack_pipeline_result(result,language_map,language)
-        return repair_pipeline_boundary(packed, len(samples)/16000, language or None)
+        return worker_result(result, language_map, len(samples)/16000, language)
 
     return gpu_event, pipe is not None
