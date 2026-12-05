@@ -56,7 +56,10 @@ def _target(url, host):
         if not _PATHS[host].fullmatch(u.path):
             raise ValueError
         reason = "query"
-        params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+        # CPython 3.10 (bpo-45874) raises for an empty query in strict mode.
+        # No query means no parameters; retain strict parsing for nonempty ones.
+        params = (parse_qsl(u.query, keep_blank_values=True, strict_parsing=True,
+                            max_num_fields=8) if u.query else [])
         if host == "www.podnapisi.net":
             if params != [("container", "zip")]:
                 raise ValueError

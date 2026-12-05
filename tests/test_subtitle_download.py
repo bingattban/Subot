@@ -479,3 +479,53 @@ class DownloadNetworkCompatibilityTests(unittest.TestCase):
                 events.record("subdl","download","provider_error",detail=safe_failure_detail(caught.exception))
                 self.assertIn(" | "+expected,events.report())
                 self.assertNotIn("private",events.report())
+
+
+class EmptyQueryPython310RegressionTests(unittest.TestCase):
+    @staticmethod
+    def strict_310(query, **kwargs):
+        from urllib.parse import parse_qsl
+        if not query and kwargs.get("strict_parsing"):
+            raise ValueError("bad query field")
+        return parse_qsl(query, **kwargs)
+
+    def test_unsigned_provider_targets_do_not_parse_empty_query(self):
+        from subtitle_download import _target
+        cases = (
+            ("dl.subdl.com","/subtitle/a.zip"),
+            ("api.subsource.net","/api/v1/subtitles/123/download"),
+            ("www.opensubtitles.com","/download/"+"a"*64+"/subfile/Example%20Movie.srt"),
+            ("sub.wyzie.io","/c/abc/id/123"),
+        )
+        with patch("subtitle_download.parse_qsl",side_effect=self.strict_310) as parser:
+            for host,path in cases:
+                with self.subTest(host=host):
+                    self.assertEqual(_target("https://"+host+path,host),(path,{}))
+                    self.assertEqual(_target("https://"+host+path+"?",host),(path,{}))
+            parser.assert_not_called()
+
+    def test_subdl_unsigned_candidates_survive_310_parser(self):
+        from subtitle_providers import _subdl_link
+        with patch("subtitle_providers.parse_qsl",side_effect=self.strict_310) as parser:
+            for url in ("/subtitle/a.zip","subtitle/a.zip","https://dl.subdl.com/subtitle/a.zip"):
+                self.assertEqual(_subdl_link(url),("/subtitle/a.zip",False))
+            parser.assert_not_called()
+            self.assertEqual(_subdl_link("/subtitle/a.zip?api_key=synthetic"),("/subtitle/a.zip",True))
+            parser.assert_called_once()
+
+    def test_nonempty_queries_remain_strict_and_bounded(self):
+        from subtitle_download import _target
+        from subtitle_providers import _subdl_link
+        with patch("subtitle_download.parse_qsl",side_effect=self.strict_310), \
+             patch("subtitle_providers.parse_qsl",side_effect=self.strict_310):
+            for suffix in ("?broken","?api_key=","?api_key=a&api_key=b","?api_key=a&",
+                           "?unexpected=value"):
+                self.assertEqual(_subdl_link("/subtitle/a.zip"+suffix),(None,False))
+                with self.assertRaises(ProviderError):
+                    _target("https://dl.subdl.com/subtitle/a.zip"+suffix,"dl.subdl.com")
+            self.assertEqual(_target("https://sub.wyzie.io/c/abc/id/123?tok=synthetic","sub.wyzie.io"),
+                             ("/c/abc/id/123",{"tok":"synthetic"}))
+            with self.assertRaises(ProviderError):
+                _target("https://sub.wyzie.io/c/abc/id/123?tok=a&tok=b","sub.wyzie.io")
+            with self.assertRaises(ProviderError):
+                _target("https://www.podnapisi.net/subtitles/123/download","www.podnapisi.net")
