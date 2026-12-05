@@ -739,7 +739,9 @@ class SubtitleService:
                 if not fallback and not self._opus_fallback:
                     cache_entries.append((text, translated))
                 results[text] = translated
-            if cache_entries:
+            # A later phrase may discover a fallback after earlier primary
+            # results were collected. Do not write a partially mixed batch.
+            if cache_entries and not self._opus_fallback:
                 self.translation_memory.set_many(source, "ar", cache_entries)
         return [results[t] for t in normalized]
 
@@ -1388,10 +1390,11 @@ class SubtitleService:
             if translations is not None:
                 _used_source("دفعات محفوظة")
             if translations is None:
-                if self._has_neural_route(source):
-                    translations = self._translate_batch_fast([text for _, text, _ in batch], source)
-                else:
-                    translations = [self._translate_text_fast(text, source) for _, text, _ in batch]
+                # Even without a neural route, reuse the existing batch
+                # coordinator: deduplicate exact normalized phrases, retain
+                # Argos as the per-phrase engine, and persist validated
+                # translations in one transaction instead of one per cue.
+                translations = self._translate_batch_fast([text for _, text, _ in batch], source)
                 if len(translations) != len(batch) or any(not isinstance(t, str) or not t.strip() for t in translations):
                     raise RuntimeError("Incomplete translation batch")
                 # A fallback must never be persisted as primary-model output.
