@@ -140,7 +140,7 @@ def main(serve_web=True):
 
     if owner is not None:
         application.add_handler(CommandHandler("diagnostics", owner_only(diagnostics_command, owner), block=False))
-        application.add_handler(CommandHandler("testproviders", owner_only(movie_telegram.test_providers, owner), block=False))
+        application.add_handler(CommandHandler(["testproviders", "testprovides"], owner_only(movie_telegram.test_providers, owner), block=False))
 
     application.add_error_handler(
         error_handler

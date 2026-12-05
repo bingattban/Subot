@@ -33,7 +33,7 @@ def configure_logging(level):
     logging.basicConfig(level=level)
     for handler in logging.getLogger().handlers:
         handler.setFormatter(SecretFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
-    for name in ('httpx', 'httpcore'):
+    for name in ('httpx', 'httpcore', 'argostranslate', 'argostranslate.utils'):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
