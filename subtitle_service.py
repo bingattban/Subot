@@ -1554,8 +1554,11 @@ class SubtitleService:
         return self._whisper_model
 
     def _whisper_profile(self, duration):
-        # Long recordings retain the standard contextual decoder. This is not a video limit.
-        return self.whisper_batch_size if duration <= 600 else 0
+        # Keep existing short-file batching. Long audio batching is explicit
+        # opt-in via WHISPER_BATCH_SIZE, with per-chunk contextual recovery.
+        if duration <= 600 or (self.long_audio_enabled and duration >= 1800):
+            return self.whisper_batch_size
+        return 0
 
     def _transcript_key(self, url, metadata, duration, batch_size, gpu=False):
         # No dependency on translation engines, glossaries or corpus revisions.
@@ -1568,6 +1571,8 @@ class SubtitleService:
                self.whisper_revision, runtime, self.whisper_beam, self.hotwords, batch_size)
         if self.long_audio_enabled and duration >= 1800:
             raw += ("long-audio-v1", self.long_audio.chunk_seconds)
+            if batch_size:
+                raw += ("long-batched-v1", batch_size)
         if gpu:
             gpu_versions = []
             for package in ("transformers", "torch"):
@@ -1752,12 +1757,23 @@ class SubtitleService:
                         options = dict(beam_size=self.whisper_beam, vad_filter=True)
                         if self.hotwords:
                             options["hotwords"] = self.hotwords
+                        decoder = model
+                        recovery = {}
+                        if batch_size:
+                            from long_audio import BatchedChunkDecoder
+                            decoder = BatchedChunkDecoder(model, batch_size)
+                            recovery = {
+                                "fallback_factory": lambda: model,
+                                "fallback_profile": transcript_key + ":contextual-recovery-v1",
+                                "fallback_options": options,
+                            }
                         srt_content, language, measured, whisper_fallback = self.long_audio.transcribe(
-                            model, audio_path, actual_duration, transcript_key, options,
+                            decoder, audio_path, actual_duration, transcript_key, options,
                             self._normalize_lang, self._format_timestamp,
                             lambda done, total: self._emit_progress(progress_callback, "transcribe",
                                 100 * done / total, current=done, total=total,
-                                message="تم تفريغ جزء من الصوت", engines=("CPU / Faster-Whisper",)))
+                                message="تم تفريغ جزء من الصوت", engines=("CPU / Faster-Whisper",)),
+                            **recovery)
                         self._validate_transcript(srt_content, language, measured)
                     else:
                         srt_content, language, measured, whisper_fallback = self._transcribe_audio(

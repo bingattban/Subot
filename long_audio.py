@@ -105,6 +105,35 @@ class ChunkFallbackError(RuntimeError):
     """Both decoders failed for a chunk; preserve completed checkpoints."""
 
 
+class BatchedChunkDecoder:
+    """Opt-in CPU batching; retain VAD and fall back to standard per interval.
+
+    The model is reused, while the pipeline is created on demand. Batched
+    inference does not retain previous-text context like standard decoding,
+    so it must have its own checkpoint identity.
+    """
+    def __init__(self, model, batch_size, factory=None):
+        if type(batch_size) is not int or not 1 <= batch_size <= 8:
+            raise ValueError("Invalid long audio batch size")
+        self.model, self.batch_size, self.factory = model, batch_size, factory
+        self._pipeline = None
+
+    def transcribe(self, path, **options):
+        if options.get("vad_filter") is not True:
+            # A batched long recording without VAD needs explicit clip
+            # boundaries. Delegate recovery to the contextual decoder.
+            raise ChunkTimingError("Batched long audio requires VAD")
+        if self._pipeline is None:
+            factory = self.factory
+            if factory is None:
+                from faster_whisper import BatchedInferencePipeline
+                factory = BatchedInferencePipeline
+            self._pipeline = factory(model=self.model)
+        kwargs = dict(options)
+        kwargs.pop("condition_on_previous_text", None)
+        return self._pipeline.transcribe(path, batch_size=self.batch_size, **kwargs)
+
+
 class LongAudio:
     def __init__(self, root, chunk_seconds=900, ttl=7*86400):
         if type(chunk_seconds) is not int or chunk_seconds <= 0:
@@ -257,6 +286,8 @@ class LongAudio:
                             recovered += 1
                     if hit is None:
                         actual = extract_chunk(source, wav, start, length)
+                        started = time.monotonic()
+                        engine = 'primary'
                         try:
                             hit, data = self._decode(model, wav, actual, length, start,
                                                      language, options, normalize_language)
@@ -275,6 +306,7 @@ class LongAudio:
                                     language, fallback_options or {}, normalize_language)
                                 self._save(cpu_path, data)
                                 recovered += 1
+                                engine = 'fallback'
                             except VideoDurationError:
                                 raise
                             except Exception as fallback_exc:
@@ -283,6 +315,8 @@ class LongAudio:
                                 raise ChunkFallbackError('ASR chunk recovery failed; retry can resume') from None
                         finally:
                             wav.unlink(missing_ok=True)
+                        log.info('ASR interval offset_ms=%d length_ms=%d engine=%s elapsed=%.2fs cues=%d',
+                                 start, length, engine, time.monotonic()-started, len(hit[1]))
                     detected, cues = hit
                     if cues and language is None:
                         language = detected
