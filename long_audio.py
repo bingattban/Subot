@@ -13,9 +13,10 @@ import shutil
 import subprocess
 import tempfile
 import time
+import wave
 from pathlib import Path
 from threading import RLock
-from video_duration import require_duration, VideoDurationError
+from video_duration import require_duration, VideoDurationError, MAX_VIDEO_SECONDS
 
 log = logging.getLogger(__name__)
 SCHEMA = 1
@@ -36,6 +37,43 @@ def audio_digest(path):
     return digest.hexdigest()
 
 
+class AudioChunkDurationError(VideoDurationError):
+    """The extracted samples do not cover the requested interval."""
+
+
+def normalize_chunk_source(source, target, expected_duration):
+    """Decode once to a continuous, bounded PCM timeline after a seek mismatch.
+
+    Keep the original download unchanged. Do not fill a substantially missing
+    audio tail or silently accept a corrupt/short download.
+    """
+    expected_duration = require_duration(expected_duration)
+    # A five-hour mono PCM16 16 kHz file is at most about 576 MB.
+    required = int((min(MAX_VIDEO_SECONDS, expected_duration + 2) + 1)*32000) + 64*1024*1024
+    if shutil.disk_usage(Path(target).parent).free < required:
+        raise VideoDurationError('مساحة غير كافية لتجهيز الصوت المستخرج.')
+    try:
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y',
+                        '-i', str(source), '-map', '0:a:0', '-vn', '-sn', '-dn',
+                        '-af', 'aresample=16000:async=1:first_pts=0',
+                        '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+                        '-t', f'{min(MAX_VIDEO_SECONDS + 1, expected_duration + 3):.3f}',
+                        str(target)], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, timeout=900)
+        with wave.open(str(target), 'rb') as wav:
+            if (wav.getnchannels()!=1 or wav.getsampwidth()!=2 or wav.getframerate()!=16000):
+                raise ValueError('Invalid PCM format')
+            duration = require_duration(wav.getnframes()/wav.getframerate())
+    except VideoDurationError:
+        raise
+    except (OSError, ValueError, EOFError, subprocess.SubprocessError, wave.Error):
+        raise VideoDurationError('تعذر تجهيز مسار صوتي متصل صالح للتفريغ.') from None
+    log.info('Normalized audio timeline: expected=%.3fs actual=%.3fs', expected_duration, duration)
+    if abs(duration-expected_duration)>2:
+        raise VideoDurationError('مدة الصوت الفعلية تختلف عن الملف بأكثر من ثانيتين؛ أعد تحميل الصوت أو تحقق من المصدر.')
+    return duration
+
+
 def extract_chunk(source, target, start_ms, length_ms):
     subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss',
                     f'{start_ms / 1000:.3f}', '-i', str(source), '-t',
@@ -44,11 +82,12 @@ def extract_chunk(source, target, start_ms, length_ms):
                     str(target)], check=True, stdout=subprocess.DEVNULL,
                    stderr=subprocess.PIPE)
     # Verify actual samples without loading them into memory.
-    import wave
     with wave.open(str(target), 'rb') as wav:
         actual_ms = wav.getnframes() * 1000 / wav.getframerate()
     if actual_ms <= 0 or abs(actual_ms - length_ms) > 250:
-        raise ValueError('Audio chunk duration differs from requested interval')
+        log.warning('Audio extraction mismatch: offset_ms=%d requested_ms=%d actual_ms=%.3f',
+                    start_ms,length_ms,actual_ms)
+        raise AudioChunkDurationError('تعذر مطابقة مدة الجزء الصوتي للمدة المطلوبة.')
     return actual_ms
 
 
@@ -76,11 +115,11 @@ def chunk_cues(segments, actual_ms, length_ms):
         except (ValueError, TypeError, OverflowError) as exc:
             raise ChunkTimingError('Non-numeric Whisper timestamps') from exc
         # One second of end drift is tolerated for intersecting cues. For
-        # the final cue beginning within 250 ms of the audio boundary, a
+        # the final cue beginning within 2 seconds of the audio boundary, a
         # decoder can overshoot by up to 2 s (observed 1.89 s in production).
         # Clamp only that interval; never drop text or skip a chunk retry
         # when timestamps are otherwise invalid.
-        tail = index == len(items) - 1 and limit - 250 <= a < limit
+        tail = index == len(items) - 1 and limit - 2000 <= a < limit
         end_slack = 2000 if tail else 1000
         if (not math.isfinite(a) or not math.isfinite(b) or a < -250
                 or b < a or b > limit + end_slack or a >= limit or b < 0):
@@ -248,6 +287,29 @@ class LongAudio:
     def transcribe(self, model, source, duration, profile, options, normalize_language,
                    timestamp, progress=None, *, fallback_factory=None, fallback_profile=None,
                    fallback_options=None):
+        # Retry only extraction mismatches, not decoder or policy failures.
+        # Both passes remain serialized by the same reentrant lock.
+        args = dict(fallback_factory=fallback_factory, fallback_profile=fallback_profile,
+                    fallback_options=fallback_options)
+        with self.lock:
+            try:
+                return self._transcribe(model,source,duration,profile,options,normalize_language,
+                                        timestamp,progress,**args)
+            except AudioChunkDurationError:
+                log.warning('Audio extraction mismatch; retrying with a normalized PCM source')
+                with tempfile.TemporaryDirectory(prefix='asr-normalized-', dir=Path(source).parent) as temp:
+                    normalized=Path(temp)/'audio.wav'
+                    measured=normalize_chunk_source(source,normalized,duration)
+                    content,language,measured,_=self._transcribe(
+                        model,normalized,measured,profile+":normalized-pcm-v1",options,
+                        normalize_language,timestamp,progress,**args)
+                    # The normalized timeline has a separate checkpoint
+                    # identity; don't label this as a pure original decode.
+                    return content,language,measured,True
+
+    def _transcribe(self, model, source, duration, profile, options, normalize_language,
+                    timestamp, progress=None, *, fallback_factory=None, fallback_profile=None,
+                    fallback_options=None):
         if (fallback_factory is None) != (fallback_profile is None):
             raise ValueError('Fallback requires a separate decoder profile')
         if fallback_factory is not None and not callable(fallback_factory):
