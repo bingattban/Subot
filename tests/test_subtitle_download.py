@@ -300,12 +300,43 @@ class DownloadBudgetRecoveryTests(unittest.TestCase):
         self.assertIn("internal_error","\n".join(logs.output))
         self.assertNotIn("private-synthetic-message","\n".join(logs.output))
 
-    def test_first_pass_language_fallback_is_preserved(self):
-        a=self.make_provider("first",["ar"]*10)
+    def test_arabic_beyond_old_provider_share_precedes_english(self):
+        a=self.make_provider("first",["ar"]*4)
+        b=self.make_provider("second",["en"])
+        a.download.side_effect=[ProviderError("failed")]*3+[DATA]
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(result.selected.language.code,"ar")
+        self.assertEqual(a.download.call_count,4)
+        b.download.assert_not_called()
+        self.assertTrue(result.incomplete)
+
+    def test_fallback_after_all_higher_priority_candidates_fail(self):
+        a=self.make_provider("first",["ar"]*4)
         b=self.make_provider("second",["en"])
         a.download.side_effect=ProviderError("failed")
         b.download.return_value=DATA
         result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
         self.assertEqual(result.selected.language.code,"en")
-        self.assertEqual(a.download.call_count,3)
+        self.assertEqual(a.download.call_count,4)
+        b.download.assert_called_once()
         self.assertTrue(result.incomplete)
+
+    def test_budget_exhausted_before_lower_priority_returns_failure(self):
+        a=self.make_provider("first",["ar"]*10)
+        b=self.make_provider("second",["en"])
+        a.download.side_effect=ProviderError("failed")
+        b.download.return_value=DATA
+        with self.assertRaises(ProviderError):
+            download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(a.download.call_count,6)
+        b.download.assert_not_called()
+
+    def test_all_priority_groups_preserved_even_if_input_unsorted(self):
+        from dataclasses import replace
+        a=self.make_provider("first",["ja","fr","en","ar"])
+        a.download.side_effect=[ProviderError("failed")]*3+[DATA]
+        outcome=ProviderRegistry([a]).search(MOVIE)
+        result=download_best(replace(outcome,candidates=tuple(reversed(outcome.candidates))),max_attempts=6)
+        self.assertEqual([c.args[0].language for c in a.download.call_args_list],["ar","en","fr","ja"])
+        self.assertEqual(result.selected.language.code,"ja")
