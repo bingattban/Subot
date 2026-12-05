@@ -546,7 +546,7 @@ class WyzieProvider(_MetadataProvider):
             if str(row.get("format", "")).lower() != "srt":
                 partial = True
                 continue
-            if _title_key(row.get("media")) != _title_key(movie.title) or not _title_key(movie.title):
+            if _title_key(row.get("media")) not in {_title_key(x) for x in (movie.title,*movie.aliases) if _title_key(x)}:
                 partial = True
                 continue
             identity_fields = ("tmdb_id", "tmdbId", "imdb_id", "imdbId", "imdb")
@@ -555,6 +555,7 @@ class WyzieProvider(_MetadataProvider):
                 if identity is None:
                     partial = True
                     continue
+                identity = movie
             else:
                 identity = movie
             year = row.get("year", row.get("releaseYear"))
@@ -839,7 +840,7 @@ class PodnapisiProvider(SubtitleProvider):
                     episode = f.get("episode_info")
                     empty_episode = episode in (None, "", {}, []) or (isinstance(episode, dict)
                         and set(episode) <= {"season", "episode"} and all(v in (None, "", 0, "0") for v in episode.values()))
-                    if not empty_episode or _title_key(f.get("title")) != _title_key(movie.title):
+                    if not empty_episode or _title_key(f.get("title")) not in {_title_key(x) for x in (movie.title,*movie.aliases) if _title_key(x)}:
                         continue
                     explicit = ("imdb_id","imdbId","imdb","tmdb_id","tmdbId")
                     if any(f.get(k) not in (None,"") for k in explicit):
