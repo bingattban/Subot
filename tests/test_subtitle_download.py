@@ -240,3 +240,72 @@ class SubdlQueryAuthenticationTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             request_bytes("https://evil.invalid/subtitle/123.zip","dl.subdl.com","test")
         conn.assert_not_called()
+
+class DownloadBudgetRecoveryTests(unittest.TestCase):
+    def make_provider(self, key, languages):
+        from unittest.mock import Mock
+        provider=Mock()
+        provider.key=key
+        provider.configured.return_value=True
+        provider.search.return_value=[SubtitleCandidate(MOVIE,lang,key+str(i),downloads=100-i)
+                                      for i,lang in enumerate(languages)]
+        return provider
+
+    def test_unused_budget_recovers_deferred_arabic(self):
+        a=self.make_provider("first",["ar"]*4)
+        b=self.make_provider("second",["ar"])
+        a.download.side_effect=[ProviderError("failed")]*3+[DATA]
+        b.download.side_effect=ProviderError("failed")
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(result.selected.candidate.subtitle_id,"first3")
+        self.assertEqual(result.selected.language.code,"ar")
+        self.assertEqual(result.failed,4)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(a.download.call_count,4)
+        b.download.assert_called_once()
+        self.assertEqual(len({call.args[0].subtitle_id for call in a.download.call_args_list}),4)
+
+    def test_global_limit_still_applies_to_recovery(self):
+        a=self.make_provider("first",["ar"]*10)
+        b=self.make_provider("second",["ar"])
+        a.download.side_effect=b.download.side_effect=ProviderError("failed")
+        with self.assertRaises(ProviderError):
+            download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(a.download.call_count+b.download.call_count,6)
+        self.assertEqual(len({call.args[0].subtitle_id for call in a.download.call_args_list}),5)
+
+    def test_quota_and_auth_do_not_retry_unavailable_provider(self):
+        from providers import ProviderRateLimitError, ProviderAuthError
+        for error in (ProviderRateLimitError("quota"), ProviderAuthError("auth")):
+            a=self.make_provider("first",["ar"]*10)
+            b=self.make_provider("second",["en"])
+            a.download.side_effect=error
+            b.download.return_value=DATA
+            result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+            self.assertEqual(result.selected.language.code,"en")
+            self.assertTrue(result.incomplete)
+            a.download.assert_called_once()
+
+    def test_internal_failure_isolated_and_not_logged_raw(self):
+        a=self.make_provider("first",["ar"]*4)
+        b=self.make_provider("second",["ar"])
+        a.download.side_effect=RuntimeError("private-synthetic-message")
+        b.download.return_value=DATA
+        with self.assertLogs("subtitle_download",level="WARNING") as logs:
+            result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(result.selected.provider.key,"second")
+        self.assertTrue(result.incomplete)
+        self.assertEqual(result.failed,1)
+        a.download.assert_called_once()
+        self.assertIn("internal_error","\n".join(logs.output))
+        self.assertNotIn("private-synthetic-message","\n".join(logs.output))
+
+    def test_first_pass_language_fallback_is_preserved(self):
+        a=self.make_provider("first",["ar"]*10)
+        b=self.make_provider("second",["en"])
+        a.download.side_effect=ProviderError("failed")
+        b.download.return_value=DATA
+        result=download_best(ProviderRegistry([a,b]).search(MOVIE),max_attempts=6)
+        self.assertEqual(result.selected.language.code,"en")
+        self.assertEqual(a.download.call_count,3)
+        self.assertTrue(result.incomplete)
