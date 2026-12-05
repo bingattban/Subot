@@ -151,3 +151,74 @@ class RoutingTests(TestCase):
             refs={n.id for n in ast.walk(fn) if isinstance(n,ast.Name)}
             self.assertEqual("TRANSLATION_VALIDATION_REVISION" in refs,name!="_transcript_key")
         self.assertTrue(TRANSLATION_VALIDATION_REVISION)
+
+
+class UnifiedTranslationBatchTests(TestCase):
+    def setUp(self):
+        self.env=methods()
+        self.s=Mock()
+        self.s._normalize_lang.side_effect=lambda s:s
+        self.s._lookup_translation.return_value=None
+        self.s.opus.revision=self.s.nllb.revision="off"
+        self.s._opus_fallback=False
+
+    def test_argos_deduplicates_and_persists_once_in_original_order(self):
+        second="We will return tomorrow."
+        ar2="سنعود غداً."
+        self.s._translate_argos.side_effect=[AR,ar2]
+        batch=self.env["_translate_batch_fast"]
+        self.assertEqual(batch(self.s,[EN,second,"  "+EN+"  "],"en"),[AR,ar2,AR])
+        self.assertEqual(self.s._translate_argos.call_count,2)
+        self.assertEqual(self.s._lookup_translation.call_count,2)
+        self.s.translation_memory.set_many.assert_called_once_with("en","ar",[(EN,AR),(second,ar2)])
+        self.s.opus.translate_batch.assert_not_called()
+        self.s.nllb.translate_batch.assert_not_called()
+
+    def test_late_fallback_does_not_persist_earlier_primary_results(self):
+        second="We will return tomorrow."
+        self.s.opus.revision="opus"
+        self.s.opus.translate_batch.return_value=[AR,None]
+        self.s._translate_argos.return_value="سنعود غداً."
+        batch=self.env["_translate_batch_fast"]
+        self.assertEqual(batch(self.s,[EN,second],"en"),[AR,"سنعود غداً."])
+        self.assertTrue(self.s._opus_fallback)
+        self.s.translation_memory.set_many.assert_not_called()
+
+    def test_full_subtitle_uses_batch_even_without_neural_route_and_resumes(self):
+        import hashlib
+        from itertools import islice
+        from contextvars import ContextVar
+        from subtitle_quality import context_groups
+        from resume_store import digest
+        tree=ast.parse((ROOT/"subtitle_service.py").read_text(encoding="utf-8"))
+        service=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SubtitleService")
+        fn=next(n for n in service.body if isinstance(n,ast.FunctionDef) and n.name=="_translate_subtitle_content_impl")
+        env=dict(self.env,ProgressCallback=object,hashlib=hashlib,islice=islice,
+                 digest=digest,context_groups=context_groups,_TRANSLATION_SOURCES=ContextVar("test_sources",default=set()))
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),"<subtitle-batch>","exec"),env)
+        run=env["_translate_subtitle_content_impl"]
+        self.s._has_neural_route.return_value=False
+        self.s.context_translation=False
+        self.s.opus_batch_size=16
+        self.s._parse_srt_blocks.return_value=[
+            ("00:00:01,000 --> 00:00:02,000",[EN]),
+            ("00:00:03,000 --> 00:00:04,000",[EN]),
+            ("00:00:05,000 --> 00:00:06,000",["We will return tomorrow."])]
+        self.s._cache_key.return_value="fixture"
+        saved={}
+        self.s.resume_store.read_batch.side_effect=lambda key,count:saved.get(key)
+        self.s.resume_store.save_batch.side_effect=lambda key,values:saved.update({key:list(values)})
+        self.s._translate_argos.side_effect=[AR,"سنعود غداً."]
+        self.s._translate_batch_fast.side_effect=lambda texts,lang:self.env["_translate_batch_fast"](self.s,texts,lang)
+        result=run(self.s,"fixture srt","en")
+        self.assertEqual(result.count(AR),2)
+        self.assertIn("00:00:03,000 --> 00:00:04,000",result)
+        self.assertIn("00:00:05,000 --> 00:00:06,000",result)
+        self.s._translate_batch_fast.assert_called_once()
+        self.s._translate_text_fast.assert_not_called()
+        self.assertEqual(self.s._translate_argos.call_count,2)
+        self.s.resume_store.save_batch.assert_called_once()
+        self.s.translation_memory.set_many.assert_called_once()
+        self.assertEqual(run(self.s,"fixture srt","en"),result)
+        self.s._translate_batch_fast.assert_called_once()
+        self.assertEqual(self.s._translate_argos.call_count,2)
