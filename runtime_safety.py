@@ -1,11 +1,13 @@
 """Local access policy and log sanitization; no content or task-duration filtering."""
 import functools
+import asyncio
+import zipfile
 import hashlib
 from pathlib import Path
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from io import BytesIO
-from threading import Lock
+from threading import Lock, Thread, Event
 from time import monotonic
 import math
 import ipaddress
@@ -13,7 +15,7 @@ import logging
 import os
 import re
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote, quote_plus
 
 _TOKEN = re.compile(r'(?<!\d)\d{5,16}:[A-Za-z0-9_-]{20,}')
 _HF = re.compile(r'\bhf_[A-Za-z0-9]{15,}\b')
@@ -41,6 +43,7 @@ def configure_logging(level):
     logging.basicConfig(level=level)
     for handler in logging.getLogger().handlers:
         handler.setFormatter(SecretFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    install_runtime_log_capture()
     for name in ('httpx', 'httpcore', 'argostranslate', 'argostranslate.utils'):
         logging.getLogger(name).setLevel(logging.WARNING)
 
@@ -249,15 +252,26 @@ class RuntimeEvents:
         if type(elapsed) in (int,float) and 0 <= elapsed <= 86400 and math.isfinite(elapsed):
             row += f" | elapsed={elapsed:.2f}s"
         with self._lock:
-            self._events.append(row)
+            now = monotonic()
+            self._purge_locked(now)
+            self._events.append((now, row))
             self._total += 1
+
+    def _purge_locked(self, now):
+        while self._events and now - self._events[0][0] >= LOG_RETENTION_SECONDS:
+            self._events.popleft()
+
+    def purge(self):
+        with self._lock:
+            self._purge_locked(monotonic())
 
     def report(self):
         with self._lock:
-            rows, total = tuple(self._events), self._total
+            self._purge_locked(monotonic())
+            rows, total = tuple(row for _, row in self._events), self._total
         version, expected = python_runtime()
         header = ("Subot structured runtime report (UTC)\n"
-                  "Process-local only; not the full server log. No user content or credentials.\n"
+                  "Process-local only; last 6 hours; not the full server log. No user content or credentials.\n"
                   f"Python: {version}; target 3.11; match={expected}\n"
                   f"Public source fingerprint v1: {source_fingerprint()}\n"
                   f"Events retained: {len(rows)}; total since process start: {total}\n"
@@ -291,4 +305,209 @@ async def runtime_report_command(update, context):
         return
     with BytesIO(runtime_events.report().encode("utf-8")) as document:
         await update.message.reply_document(document=document, filename="subot-runtime-report.txt",
-            caption="تقرير تشغيل آمن — الأحداث منذ آخر تشغيل للبوت، وليس سجل السيرفر الكامل.")
+            caption="تقرير تشغيل آمن — آخر 200 حدث خلال 6 ساعات كحد أقصى، وليس سجل السيرفر الكامل.")
+
+
+# /logs retains formatted Python log records only, not raw LogRecords or
+# stdout/stderr from native libraries and the hosting platform.
+LOG_RETENTION_SECONDS = 6 * 60 * 60
+LOG_MAX_BYTES = 16 * 1024 * 1024
+LOG_MAX_RECORDS = 50000
+LOG_MAX_RECORD_BYTES = 128 * 1024
+ADEN_TIME = timezone(timedelta(hours=3))
+# Remove URL contents (including path-based signatures and user media URLs).
+_LOG_URL = re.compile(r"(?i)(?:https?|ftp)://[^\s<>\"']+")
+_LOG_ENCODED_URL = re.compile(r"(?i)(?:https?|ftp)%3a%2f%2f[^\s<>\"']+")
+_LOG_CREDENTIAL = re.compile(
+    r"""(?i)(["']?\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[-_]?key|"""
+    r"""access[-_]?token|refresh[-_]?token|password|passwd|secret|signature|sig|token|tok|auth|key)\b["']?\s*[:=]\s*)"""
+    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,;}\]]+)""")
+_SECRET_ENV_NAME = re.compile(r"(?i)(token|password|passwd|secret|api_?key|access_?key|authorization|cookie|credential|private_?key)")
+# Limit captured logger names to code-like module names, never arbitrary strings.
+_LOGGER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,100}")
+
+
+class ArchiveFormatter(SecretFormatter):
+    def formatTime(self, record, datefmt=None):
+        return datetime.fromtimestamp(record.created, ADEN_TIME).isoformat(timespec="milliseconds")
+
+    def format(self, record):
+        # Copy the record so our archive-only sanitization cannot alter stdout.
+        copied = logging.makeLogRecord(record.__dict__.copy())
+        if not isinstance(copied.name, str) or not _LOGGER_NAME.fullmatch(copied.name):
+            copied.name = "unknown"
+        # SecretFormatter covers configured provider credentials and known token
+        # formats. Also cover other explicitly secret-named environment values,
+        # their URL encodings, URLs in exception messages and header assignments.
+        message = super().format(copied)
+        values = set()
+        for name, value in os.environ.items():
+            if _SECRET_ENV_NAME.search(name) and value.strip():
+                value = value.strip()
+                values.update((value, quote(value, safe=""), quote_plus(value, safe="")))
+        for value in sorted(values, key=lambda value: (-len(value), value)):
+            message = message.replace(value, "[REDACTED]")
+        message = _LOG_URL.sub("[URL REDACTED]", message)
+        message = _LOG_ENCODED_URL.sub("[URL REDACTED]", message)
+        return _LOG_CREDENTIAL.sub(r"\1[REDACTED]", message)
+
+
+class RollingRuntimeLog(logging.Handler):
+    """Bounded six-hour in-memory archive. Never writes a file on the server."""
+    def __init__(self, *, clock=monotonic, max_bytes=LOG_MAX_BYTES,
+                 max_records=LOG_MAX_RECORDS, max_record_bytes=LOG_MAX_RECORD_BYTES):
+        super().__init__(logging.NOTSET)
+        if not (0 < max_record_bytes <= max_bytes <= LOG_MAX_BYTES and
+                0 < max_records <= LOG_MAX_RECORDS):
+            raise ValueError("Invalid runtime log bounds")
+        self._clock = clock
+        self._max_bytes = max_bytes
+        self._max_records = max_records
+        self._max_record_bytes = max_record_bytes
+        self._rows = deque()
+        self._bytes = 0
+        self._dropped = 0
+        self._truncated = 0
+        self._format_errors = 0
+        self._archive_lock = Lock()
+        self.setFormatter(ArchiveFormatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s"))
+
+    def _remove_oldest(self):
+        _, data = self._rows.popleft()
+        self._bytes -= len(data)
+
+    def _purge_locked(self, now):
+        while self._rows and now - self._rows[0][0] >= LOG_RETENTION_SECONDS:
+            self._remove_oldest()
+
+    def purge(self):
+        with self._archive_lock:
+            self._purge_locked(self._clock())
+
+    def emit(self, record):
+        try:
+            # Sanitization is performed before retention; never store the
+            # original message, arguments, traceback or LogRecord.
+            data = (self.format(record) + "\n").encode("utf-8", errors="replace")
+            truncated = len(data) > self._max_record_bytes
+            if truncated:
+                marker = b"\n[record truncated]\n"
+                if self._max_record_bytes <= len(marker):
+                    data = marker[:self._max_record_bytes]
+                else:
+                    data = data[:self._max_record_bytes-len(marker)].decode("utf-8", errors="ignore").encode("utf-8") + marker
+            with self._archive_lock:
+                now = self._clock()
+                self._purge_locked(now)
+                if truncated:
+                    self._truncated += 1
+                while self._rows and (self._bytes + len(data) > self._max_bytes or
+                                      len(self._rows) >= self._max_records):
+                    self._remove_oldest()
+                    self._dropped += 1
+                self._rows.append((now, data))
+                self._bytes += len(data)
+        except Exception:
+            # Logging failures must never interrupt a job or print unsanitized
+            # records through logging.Handler.handleError.
+            with self._archive_lock:
+                self._format_errors += 1
+
+    def snapshot(self):
+        with self._archive_lock:
+            self._purge_locked(self._clock())
+            return (tuple(data for _, data in self._rows), self._dropped,
+                    self._truncated, self._format_errors)
+
+    def zip_snapshot(self):
+        rows, dropped, truncated, errors = self.snapshot()
+        stamp = datetime.now(ADEN_TIME)
+        header = (
+            "Subot Python runtime log\n"
+            f"Exported: {stamp.isoformat(timespec='seconds')} (Asia/Aden, UTC+03:00)\n"
+            "Retention: at most 6 hours, process memory only; reset on process restart.\n"
+            "Scope: Python log records reaching the root logger after capture begins; "
+            "not the Hugging Face build log or native stdout/stderr.\n"
+            f"Public source fingerprint v1: {source_fingerprint()}\n"
+            f"Records retained: {len(rows)}\n"
+            f"Capacity evictions since process start: {dropped}\n"
+            f"Oversized records truncated since process start: {truncated}\n"
+            f"Capture errors since process start: {errors}\n"
+            "If any loss counter is nonzero, the complete six-hour history is not guaranteed.\n"
+            "Known secrets and URLs redacted; review before sharing.\n\n"
+        ).encode("utf-8")
+        document = BytesIO()
+        try:
+            with zipfile.ZipFile(document, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+                with archive.open("subot-runtime.log", "w") as member:
+                    member.write(header)
+                    for row in rows:
+                        member.write(row)
+            document.seek(0)
+            return document, stamp.strftime("Subot-Logs-%Y%m%d-%H%M%S.zip")
+        except BaseException:
+            document.close()
+            raise
+
+
+_runtime_log = RollingRuntimeLog()
+_capture_lock = Lock()
+_janitor = None
+_janitor_stop = Event()
+_logs_lock = Lock()
+_logs_last = None
+_logs_active = False
+
+
+def _purge_runtime_logs():
+    # Also expire the smaller structured /report buffer when no jobs run.
+    # Purge during idle periods, not merely when a user requests a report.
+    while not _janitor_stop.wait(1):
+        _runtime_log.purge()
+        runtime_events.purge()
+
+
+def install_runtime_log_capture():
+    """Idempotent; called once logging is configured, before service imports."""
+    global _janitor
+    with _capture_lock:
+        root = logging.getLogger()
+        if _runtime_log not in root.handlers:
+            root.addHandler(_runtime_log)
+        if _janitor is None or not _janitor.is_alive():
+            _janitor_stop.clear()
+            _janitor = Thread(target=_purge_runtime_logs, name="subot-log-expiry", daemon=True)
+            _janitor.start()
+
+
+async def runtime_logs_command(update, context):
+    """Send a fresh in-memory ZIP only to the configured owner in private."""
+    global _logs_last, _logs_active
+    try:
+        owner = owner_id(os.getenv("BOT_OWNER_ID"))
+    except ValueError:
+        return
+    if (owner is None or getattr(getattr(update, "effective_user", None), "id", None) != owner
+            or getattr(getattr(update, "effective_chat", None), "type", None) != "private"
+            or not getattr(update, "message", None)):
+        return
+    with _logs_lock:
+        now = monotonic()
+        limited = _logs_active or (_logs_last is not None and now - _logs_last < 30)
+        if not limited:
+            _logs_active = True
+            _logs_last = now
+    if limited:
+        await update.message.reply_text("يمكن طلب السجل مرة كل 30 ثانية، ولا يمكن إرسال سجلين في الوقت نفسه.")
+        return
+    try:
+        # Compression runs outside the Telegram event loop and does not create
+        # a file on disk. The exported snapshot excludes expired entries.
+        document, filename = await asyncio.to_thread(_runtime_log.zip_snapshot)
+        with document:
+            await update.message.reply_document(
+                document=document, filename=filename,
+                caption="سجل تشغيل Subot — آخر 6 ساعات كحد أقصى. ملف ZIP قابل للتحميل. لا يُحفظ على قرص السيرفر.")
+    finally:
+        with _logs_lock:
+            _logs_active = False
