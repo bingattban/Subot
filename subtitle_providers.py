@@ -593,12 +593,20 @@ _OS_ENDPOINTS = {("POST", "/api/v1/login"), ("GET", "/api/v1/subtitles"),
 def request_opensubtitles(host, method, path, params, headers, payload=None):
     if host not in _OS_HOSTS or (method, path) not in _OS_ENDPOINTS:
         raise ProviderError("Unapproved API endpoint")
+    # OpenSubtitles canonical GET query strings require alphabetical keys
+    # and form-encoded spaces (+). Sending the canonical request directly
+    # avoids a 301 and an extra request. Never follow a redirect with secrets.
+    query = urlencode(sorted(params.items())) if params else ""
     conn = http.client.HTTPSConnection(host, timeout=15, context=ssl.create_default_context())
     try:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        conn.request(method, path + ("?" + urlencode(params) if params else ""), body=body, headers=headers)
+        conn.request(method, path + ("?" + query if query else ""), body=body, headers=headers)
         res = conn.getresponse()
-        logging.getLogger(__name__).info("Subtitle API %s HTTP %d", host, res.status)
+        logging.getLogger(__name__).info("Subtitle API %s HTTP %d endpoint=%s method=%s", host, res.status, path, method)
+        if 300 <= res.status < 400:
+            # The Location may contain a signed link or private data. Do not
+            # read, log, or follow it. Distinguish this from an empty search.
+            raise ProviderError("OpenSubtitles unexpected redirect")
         if res.status in (401, 403):
             raise ProviderAuthError("Provider authorization failed")
         if res.status in (402, 406, 429):
