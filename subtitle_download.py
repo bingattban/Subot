@@ -8,6 +8,7 @@ import logging
 from time import monotonic
 import re
 import ssl
+import socket
 import stat
 import unicodedata
 from urllib.parse import urlsplit, parse_qsl, urlencode, unquote
@@ -55,7 +56,10 @@ def _target(url, host):
         if not _PATHS[host].fullmatch(u.path):
             raise ValueError
         reason = "query"
-        params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+        # CPython 3.10 (bpo-45874) raises for an empty query in strict mode.
+        # No query means no parameters; retain strict parsing for nonempty ones.
+        params = (parse_qsl(u.query, keep_blank_values=True, strict_parsing=True,
+                            max_num_fields=8) if u.query else [])
         if host == "www.podnapisi.net":
             if params != [("container", "zip")]:
                 raise ValueError
@@ -159,6 +163,10 @@ def _request_bytes(url, host, api_key="", *, secure_dh_retry=False):
             return _request_bytes(url, host, api_key, secure_dh_retry=True)
         logging.getLogger(__name__).warning("Subtitle file %s TLS validation or handshake failed", host)
         raise ProviderError("Download TLS failure") from None
+    except socket.gaierror:
+        raise ProviderError("Download DNS failure") from None
+    except TimeoutError:
+        raise ProviderError("Download timeout") from None
     except (OSError, ValueError, http.client.HTTPException):
         raise ProviderError("Download transport failure") from None
     finally:
@@ -314,6 +322,8 @@ _FAILURE_CODES = {
     "Download rate limited": "quota",
     "Download HTTP failure": "http",
     "Download transport failure": "transport",
+    "Download DNS failure": "dns",
+    "Download timeout": "timeout",
     "Download TLS failure": "tls",
     "Unexpected HTTP content encoding": "http_encoding",
     "Download size invalid": "size",

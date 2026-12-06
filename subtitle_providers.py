@@ -208,7 +208,10 @@ def _subdl_link(raw):
             return None, False
         if u.fragment or not _SUBDL_PATH.fullmatch(u.path):
             return None, False
-        params = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+        # An empty query has no parameters on every supported Python version.
+        # Python 3.10 strict parse_qsl otherwise rejects a valid unsigned link.
+        params = (parse_qsl(u.query, keep_blank_values=True, strict_parsing=True,
+                            max_num_fields=1) if u.query else [])
         if u.query and (len(params) != 1 or params[0][0] != "api_key" or not params[0][1] or len(params[0][1]) > 4096):
             return None, False
         return u.path, bool(params)
