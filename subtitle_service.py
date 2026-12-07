@@ -1767,8 +1767,9 @@ class SubtitleService:
             source, declared_seconds, media_identity, profile, decode,
             confirmed=True,
             progress=lambda done, total: self._emit_progress(
-                progress_callback, "transcribe", 100 * done / total,
-                current=done, total=total, message="اكتملت نافذة صوتية مترجمة"),
+                progress_callback, "transcribe", min(100, 100 * done * 18000 / declared_seconds),
+                current=min(declared_seconds, done * 18000), total=declared_seconds,
+                message="اكتملت نافذة صوتية مترجمة"),
         )
         # The merged result is already validated against the complete timeline.
         # Do not feed it to the <=5h transcript/cache policy.
