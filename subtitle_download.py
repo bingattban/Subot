@@ -197,8 +197,43 @@ def _ms(parts):
     return ((h*60+m)*60+s)*1000+ms
 
 
+# Conservative repair budget. A single misplaced neighboring block is
+# recoverable only when the original time intervals prove their order.
+MAX_REPAIR_PAIRS = 12
+MAX_REPAIR_SPAN_MS = 30000
+
+
+def _repair_cue_order(cues):
+    """Keep original blocks, repair only isolated disjoint adjacent inversions.
+
+    No global sorting of arbitrary timelines, no overlap guessing, no
+    timestamps or content changes. Existing ordered overlaps remain valid.
+    """
+    fixed = list(cues)
+    swaps = 0
+    index = 1
+    while index < len(fixed):
+        left, right = fixed[index-1], fixed[index]
+        if right[0] >= left[0]:
+            index += 1
+            continue
+        # Intersecting intervals, distant sections, or chained inversions
+        # do not establish a safe local swap.
+        if (right[1] > left[0] or left[1] - right[0] > MAX_REPAIR_SPAN_MS
+                or (index >= 2 and fixed[index-2][1] > right[0])
+                or (index+1 < len(fixed) and fixed[index+1][0] < left[1])
+                or swaps >= MAX_REPAIR_PAIRS):
+            raise ProviderError("Invalid subtitle cue order or duration")
+        fixed[index-1], fixed[index] = right, left
+        swaps += 1
+        index += 2
+    if any(b[0] < a[0] for a,b in zip(fixed,fixed[1:])):
+        raise ProviderError("Invalid subtitle cue order or duration")
+    return fixed, swaps
+
+
 def validate_srt(data, language):
-    """Validate every cue, preserve text/timing, normalize encoding only."""
+    """Validate every cue; repair only proven local order, never text or timing."""
     if not isinstance(data, bytes) or not 0 < len(data) <= MAX_SRT:
         raise ProviderError("Invalid subtitle size")
     lang = normalize_language(language)
@@ -210,7 +245,7 @@ def validate_srt(data, language):
     blocks = re.split(r"\n[ \t]*\n+", text)
     if len(blocks) > MAX_CUES:
         raise ProviderError("Too many subtitle cues")
-    previous = -1
+    cues = []
     for block in blocks:
         lines = block.split("\n")
         if len(lines) < 3 or not re.fullmatch(r"[0-9]{1,9}", lines[0].strip()):
@@ -219,9 +254,16 @@ def validate_srt(data, language):
         if not timing:
             raise ProviderError("Invalid subtitle timing")
         start,end = _ms(timing.groups()[:4]),_ms(timing.groups()[4:])
-        if end <= start or start < previous or not any(line.strip() for line in lines[2:]):
+        if end <= start or not any(line.strip() for line in lines[2:]):
             raise ProviderError("Invalid subtitle cue order or duration")
-        previous = start
+        cues.append((start,end,lines))
+    fixed, swaps = _repair_cue_order(cues)
+    if swaps:
+        # Renumber after reordering; preserve the complete timing line
+        # including optional positioning metadata, and every text line.
+        text = "\n\n".join("\n".join([str(i),*lines[1:]])
+                            for i,(_,_,lines) in enumerate(fixed,1))
+        logging.getLogger(__name__).info("Subtitle cue order repaired: pairs=%d cues=%d",swaps,len(cues))
     output = (text + "\n").encode("utf-8")
     if len(output) > MAX_SRT:
         raise ProviderError("Decoded subtitle too large")
