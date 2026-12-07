@@ -32,6 +32,7 @@ from video_duration import (VideoDurationError, require_video_info, require_dura
                             direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES)
 from video_selection import candidate_from_info
 from browser_client import BrowserSettings, resolve_candidates
+from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio, ChunkFallbackError
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
@@ -1918,6 +1919,16 @@ class SubtitleService:
                     ignore_errors=True,
                 )
 
+    @staticmethod
+    def _smart_audio_options(info, opts):
+        if not smart_audio_enabled() or opts.get("format") != LEGACY_FORMAT:
+            return opts
+        selector = smart_audio_format(info)
+        if selector == LEGACY_FORMAT:
+            return opts
+        logger.info("Audio selection: opt-in exact-size independent audio")
+        return dict(opts, format=selector)
+
     def _download_using_job_metadata(self, url, opts, folder):
         """Reuse in-memory metadata only within the current job.
 
@@ -1940,7 +1951,7 @@ class SubtitleService:
                 # not the input format inventory for the new audio selection.
                 for key in ("requested_downloads", "requested_formats", "requested_subtitles"):
                     info.pop(key, None)
-                with yt_dlp.YoutubeDL(opts) as ydl:
+                with yt_dlp.YoutubeDL(self._smart_audio_options(info, opts)) as ydl:
                     ydl.process_ie_result(info, download=True)
                 if self._completed_audio_files(folder):
                     logger.info("Audio download reused job metadata")
@@ -1956,6 +1967,15 @@ class SubtitleService:
         with yt_dlp.YoutubeDL(opts) as ydl:
             fresh = ydl.extract_info(url, download=False)
             require_video_info(fresh)
+            selected_opts = self._smart_audio_options(fresh, opts)
+            if selected_opts is opts:
+                ydl.process_ie_result(fresh, download=True)
+                return
+        # The selector is built when YoutubeDL is constructed; never mutate
+        # the active downloader or cached metadata to change formats.
+        for key in ("requested_downloads", "requested_formats", "requested_subtitles"):
+            fresh.pop(key, None)
+        with yt_dlp.YoutubeDL(selected_opts) as ydl:
             ydl.process_ie_result(fresh, download=True)
 
     @staticmethod
@@ -2023,10 +2043,7 @@ class SubtitleService:
                 "logger": logger,
                 "no_warnings": True,
                 "noplaylist": True,
-                "format": (
-                    "bestaudio[abr<=160]/"
-                    "bestaudio/best"
-                ),
+                "format": LEGACY_FORMAT,
                 "http_headers": COMMON_HEADERS,
                 "progress_hooks": [download_hook],
                 "concurrent_fragment_downloads": 4,
@@ -2046,6 +2063,10 @@ class SubtitleService:
             files = self._completed_audio_files(folder)
 
             if len(files) == 1:
+                elapsed = max(0.001, time.monotonic() - started)
+                size = files[0].stat().st_size
+                logger.info("Audio download complete: bytes=%d elapsed=%.3fs bytes_per_second=%.0f",
+                            size, elapsed, size / elapsed)
                 return str(files[0])
 
             shutil.rmtree(
