@@ -2,6 +2,7 @@
 import ast
 from copy import deepcopy
 import logging
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, MagicMock, patch
 from video_duration import VideoDurationError, require_video_info, check_audio_duration, FFPROBE_TIMEOUT
+
+from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format
 
 ROOT=Path(__file__).resolve().parents[1]
 URL="https://example.invalid/video"
@@ -48,20 +51,21 @@ class DownloadReuseTests(TestCase):
         self.client.extract_info.return_value={"duration":60,"formats":[{"format_id":"new"}]}
         tree=ast.parse((ROOT/"subtitle_service.py").read_text())
         service=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SubtitleService")
-        names={"_download_using_job_metadata","_completed_audio_files"}
+        names={"_download_using_job_metadata","_completed_audio_files","_smart_audio_options"}
         nodes=[n for n in service.body if isinstance(n,ast.FunctionDef) and n.name in names]
         env={"_CURRENT_JOB_ID":self.job,"yt_dlp":SimpleNamespace(YoutubeDL=self.ydl),
              "deepcopy":deepcopy,"require_video_info":require_video_info,
              "VideoDurationError":VideoDurationError,"logger":logging.getLogger(__name__),
-             "shutil":shutil}
+             "shutil":shutil,"LEGACY_FORMAT":LEGACY_FORMAT,
+             "smart_audio_enabled":smart_audio_enabled,"smart_audio_format":smart_audio_format}
         cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=nodes,decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),"<download>","exec"),env)
         self.s=env["Harness"]()
         self.s._cache_lock=RLock()
         self.s._metadata={"job":{URL:self.info}}
 
-    def run_download(self):
-        self.s._download_using_job_metadata(URL,{},self.folder)
+    def run_download(self, opts=None):
+        self.s._download_using_job_metadata(URL,{} if opts is None else opts,self.folder)
 
     def write_audio(self,info,download):
         (self.folder/"audio.m4a").write_bytes(b"synthetic")
@@ -113,3 +117,46 @@ class DownloadReuseTests(TestCase):
         self.run_download()
         self.assertEqual(self.client.process_ie_result.call_count,2)
         self.assertEqual(self.s._completed_audio_files(self.folder),[])
+
+
+    @staticmethod
+    def audio_inventory():
+        base = {"vcodec":"none","acodec":"opus","language":"en","protocol":"https",
+                "has_drm":False,"asr":48000,"audio_channels":2}
+        return {"duration":60,"formats":[
+            dict(base,format_id="small",abr=120,filesize=750),
+            dict(base,format_id="large",abr=160,filesize=1000)]}
+
+    def test_smart_audio_disabled_preserves_original_options(self):
+        self.s._metadata["job"][URL]=self.audio_inventory()
+        self.client.process_ie_result.side_effect=self.write_audio
+        opts={"format":LEGACY_FORMAT}
+        with patch.dict(os.environ,{"SUBOT_SMART_AUDIO_ENABLED":"0"}):
+            self.run_download(opts)
+        self.ydl.assert_called_once_with(opts)
+        self.client.extract_info.assert_not_called()
+
+    def test_smart_audio_cached_inventory_uses_narrow_selector(self):
+        info=self.audio_inventory()
+        self.s._metadata["job"][URL]=info
+        self.client.process_ie_result.side_effect=self.write_audio
+        opts={"format":LEGACY_FORMAT}
+        with patch.dict(os.environ,{"SUBOT_SMART_AUDIO_ENABLED":"1"}):
+            self.run_download(opts)
+        self.ydl.assert_called_once_with({"format":"small/"+LEGACY_FORMAT})
+        self.client.extract_info.assert_not_called()
+        self.assertEqual(opts,{"format":LEGACY_FORMAT})
+        self.assertEqual(info,self.audio_inventory())
+
+    def test_smart_audio_fresh_inventory_rebuilds_downloader(self):
+        self.job.get.return_value=None
+        self.client.extract_info.return_value=self.audio_inventory()
+        self.client.process_ie_result.side_effect=self.write_audio
+        opts={"format":LEGACY_FORMAT}
+        with patch.dict(os.environ,{"SUBOT_SMART_AUDIO_ENABLED":"1"}):
+            self.run_download(opts)
+        self.assertEqual([call.args[0]["format"] for call in self.ydl.call_args_list],
+                         [LEGACY_FORMAT,"small/"+LEGACY_FORMAT])
+        self.client.extract_info.assert_called_once_with(URL,download=False)
+        self.client.process_ie_result.assert_called_once()
+        self.assertEqual(opts,{"format":LEGACY_FORMAT})
