@@ -10,7 +10,9 @@ from runtime_safety import runtime_events
 from contextlib import suppress
 from typing import Optional, Dict, Any
 
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from types import SimpleNamespace
+from video_selection import VideoChoices, callback_owner, render_choice
 from telegram.ext import ContextTypes
 
 from subtitle_service import SubtitleService
@@ -32,6 +34,7 @@ subtitle_service = SubtitleService(
 MAX_CONCURRENT_JOBS = 1
 job_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 job_registry = JobRegistry()
+video_choices = VideoChoices()
 
 
 def clean_filename(filename: str) -> str:
@@ -443,7 +446,7 @@ async def start_command(
 
     welcome_message = (
         "مرحباً بك في بوت الترجمة العربية! 🇸🇦\n\n"
-        "أرسل رابط فيديو من أي موقع مدعوم، بمدة لا تتجاوز 5 ساعات، وسأقوم بتوفير الترجمة العربية.\n\n"
+        "أرسل رابط فيديو من أي موقع مدعوم. تتم المعالجة التلقائية حتى 5 ساعات؛ عند تعذر إثبات المدة أو تجاوزها قد تظهر خيارات التحقق والاختيار.\n\n"
         "المواقع المدعومة: يوتيوب، فيميو، فيسبوك، انستغرام، تيك توك، "
         "وغيرها الكثير.\n\n"
         "كيفية الاستخدام:\n"
@@ -526,7 +529,61 @@ async def handle_message(
         job_registry.remove(record)
 
 
-async def _handle_job(update, url, resume_url, record):
+async def _offer_video_choice(update, url, candidate, confirming=False):
+    owner = callback_owner(update)
+    if owner is None or candidate is None:
+        return False
+    token = video_choices.offer(owner, url, candidate, confirming)
+    if token is None:
+        return False
+    actions = [("تأكيد الاختيار", "confirm"), ("رجوع", "back")] if confirming else [
+        ("اختيار الفيديو" if candidate.long else "التحقق من المدة", "select"),
+        ("تحديث البيانات", "refresh")]
+    rows = [[InlineKeyboardButton(label, callback_data=f"vs:{token}:{action}")] for label, action in actions]
+    rows.append([InlineKeyboardButton("إلغاء", callback_data=f"vs:{token}:cancel")])
+    await update.message.reply_text(render_choice(candidate, confirming), reply_markup=InlineKeyboardMarkup(rows))
+    return True
+
+
+async def video_choice_callback(update, context):
+    query = getattr(update, "callback_query", None)
+    owner = callback_owner(update)
+    if query is None or owner is None:
+        return
+    match = re.fullmatch(r"vs:([0-9a-f]{24}):(select|refresh|confirm|back|cancel)", query.data or "")
+    item = video_choices.consume(owner, match[1], match[2]) if match else None
+    if item is None:
+        await query.answer("الخيار منتهٍ أو غير صالح. أعد إرسال الرابط.", show_alert=True)
+        return
+    action = match[2]
+    await query.answer()
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    message = getattr(query, "message", None)
+    if not callable(getattr(message, "reply_text", None)):
+        return
+    target = SimpleNamespace(message=message, effective_chat=update.effective_chat,
+                             effective_user=update.effective_user)
+    if action == "cancel":
+        await message.reply_text("تم إلغاء اختيار الفيديو.")
+        return
+    if action == "back":
+        await _offer_video_choice(target, item.url, item.candidate)
+        return
+    if action == "select" and item.candidate.long:
+        await _offer_video_choice(target, item.url, item.candidate, confirming=True)
+        return
+    record = job_registry.add(_resume_owner(target))
+    try:
+        await _handle_job(target, item.url, None, record, selected=item.candidate,
+                          confirm_long=action == "confirm")
+    finally:
+        job_registry.remove(record)
+
+
+async def _handle_job(update, url, resume_url, record, selected=None, confirm_long=False):
     processing_msg = await update.message.reply_text(
         "⏳ جاري تجهيز الطلب..."
     )
@@ -572,6 +629,22 @@ async def _handle_job(update, url, resume_url, record):
                 )
                 return
 
+            # Re-extract metadata and compare identity before a selected
+            # request can read a prior outbox or start any expensive work.
+            selected_info = None
+            if selected is not None:
+                record.note("metadata")
+                selected_info = await _run_service(subtitle_service.get_video_info, url,
+                                                   expected_identity=selected.identity)
+                if selected_info is None:
+                    record.note("failed")
+                    await _safe_edit(processing_msg, "تعذر إعادة التحقق من الفيديو. أعد إرسال الرابط.")
+                    return
+                if confirm_long:
+                    record.note("failed")
+                    await _safe_edit(processing_msg, "تغيرت مدة الفيديو. أعد إرسال الرابط للتحقق مجدداً.")
+                    return
+
             owner = _resume_owner(update)
             if owner:
                 resume_key = await _run_service(subtitle_service.resume_store.begin, owner, url)
@@ -589,7 +662,7 @@ async def _handle_job(update, url, resume_url, record):
             )
 
             record.note("metadata")
-            video_info = await _run_service(
+            video_info = selected_info if selected_info is not None else await _run_service(
                 subtitle_service.get_video_info,
                 url,
             )
@@ -775,6 +848,19 @@ async def _handle_job(update, url, resume_url, record):
 
             if isinstance(e, VideoDurationError):
                 await _run_service(subtitle_service.resume_store.finish, resume_key)
+            candidate = getattr(e, "video_candidate", None) if isinstance(e, VideoDurationError) else None
+            if candidate is not None:
+                if confirm_long:
+                    if selected is not None and candidate.long and candidate.seconds == selected.seconds:
+                        await _safe_edit(processing_msg, "تم التحقق من الاختيار. معالجة الفيديو الطويل غير متاحة حتى اكتمال المرحلة 64؛ لم يبدأ التفريغ.")
+                        return
+                    await _safe_edit(processing_msg, "تغيرت مدة الفيديو؛ اختر من البيانات الجديدة.")
+                try:
+                    if await _offer_video_choice(update, url, candidate):
+                        await _safe_edit(processing_msg, "تم عرض خيارات الفيديو في المحادثة.")
+                        return
+                except Exception:
+                    logger.warning("Video choice delivery failed")
             error_text = ("❌ " + str(e) if isinstance(e, VideoDurationError) else
                 "❌ حدث خطأ أثناء المعالجة. أعد إرسال الرابط أو استخدم /resume لاستئناف المهمة.")
 
