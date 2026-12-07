@@ -476,12 +476,12 @@ _logs_last = None
 _logs_active = False
 
 
-def _purge_runtime_logs():
+def _purge_runtime_logs(stop, archive, events):
     # Also expire the smaller structured /report buffer when no jobs run.
     # Purge during idle periods, not merely when a user requests a report.
-    while not _janitor_stop.wait(1):
-        _runtime_log.purge()
-        runtime_events.purge()
+    while not stop.wait(1):
+        archive.purge()
+        events.purge()
 
 
 def install_runtime_log_capture():
@@ -493,8 +493,28 @@ def install_runtime_log_capture():
             root.addHandler(_runtime_log)
         if _janitor is None or not _janitor.is_alive():
             _janitor_stop.clear()
-            _janitor = Thread(target=_purge_runtime_logs, name="subot-log-expiry", daemon=True)
+            _janitor = Thread(target=_purge_runtime_logs,
+                              args=(_janitor_stop, _runtime_log, runtime_events),
+                              name="subot-log-expiry", daemon=True)
             _janitor.start()
+
+
+def _release_log_export():
+    global _logs_active
+    with _logs_lock:
+        _logs_active = False
+
+
+def _discard_cancelled_log_export(task):
+    """Keep the export slot occupied until an abandoned compression ends."""
+    try:
+        document, _ = task.result()
+        document.close()
+    except (Exception, asyncio.CancelledError):
+        # Retrieve the worker outcome without recording raw errors or content.
+        pass
+    finally:
+        _release_log_export()
 
 
 async def runtime_logs_command(update, context):
@@ -517,14 +537,22 @@ async def runtime_logs_command(update, context):
     if limited:
         await update.message.reply_text("يمكن طلب السجل مرة كل 30 ثانية، ولا يمكن إرسال سجلين في الوقت نفسه.")
         return
+    release_here = True
     try:
-        # Compression runs outside the Telegram event loop and does not create
-        # a file on disk. The exported snapshot excludes expired entries.
-        document, filename = await asyncio.to_thread(_runtime_log.zip_snapshot)
+        # Cancelling to_thread does not stop an already-running OS thread.
+        # Shield its task; if the command is cancelled during compression,
+        # transfer ownership of the export slot and document to its callback.
+        worker = asyncio.create_task(asyncio.to_thread(_runtime_log.zip_snapshot))
+        try:
+            document, filename = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            release_here = False
+            worker.add_done_callback(_discard_cancelled_log_export)
+            raise
         with document:
             await update.message.reply_document(
                 document=document, filename=filename,
-                caption="سجل تشغيل Subot — آخر 6 ساعات كحد أقصى. ملف ZIP قابل للتحميل. لا يُحفظ على قرص السيرفر.")
+                caption="سجل تشغيل Subot — آخر 6 ساعات كحد أقصى وقت أخذ اللقطة. ملف ZIP قابل للتحميل. لا يُحفظ على قرص السيرفر.")
     finally:
-        with _logs_lock:
-            _logs_active = False
+        if release_here:
+            _release_log_export()
