@@ -99,3 +99,41 @@ class LongDeliveryTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+class HandlerLongDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_sends_only_unacknowledged_parts(self):
+        import ast
+        import asyncio
+        import io
+        import logging
+        import secrets
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        tree=ast.parse((Path(__file__).resolve().parents[1]/"handlers.py").read_text())
+        method=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef)
+                    and n.name=="_run_confirmed_long")
+        with tempfile.TemporaryDirectory() as temp:
+            store=ResumeStore(Path(temp)/"resume.sqlite3")
+            key=store.begin_long(OWNER,URL,ID,SECONDS,"movie")
+            parts=tuple((1,kind,b"content") for kind in KINDS)
+            self.assertTrue(store.save_long_parts(key,OWNER,parts))
+            self.assertTrue(store.mark_long_sent(key,OWNER,1,"srt"))
+            async def run(func,*args,**kwargs):
+                return func(*args,**kwargs)
+            service=SimpleNamespace(resume_store=store,begin_job=Mock(return_value="token"),
+                        end_job=Mock(),cleanup=Mock(),generate_confirmed_long_video_from_url=Mock())
+            registry=Mock()
+            message=SimpleNamespace(reply_text=AsyncMock(),reply_document=AsyncMock())
+            env=dict(long_video_enabled=lambda:True,callback_owner=lambda u:(1,2),
+                     _resume_owner=lambda u:OWNER,valid_consent=valid_consent,
+                     job_registry=registry,job_semaphore=asyncio.Semaphore(1),
+                     subtitle_service=service,_run_service=run,_safe_edit=AsyncMock(),
+                     logger=logging.getLogger(__name__),secrets=secrets,io=io,KINDS=KINDS)
+            exec(compile(ast.Module(body=[method],type_ignores=[]),"<long-handler>","exec"),env)
+            await env[method.name](SimpleNamespace(message=message),key=key)
+            self.assertEqual([call.kwargs["filename"] for call in message.reply_document.await_args_list],
+                             ["movie.vtt","movie.txt"])
+            service.generate_confirmed_long_video_from_url.assert_not_called()
+            self.assertIsNone(store.read_long(key,OWNER))
+            service.end_job.assert_called_once_with("token")
