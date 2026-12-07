@@ -54,6 +54,7 @@ class WindowResult:
     """An empty result is valid only if the decoder explicitly found silence."""
     srt: str
     silent: bool = False
+    cacheable: bool = True
 
 
 def window_plan(total_frames, declared_seconds, *, confirmed=False, window_seconds=None):
@@ -85,7 +86,7 @@ def _timestamp(ms):
 
 
 def _cues(result, window):
-    if not isinstance(result, WindowResult) or type(result.silent) is not bool or not isinstance(result.srt, str):
+    if not isinstance(result, WindowResult) or type(result.silent) is not bool or type(result.cacheable) is not bool or not isinstance(result.srt, str):
         raise ValueError("Invalid decoder result")
     if len(result.srt.encode("utf-8")) > MAX_WINDOW_BYTES:
         raise ValueError("Window subtitle output exceeds resource limit")
@@ -301,7 +302,9 @@ class LongVideoWindows:
                         result = decode(target,window,_checksum([key,window.start_frame,window.frames]))
                         if _signature(source) != signature:
                             raise ValueError("Source changed during processing")
-                        self._save(path,key,window,result)
+                        _cues(result, window)
+                        if result.cacheable:
+                            self._save(path,key,window,result)
                         target.unlink(missing_ok=True)
                     else:
                         os.utime(path,None)
