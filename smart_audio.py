@@ -36,10 +36,13 @@ def smart_audio_format(info):
     # Refuse all ambiguous language/track inventories, including unlabelled
     # alternatives, and compare only independent direct audio formats.
     languages = {f.get("language") for f in audio if isinstance(f.get("language"), str)}
-    if len(languages) != 1 or any(f.get("language") not in languages for f in audio):
+    if len(languages) != 1 or any(not isinstance(f.get("language"), str) or f["language"] not in languages for f in audio):
         return LEGACY_FORMAT
     if any(f.get("format_note") or f.get("audio_track") or f.get("language_preference") not in (None, 0)
            for f in audio):
+        return LEGACY_FORMAT
+    # An incomplete or ambiguous inventory cannot establish a safe reference.
+    if any(f.get("has_drm") is not False for f in audio):
         return LEGACY_FORMAT
     eligible = []
     for f in audio:
@@ -57,7 +60,7 @@ def smart_audio_format(info):
                 or f.get("audio_channels") not in (1, 2)):
             continue
         eligible.append(f)
-    if len(eligible) < 2 or len({f["format_id"] for f in eligible}) != len(eligible):
+    if len(eligible) != len(audio) or len({f["format_id"] for f in eligible}) != len(eligible):
         return LEGACY_FORMAT
     # Compare only identical codec, sampling rate and channel count so
     # byte savings cannot come from switching track/codec or sample rate.
