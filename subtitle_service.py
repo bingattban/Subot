@@ -35,6 +35,8 @@ from browser_client import BrowserSettings, resolve_candidates
 from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio, ChunkFallbackError
+from long_video import LongVideoWindows, RATE
+from long_video_decode import decode_window
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
 from runtime_safety import public_url_syntax, read_env_int, runtime_events
@@ -1726,6 +1728,52 @@ class SubtitleService:
                 self._emit_progress(progress_callback, "transcribe", 0,
                                     message="تعذر التفريغ الدفعي؛ إعادة المحاولة بالوضع العادي")
         return (*run(0), bool(batch_size))
+
+    def generate_confirmed_long_video_from_pcm(
+        self, source, declared_seconds, media_identity, *, confirmed=False,
+        progress_callback=None,
+    ):
+        """Internal local-source entrypoint; caller must verify consent and media identity.
+
+        No network access or modification of the ordinary five-hour path.
+        The coordinator validates duration, source bytes and resource limits
+        before the first model invocation. Completed windows resume by
+        actual audio bytes and the full decoder/translation profile.
+        """
+        if confirmed is not True or not _CURRENT_JOB_ID.get():
+            raise VideoDurationError("يلزم تأكيد صريح ومهمة نشطة لمعالجة الفيديو الطويل.")
+        profile = self._cache_key(
+            "confirmed-long-video-cpu-v1",
+            self._transcript_key("local-long-video", {"id": media_identity}, 18000, 0),
+            self.long_audio.chunk_seconds,
+        )
+        coordinator = LongVideoWindows(self.long_audio.root / "long-video")
+        model = None
+
+        def decode(path, window, key):
+            nonlocal model
+            if model is None:
+                model = self._get_whisper_model(progress_callback=progress_callback)
+            def report(stage, done, total):
+                current = window.start_frame / RATE + min(window.seconds, max(0, done))
+                self._emit_progress(progress_callback, stage,
+                                    min(100, 100 * current / declared_seconds),
+                                    current=current, total=declared_seconds,
+                                    message="جاري تفريغ نافذة من الفيديو الطويل",
+                                    engines=("CPU / Faster-Whisper",))
+            return decode_window(self, model, path, window, key, progress=report)
+
+        content = coordinator.run(
+            source, declared_seconds, media_identity, profile, decode,
+            confirmed=True,
+            progress=lambda done, total: self._emit_progress(
+                progress_callback, "transcribe", min(100, 100 * done * 18000 / declared_seconds),
+                current=min(declared_seconds, done * 18000), total=declared_seconds,
+                message="اكتملت نافذة صوتية مترجمة"),
+        )
+        # The merged result is already validated against the complete timeline.
+        # Do not feed it to the <=5h transcript/cache policy.
+        return self._generate_output_formats(content)
 
     def generate_subtitles_with_whisper(
         self,

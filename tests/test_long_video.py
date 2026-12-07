@@ -141,6 +141,17 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_windows(decode)
 
+    def test_mixed_engine_window_is_deliverable_but_not_reused(self):
+        calls=[]
+        def decode(path,window,key):
+            calls.append(window.start_frame)
+            return WindowResult(cue(0,1).srt,cacheable=window.start_frame != 2*RATE)
+        first=self.run_windows(decode)
+        self.assertEqual(calls,[0,2*RATE,4*RATE])
+        calls.clear()
+        self.assertEqual(self.run_windows(decode),first)
+        self.assertEqual(calls,[2*RATE])
+
     def test_manifest(self):
         from runtime_safety import FINGERPRINT_FILES
         from tools.publish_space import MANAGED, PRIVATE

@@ -38,6 +38,10 @@ def audio_digest(path):
     return digest.hexdigest()
 
 
+class NoSpeechDetected(RuntimeError):
+    """All validated decoder chunks were silent; not a decoder failure."""
+
+
 class AudioChunkDurationError(VideoDurationError):
     """The extracted samples do not cover the requested interval."""
 
@@ -438,7 +442,7 @@ class LongAudio:
                     if progress:
                         progress((start+length)/1000, duration)
             if not lines:
-                raise RuntimeError('Whisper لم يستخرج أي كلام من الصوت')
+                raise NoSpeechDetected('Whisper لم يستخرج أي كلام من الصوت')
             content = '\n\n'.join(f'{i}\n{timing}\n{text}' for i, (timing, text) in enumerate(lines, 1)) + '\n'
             if recovered:
                 log.info('ASR completed with %d fallback chunks; primary checkpoints retained', recovered)
