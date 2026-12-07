@@ -27,13 +27,13 @@ class ASRMetrics:
 
     def render(self):
         rows=self.snapshot()
-        lines=["ASR منذ بدء التشغيل (مقاطع، لا طلبات مستخدم):"]
+        lines=["ASR منذ بدء التشغيل (مسار التفريغ المجزأ فقط):"]
         for event,label in (("gpu_ok","GPU ناجح"),("cpu_ok","CPU ناجح"),
                             ("batched_ok","CPU دفعي ناجح")):
             count,audio,elapsed=rows[event]
             lines.append(f"{label}: {count} | صوت {audio:.1f}s | معالجة {elapsed:.1f}s"
                          +(f" | RTF {elapsed/audio:.3f}" if audio>0 else ""))
-        lines.append(f"GPU فشل: {rows['gpu_failed'][0]} | تجاوز مهلة التهدئة: {rows['gpu_cooldown'][0]}")
+        lines.append(f"GPU فشل: {rows['gpu_failed'][0]} | CPU أثناء تهدئة GPU: {rows['gpu_cooldown'][0]}")
         lines.append(f"CPU فشل: {rows['cpu_failed'][0]} | دفعي فشل: {rows['batched_failed'][0]}")
         lines.append(f"استرجاع نقاط الحفظ GPU: {rows['gpu_cache'][0]} | CPU: {rows['cpu_cache'][0]}")
         lines.append(f"إعادة تجهيز PCM: {rows['normalized_retry'][0]}")
