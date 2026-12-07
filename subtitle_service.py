@@ -37,6 +37,8 @@ from subtitle_quality import timing_parts, context_groups, usable_translation, T
 from long_audio import LongAudio, ChunkFallbackError
 from long_video import LongVideoWindows, RATE
 from long_video_decode import decode_window
+from long_video_acquisition import (choose_acquisition, ensure_space, verify_download,
+                                    normalize_complete_audio)
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
 from runtime_safety import public_url_syntax, read_env_int, runtime_events
@@ -1728,6 +1730,70 @@ class SubtitleService:
                 self._emit_progress(progress_callback, "transcribe", 0,
                                     message="تعذر التفريغ الدفعي؛ إعادة المحاولة بالوضع العادي")
         return (*run(0), bool(batch_size))
+
+    def generate_confirmed_long_video_from_url(
+        self, url, identity, confirmed_seconds, *, confirmed=False,
+        progress_callback=None,
+    ):
+        """Internal confirmed acquisition entrypoint; never used by normal jobs.
+
+        Require new direct metadata on every call, an exact known-size single
+        media format and a complete local PCM timeline before any ASR.
+        """
+        if confirmed is not True or not _CURRENT_JOB_ID.get():
+            raise VideoDurationError("يلزم تأكيد صريح ومهمة نشطة لمعالجة الفيديو الطويل.")
+        url = self._normalize_url(url)
+        if not self.validate_url(url):
+            raise VideoDurationError("رابط الفيديو غير صالح.")
+        info = self._extract_video_metadata(url)
+        plan = choose_acquisition(info, url, identity, confirmed_seconds, confirmed=True)
+        folder = self._new_temp_dir("confirmed_long_audio")
+        try:
+            ensure_space(folder, plan)
+            download = folder / "download"
+            download.mkdir()
+            selected = next(f for f in info["formats"] if isinstance(f, dict)
+                            and f.get("format_id") == plan.format_id)
+            # Use only the selected format; no hidden alternate/playlist
+            # selection or fresh extraction during the download.
+            verified = deepcopy(info)
+            for key in ("requested_downloads", "requested_formats", "requested_subtitles",
+                        "url", "manifest_url", "fragments", "protocol", "format_id", "ext"):
+                verified.pop(key, None)
+            verified["formats"] = [deepcopy(selected)]
+
+            def hook(data):
+                downloaded = data.get("downloaded_bytes")
+                if type(downloaded) is int:
+                    if downloaded > plan.size:
+                        raise VideoDurationError("تجاوز التنزيل الحجم المعلن.", reason="duration_size_exceeded")
+                    self._emit_progress(progress_callback, "download",
+                                        min(100, 100 * downloaded / plan.size),
+                                        current=downloaded, total=plan.size,
+                                        message="جاري تنزيل الصوت الطويل")
+                if data.get("status") == "finished" and downloaded != plan.size:
+                    raise VideoDurationError("التنزيل غير مكتمل.", reason="duration_incomplete_file")
+
+            opts = dict(quiet=True, no_warnings=True, noplaylist=True, logger=logger,
+                        format=plan.format_id, max_filesize=plan.size, socket_timeout=20,
+                        retries=0, fragment_retries=0, skip_unavailable_fragments=False,
+                        http_headers=COMMON_HEADERS, progress_hooks=[hook],
+                        outtmpl=str(download / ("source." + plan.extension)))
+            started = time.monotonic()
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.process_ie_result(verified, download=True)
+            source = verify_download(download, plan)
+            logger.info("Confirmed long audio download: bytes=%d elapsed=%.2fs audio_only=%s",
+                        plan.size, time.monotonic()-started, plan.audio_only)
+            self._emit_progress(progress_callback, "download", 100,
+                                message="اكتمل التنزيل؛ جاري التحقق من الصوت")
+            pcm = normalize_complete_audio(source, folder / "complete.wav", plan)
+            source.unlink()
+            return self.generate_confirmed_long_video_from_pcm(
+                pcm, plan.duration, plan.identity, confirmed=True,
+                progress_callback=progress_callback)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def generate_confirmed_long_video_from_pcm(
         self, source, declared_seconds, media_identity, *, confirmed=False,
