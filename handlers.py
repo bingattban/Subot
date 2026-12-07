@@ -14,6 +14,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from types import SimpleNamespace
 from video_selection import VideoChoices, callback_owner, render_choice
 from browser_client import select_candidates
+from long_video_delivery import enabled as long_video_enabled, valid_consent, build_parts, KINDS
 from telegram.ext import ContextTypes
 
 from subtitle_service import SubtitleService
@@ -430,6 +431,11 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     owner = _resume_owner(update)
+    if long_video_enabled() and callback_owner(update) is not None and owner:
+        pending = await _run_service(subtitle_service.resume_store.latest_long, owner)
+        if pending:
+            await _run_confirmed_long(update, key=pending[0])
+            return
     url = await _run_service(subtitle_service.resume_store.latest, owner) if owner else None
     if not url:
         await update.message.reply_text("لا توجد مهمة محفوظة للاستئناف. يمكنك إعادة إرسال رابط الفيديو.")
@@ -542,7 +548,13 @@ async def _offer_video_choice(update, url, candidate, confirming=False):
         ("تحديث البيانات", "refresh")]
     rows = [[InlineKeyboardButton(label, callback_data=f"vs:{token}:{action}")] for label, action in actions]
     rows.append([InlineKeyboardButton("إلغاء", callback_data=f"vs:{token}:cancel")])
-    await update.message.reply_text(render_choice(candidate, confirming), reply_markup=InlineKeyboardMarkup(rows))
+    message = render_choice(candidate, confirming)
+    if long_video_enabled() and valid_consent(candidate.identity,candidate.seconds):
+        message = message.replace("المعالجة الطويلة غير متاحة حتى اكتمال المرحلة 64؛ لن يبدأ التفريغ الآن.",
+                                  "بعد التأكيد يبدأ التحقق من المصدر والموارد ثم المعالجة الكاملة إن كان مؤهلاً.")
+        message = message.replace("يحتاج إلى اختيار صريح ومعالجة طويلة لاحقاً.",
+                                  "يحتاج إلى اختيار صريح وتأكيد مستقل قبل المعالجة.")
+    await update.message.reply_text(message, reply_markup=InlineKeyboardMarkup(rows))
     return True
 
 
@@ -596,10 +608,101 @@ async def video_choice_callback(update, context):
     if action == "select" and item.candidate.long:
         await _offer_video_choice(target, item.url, item.candidate, confirming=True)
         return
+    if action == "confirm" and long_video_enabled():
+        if not item.confirming or not valid_consent(item.candidate.identity,item.candidate.seconds):
+            await message.reply_text("لا يمكن تأكيد هذه المدة ضمن الموارد المتاحة.")
+            return
+        await _run_confirmed_long(target, url=item.url, candidate=item.candidate)
+        return
     record = job_registry.add(_resume_owner(target))
     try:
         await _handle_job(target, item.url, None, record, selected=item.candidate,
                           confirm_long=action == "confirm", refresh_only=action == "refresh")
+    finally:
+        job_registry.remove(record)
+
+
+async def _run_confirmed_long(update, *, key=None, url=None, candidate=None):
+    """Separate consent-bound path; ordinary URL jobs never call it."""
+    if not long_video_enabled() or callback_owner(update) is None:
+        return
+    owner = _resume_owner(update)
+    if not owner or (key is None and (candidate is None or
+            not valid_consent(candidate.identity,candidate.seconds))):
+        return
+    record = job_registry.add(owner)
+    status = None
+    try:
+        status = await update.message.reply_text("⏳ تم اختيار معالجة الفيديو الطويل؛ جاري الانتظار والتحقق.")
+        async with job_semaphore:
+            record.activate()
+            store = subtitle_service.resume_store
+            if key is None:
+                key = await _run_service(store.begin_long,owner,url,candidate.identity,
+                                         candidate.seconds,clean_filename(candidate.title))
+            pending = await _run_service(store.read_long,key,owner) if key else None
+            if pending is None:
+                raise RuntimeError("Long consent unavailable")
+            url,identity,seconds,filename,total = pending
+            job_token = subtitle_service.begin_job(secrets.token_hex(8))
+            reporter = None
+            try:
+                if total == 0:
+                    record.note("metadata")
+                    reporter = TelegramProgressReporter(status,record)
+                    reporter.start()
+                    try:
+                        outputs = await _run_service(
+                            subtitle_service.generate_confirmed_long_video_from_url,
+                            url,identity,seconds,confirmed=True,
+                            progress_callback=reporter.callback)
+                    finally:
+                        await reporter.stop()
+                        reporter = None
+                    parts = await _run_service(build_parts,outputs["srt"])
+                    if not await _run_service(store.save_long_parts,key,owner,parts):
+                        raise RuntimeError("Long outbox could not be saved")
+                    total = len(parts)//3
+                    del parts
+                # Validate every payload and acknowledgement before sending
+                # any new files, including on explicit /resume.
+                for part in range(1,total+1):
+                    for kind in KINDS:
+                        if await _run_service(store.long_part,key,owner,part,kind) is None:
+                            raise RuntimeError("Long outbox incomplete")
+                record.note("send")
+                await _safe_edit(status,"📤 جاري إرسال ملفات الفيديو الطويل...")
+                for part in range(1,total+1):
+                    for kind in KINDS:
+                        item = await _run_service(store.long_part,key,owner,part,kind)
+                        if item is None:
+                            raise RuntimeError("Long outbox unavailable")
+                        data,sent = item
+                        if sent:
+                            continue
+                        suffix = f"_part{part:02d}" if total>1 else ""
+                        with io.BytesIO(data) as stream:
+                            await update.message.reply_document(
+                                document=stream,filename=f"{filename}{suffix}.{kind}",
+                                caption=f"الترجمة العربية — الجزء {part}/{total} ({kind.upper()})")
+                        if not await _run_service(store.mark_long_sent,key,owner,part,kind):
+                            raise RuntimeError("Long delivery acknowledgement unavailable")
+                if not await _run_service(store.finish_long,key,owner):
+                    raise RuntimeError("Long delivery finalization unavailable")
+                record.note("done")
+                await _safe_edit(status,"✅ اكتمل إرسال ترجمة الفيديو الطويل.")
+            finally:
+                if reporter is not None:
+                    await reporter.stop()
+                try:
+                    await _run_service(subtitle_service.cleanup)
+                finally:
+                    subtitle_service.end_job(job_token)
+    except Exception as exc:
+        record.note("failed")
+        logger.warning("Confirmed long processing stopped (%s)",type(exc).__name__)
+        if status is not None:
+            await _safe_edit(status,"تعذرت معالجة أو إرسال الفيديو الطويل. تحقق من المصدر والموارد، واستخدم /resume لاستئناف المهمة المحفوظة.")
     finally:
         job_registry.remove(record)
 
