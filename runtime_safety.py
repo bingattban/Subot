@@ -133,7 +133,7 @@ FINGERPRINT_FILES = (
     "runtime_diagnostics.py", "subtitle_service.py", "subtitle_providers.py",
     "subtitle_download.py", "providers.py", "movie_search_service.py",
     "movie_metadata.py", "movie_telegram.py", "video_duration.py",
-    "long_audio.py", "requirements.txt", "README.md", "cloudflare_core.py",
+    "long_audio.py", "requirements.txt", "README.md", "cloudflare_core.py", "video_selection.py",
 )
 
 
