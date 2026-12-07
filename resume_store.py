@@ -8,6 +8,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
+from long_video_delivery import valid_consent, part_checksum, PART_BYTES, MAX_PARTS, KINDS
 
 log = logging.getLogger(__name__)
 FORMATS = ('srt', 'vtt', 'txt')
@@ -40,6 +41,9 @@ class ResumeStore:
                     db.execute('CREATE TABLE IF NOT EXISTS batches (key TEXT PRIMARY KEY, payload TEXT NOT NULL, checksum TEXT NOT NULL, touched REAL NOT NULL)')
                     db.execute('CREATE TABLE IF NOT EXISTS jobs (key TEXT PRIMARY KEY, owner TEXT NOT NULL, url TEXT NOT NULL, filename TEXT, caption TEXT, srt BLOB, vtt BLOB, txt BLOB, checksum TEXT, sent INTEGER NOT NULL DEFAULT 0, touched REAL NOT NULL)')
                     db.execute('CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner,touched)')
+                    db.execute('CREATE TABLE IF NOT EXISTS long_jobs (key TEXT PRIMARY KEY, owner TEXT NOT NULL, url TEXT NOT NULL, identity TEXT NOT NULL, seconds REAL NOT NULL, filename TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, touched REAL NOT NULL)')
+                    db.execute('CREATE INDEX IF NOT EXISTS long_jobs_owner ON long_jobs(owner,touched)')
+                    db.execute('CREATE TABLE IF NOT EXISTS long_parts (job TEXT NOT NULL, part INTEGER NOT NULL, kind TEXT NOT NULL, payload BLOB NOT NULL, checksum TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job,part,kind))')
                 self.purge()
             except (OSError, sqlite3.Error):
                 log.warning('Resume store unavailable')
@@ -67,6 +71,8 @@ class ResumeStore:
         def action(db):
             db.execute('DELETE FROM batches WHERE touched < ?', (cutoff,))
             db.execute('DELETE FROM jobs WHERE touched < ?', (cutoff,))
+            db.execute('DELETE FROM long_parts WHERE job IN (SELECT key FROM long_jobs WHERE touched < ?)',(cutoff,))
+            db.execute('DELETE FROM long_jobs WHERE touched < ?',(cutoff,))
         self._run(action)
 
     def read_batch(self, key, count):
@@ -167,3 +173,95 @@ class ResumeStore:
     def finish(self,key):
         if key:
             self._run(lambda db: db.execute('DELETE FROM jobs WHERE key=?',(key,)))
+
+
+    def begin_long(self, owner, url, identity, seconds, filename):
+        if not owner or not isinstance(url,str) or not url or not valid_consent(identity,seconds) or not filename:
+            return None
+        key=digest(["confirmed-long-v1",owner,url,identity,float(seconds)])
+        def action(db):
+            now=time.time()
+            old=db.execute('SELECT touched FROM long_jobs WHERE key=?',(key,)).fetchone()
+            if old and old[0]<now-self.ttl:
+                db.execute('DELETE FROM long_parts WHERE job=?',(key,))
+                db.execute('DELETE FROM long_jobs WHERE key=?',(key,))
+            db.execute('INSERT INTO long_jobs(key,owner,url,identity,seconds,filename,touched) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET touched=excluded.touched',
+                       (key,owner,url,identity,seconds,filename,now))
+            return key
+        return self._run(action)
+
+    def latest_long(self, owner):
+        # Select the newest pending job across the two modes. Do not let
+        # an older long consent silently override a more recent normal job.
+        def action(db):
+            row=db.execute('SELECT key,url,identity,seconds,filename,touched FROM long_jobs WHERE owner=? AND touched>=? ORDER BY touched DESC LIMIT 1',
+                           (owner,time.time()-self.ttl)).fetchone()
+            ordinary=db.execute('SELECT MAX(touched) FROM jobs WHERE owner=? AND touched>=?',(owner,time.time()-self.ttl)).fetchone()
+            if not row or (ordinary and ordinary[0] is not None and ordinary[0]>row[5]):
+                return None
+            return row[:5] if valid_consent(row[2],row[3]) else None
+        return self._run(action)
+
+    def read_long(self, key, owner):
+        def action(db):
+            row=db.execute('SELECT url,identity,seconds,filename,total FROM long_jobs WHERE key=? AND owner=? AND touched>=?',
+                           (key,owner,time.time()-self.ttl)).fetchone()
+            if not row or not valid_consent(row[1],row[2]) or type(row[4]) is not int or not 0<=row[4]<=MAX_PARTS:
+                return None
+            db.execute('UPDATE long_jobs SET touched=? WHERE key=?',(time.time(),key))
+            return row
+        return self._run(action)
+
+    def save_long_parts(self,key,owner,parts):
+        if not isinstance(parts,(tuple,list)) or not parts or len(parts)%3 or len(parts)>MAX_PARTS*3:
+            return False
+        total=len(parts)//3
+        rows=[]
+        for index,(part,kind,blob) in enumerate(parts):
+            if (part!=index//3+1 or kind!=KINDS[index%3] or not isinstance(blob,bytes)
+                    or not 0<len(blob)<=PART_BYTES):
+                return False
+            rows.append((key,part,kind,blob,part_checksum(blob)))
+        def action(db):
+            job=db.execute('SELECT total FROM long_jobs WHERE key=? AND owner=? AND touched>=?',
+                           (key,owner,time.time()-self.ttl)).fetchone()
+            if not job or job[0]!=0:
+                return False
+            db.executemany('INSERT INTO long_parts(job,part,kind,payload,checksum) VALUES(?,?,?,?,?)',rows)
+            db.execute('UPDATE long_jobs SET total=?,touched=? WHERE key=?',(total,time.time(),key))
+            return True
+        return self._run(action,False)
+
+    def long_part(self,key,owner,part,kind):
+        if kind not in KINDS or type(part) is not int or not 1<=part<=MAX_PARTS:
+            return None
+        def action(db):
+            row=db.execute('SELECT p.payload,p.checksum,p.sent FROM long_parts p JOIN long_jobs j ON p.job=j.key WHERE j.key=? AND j.owner=? AND j.touched>=? AND p.part=? AND p.kind=? AND p.part<=j.total',
+                           (key,owner,time.time()-self.ttl,part,kind)).fetchone()
+            if not row or not isinstance(row[0],bytes) or not 0<len(row[0])<=PART_BYTES or part_checksum(row[0])!=row[1] or row[2] not in (0,1):
+                return None
+            return row[0],bool(row[2])
+        return self._run(action)
+
+    def mark_long_sent(self,key,owner,part,kind):
+        def action(db):
+            cur=db.execute('UPDATE long_parts SET sent=1 WHERE job=? AND part=? AND kind=? AND EXISTS(SELECT 1 FROM long_jobs WHERE key=? AND owner=? AND touched>=?)',
+                           (key,part,kind,key,owner,time.time()-self.ttl))
+            if cur.rowcount!=1:
+                return False
+            db.execute('UPDATE long_jobs SET touched=? WHERE key=?',(time.time(),key))
+            return True
+        return self._run(action,False)
+
+    def finish_long(self,key,owner):
+        def action(db):
+            row=db.execute('SELECT total FROM long_jobs WHERE key=? AND owner=? AND touched>=?',(key,owner,time.time()-self.ttl)).fetchone()
+            if not row or not 1<=row[0]<=MAX_PARTS:
+                return False
+            counts=db.execute('SELECT COUNT(*),SUM(sent) FROM long_parts WHERE job=?',(key,)).fetchone()
+            if counts!=(row[0]*3,row[0]*3):
+                return False
+            db.execute('DELETE FROM long_parts WHERE job=?',(key,))
+            db.execute('DELETE FROM long_jobs WHERE key=?',(key,))
+            return True
+        return self._run(action,False)
