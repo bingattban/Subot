@@ -183,6 +183,6 @@ def render_diagnostics(service, checks):
     lines.append(render_movie_search_configuration())
     relay = RelaySettings.from_env()
     lines.append('Cloudflare: ' + {'disabled': 'غير مفعّل', 'invalid': 'إعداد غير صالح',
-                                   'configured': 'مهيأ محلياً فقط؛ لم يُربط بالمزودين بعد'}[relay.state])
+                                   'configured': 'مهيأ محلياً فقط؛ مسار Podnapisi الاحتياطي مفعّل، الاتصال غير مختبر'}[relay.state])
     lines.append('هذا فحص محلي؛ لا يشغّل النماذج ولا يقيس دقة الترجمة أو سرعة GPU.')
     return '\n'.join(lines)

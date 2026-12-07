@@ -1,0 +1,8 @@
+name = "subot-metadata-relay"
+main = "worker.mjs"
+compatibility_date = "2026-12-07"
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = false
