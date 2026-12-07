@@ -1,0 +1,16 @@
+name = "subot-browser-resolver"
+main = "index.mjs"
+compatibility_date = "2026-12-07"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[browser]
+binding = "BROWSER"
+
+[vars]
+SUBOT_BROWSER_ENABLED = "0"
+SUBOT_BROWSER_PAGES = "[]"
+
+[observability]
+enabled = false
