@@ -32,6 +32,49 @@ class DownloadTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ProviderError):
                 validate_srt(data,"en")
 
+    def test_local_inversion_repaired_without_text_or_timing_changes(self):
+        first = "2\n00:00:04.000 --> 00:00:05.000 X1:1 X2:2 Y1:3 Y2:4\n<i>العالم</i>\nسطر ثان"
+        second = "1\n00:00:01,000 --> 00:00:03,000\nمرحبا"
+        original = (first+"\n\n"+second+"\n").encode()
+        expected = (second+"\n\n"+first+"\n").encode()
+        self.assertEqual(validate_srt(original,"ar"),expected)
+        self.assertEqual(validate_srt(expected,"ar"),expected)
+        self.assertEqual(validate_payload(archive([("movie.srt",original)]),"ar"),expected)
+
+    def test_renumber_sequential_input_only_when_reordered(self):
+        original = b"1\n00:00:04,000 --> 00:00:05,000\nB\n\n2\n00:00:01,000 --> 00:00:02,000\nA\n"
+        expected = b"1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:00:04,000 --> 00:00:05,000\nB\n"
+        self.assertEqual(validate_srt(original,"en"),expected)
+        self.assertEqual(validate_srt(expected.replace(b"1\n",b"9\n",1),"en"),expected.replace(b"1\n",b"9\n",1))
+
+    def test_reject_ambiguous_inversions_and_distant_sections(self):
+        def blocks(intervals):
+            return ("\n\n".join(f"{i}\n00:00:{a:02d},000 --> 00:00:{b:02d},000\ncue {i}"
+                                for i,(a,b) in enumerate(intervals,1))+"\n").encode()
+        for intervals in ([(4,8),(2,6)],[(5,6),(3,4),(1,2)],
+                          [(40,41),(1,2)],[(1,4),(6,7),(3,5)],
+                          [(4,5),(1,2),(3,6)],[(4,4),(1,2)]):
+            with self.subTest(intervals=intervals), self.assertRaisesRegex(ProviderError,"cue order or duration"):
+                validate_srt(blocks(intervals),"en")
+
+    def test_already_ordered_overlaps_remain_unchanged(self):
+        data = b"1\n00:00:01,000 --> 00:00:05,000\nSpeaker A\n\n2\n00:00:02,000 --> 00:00:04,000\nSpeaker B\n"
+        self.assertEqual(validate_srt(data,"en"),data)
+
+    def test_repair_budget_and_privacy(self):
+        from subtitle_download import MAX_REPAIR_PAIRS
+        def time(seconds):
+            return f"00:{seconds//60:02d}:{seconds%60:02d},000"
+        def data(n):
+            return ("\n\n".join(f"{i}\n{time(a)} --> {time(a+1)}\nPRIVATE_TEXT"
+                                for i,a in enumerate((a for p in range(n) for a in (p*6+3,p*6)),1))+"\n").encode()
+        with self.assertLogs("subtitle_download",level="INFO") as logs:
+            repaired=validate_srt(data(MAX_REPAIR_PAIRS),"en")
+        self.assertEqual(repaired.count(b"PRIVATE_TEXT"),MAX_REPAIR_PAIRS*2)
+        self.assertNotIn("PRIVATE_TEXT","\n".join(logs.output))
+        with self.assertRaises(ProviderError):
+            validate_srt(data(MAX_REPAIR_PAIRS+1),"en")
+
     def test_srt_size(self):
         with self.assertRaises(ProviderError):
             validate_srt(b"x"*(MAX_SRT+1),"en")
