@@ -6,7 +6,6 @@ Adaptive streams, DRM, unknown sizes and multi-file downloads are rejected.
 """
 from dataclasses import dataclass, field
 import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -20,6 +19,8 @@ from runtime_safety import public_url_syntax
 
 RESERVE_BYTES = 512 * 1024 * 1024
 MEDIA_EXTENSIONS = frozenset(("m4a","mp3","webm","opus","ogg","wav","flac","mp4","mkv","mov"))
+DEMUXERS = {"m4a":"mov","mp4":"mov","mov":"mov","mp3":"mp3","webm":"matroska",
+            "mkv":"matroska","opus":"ogg","ogg":"ogg","wav":"wav","flac":"flac"}
 FORMAT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 NORMALIZE_TIMEOUT = 7200
 
@@ -70,6 +71,8 @@ def choose_acquisition(info, url, identity, confirmed_seconds, *, confirmed=Fals
                 or f.get("has_drm") is not False
                 or f.get("fragments") is not None or f.get("manifest_url")
                 or f.get("requested_formats") or f.get("audio_track")
+                or f.get("language_preference") not in (None,0)
+                or (f.get("format_note") and re.search(r"commentary|descriptive|dubbed|alternate",str(f["format_note"]),re.I))
                 or not isinstance(audio,str) or audio in ("none","unknown","")
                 or not isinstance(ext,str) or ext not in MEDIA_EXTENSIONS
                 or type(size) is not int or not 0 < size <= DIRECT_PROBE_MAX_BYTES):
@@ -128,8 +131,8 @@ def normalize_complete_audio(source, target, plan):
     limit = math.ceil((plan.duration+3)*RATE)*2+65536
     try:
         subprocess.run(["ffmpeg","-nostdin","-v","error","-xerror",
-            "-protocol_whitelist","file","-i",str(source),"-map","0:a:0",
-            "-vn","-sn","-dn","-af","aresample=16000:async=1:first_pts=0",
+            "-protocol_whitelist","file","-f",DEMUXERS[plan.extension],"-i",str(source),"-map","0:a:0",
+            "-vn","-sn","-dn",
             "-ac","1","-ar",str(RATE),"-c:a","pcm_s16le","-fs",str(limit),
             "-n",str(target)],check=True,stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,timeout=NORMALIZE_TIMEOUT)
