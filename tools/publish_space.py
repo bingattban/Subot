@@ -23,7 +23,7 @@ LEGACY_MANAGED = (
     "tools/prepare_nllb_model.py", "tools/prepare_opus_model.py",
     "translation_memory.py", "video_duration.py", "zero_gpu.py",
 )
-MANAGED = LEGACY_MANAGED + NEW_SEARCH_FILES + ("cloudflare_core.py", "video_selection.py")
+MANAGED = LEGACY_MANAGED + NEW_SEARCH_FILES + ("cloudflare_core.py", "video_selection.py", "browser_client.py")
 
 def blob_id(data):
     return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
