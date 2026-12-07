@@ -20,8 +20,9 @@ from runtime_safety import (configure_logging, owner_id, owner_only, polling_rea
 
 # إعداد الـ Logging قبل إنشاء الخدمة.
 configure_logging(getattr(logging, LOG_LEVEL, logging.INFO))
-from handlers import start_command, library_command, resume_command, status_command, help_command, diagnostics_command, handle_message, subtitle_service
+from handlers import start_command, library_command, resume_command, status_command, help_command, diagnostics_command, handle_message, subtitle_service, video_choice_callback
 from movie_telegram import movie_telegram, CALLBACK_PATTERN
+from video_selection import CALLBACK_PATTERN as VIDEO_CALLBACK_PATTERN
 logger = logging.getLogger(__name__)
 
 
@@ -133,6 +134,7 @@ def main(serve_web=True):
     )
 
     application.add_handler(CallbackQueryHandler(owner_only(movie_telegram.choose, owner), pattern=CALLBACK_PATTERN, block=False))
+    application.add_handler(CallbackQueryHandler(owner_only(video_choice_callback, owner), pattern=VIDEO_CALLBACK_PATTERN, block=False))
 
     application.add_handler(CommandHandler("library", owner_only(library_command, owner)))
     application.add_handler(CommandHandler("resume", owner_only(resume_command, owner), block=False))
