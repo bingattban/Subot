@@ -133,5 +133,55 @@ class ExistingDurationContractTests(unittest.TestCase):
             self.assertEqual(ctx.exception.reason, reason)
 
 
+
+class CloudflarePrivacyIntegrationTests(unittest.TestCase):
+    def test_runtime_log_and_archive_redact_relay_credentials(self):
+        import logging
+        import os
+        from runtime_safety import SecretFormatter, ArchiveFormatter
+
+        with patch.dict(os.environ, ENV, clear=True):
+            record = logging.LogRecord("subot.test", logging.WARNING, "", 0,
+                                       "Relay %s token %s", (ENV["SUBOT_CLOUDFLARE_URL"],
+                                       ENV["SUBOT_CLOUDFLARE_TOKEN"]), None)
+            for formatter in (SecretFormatter(), ArchiveFormatter()):
+                result = formatter.format(record)
+                self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"], result)
+                self.assertNotIn(ENV["SUBOT_CLOUDFLARE_URL"], result)
+                self.assertIn("[REDACTED]", result)
+
+    def test_diagnostics_reports_configuration_without_network_or_secrets(self):
+        import os
+        from types import SimpleNamespace
+        from runtime_diagnostics import render_diagnostics
+
+        service = SimpleNamespace(
+            corpus_setup=SimpleNamespace(status=lambda: {}),
+            opus_status=lambda: {}, nllb_status=lambda: {},
+            resume_store=SimpleNamespace(path=None),
+        )
+        with patch("runtime_diagnostics.source_fingerprint", return_value="fixture"), \
+             patch("cloudflare_core.http.client.HTTPSConnection") as network:
+            for env, expected in (({}, "غير مفعّل"),
+                                  ({"SUBOT_CLOUDFLARE_ENABLED": "1"}, "إعداد غير صالح"),
+                                  (ENV, "مهيأ محلياً فقط")):
+                with patch.dict(os.environ, env, clear=True):
+                    output = render_diagnostics(service, [])
+                self.assertIn("Cloudflare: " + expected, output)
+                self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"], output)
+                self.assertNotIn(ENV["SUBOT_CLOUDFLARE_URL"], output)
+            network.assert_not_called()
+
+    def test_public_source_manifest_covers_relay_and_preserves_private_files(self):
+        from runtime_safety import FINGERPRINT_FILES
+        from tools.publish_space import MANAGED, PRIVATE
+
+        self.assertEqual(FINGERPRINT_FILES.count("cloudflare_core.py"), 1)
+        self.assertEqual(MANAGED.count("cloudflare_core.py"), 1)
+        self.assertEqual(len(MANAGED), len(set(MANAGED)))
+        self.assertFalse(set(PRIVATE) & set(MANAGED))
+        self.assertFalse(set(PRIVATE) & set(FINGERPRINT_FILES))
+
+
 if __name__ == "__main__":
     unittest.main()
