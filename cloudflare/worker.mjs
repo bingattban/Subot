@@ -26,7 +26,7 @@ async function authenticated(request, secret) {
 
 class LimitError extends Error {}
 
-async function readBounded(message, limit) {
+async function readBounded(message, limit, signal) {
   const declared = message.headers.get("Content-Length");
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > limit)) {
     if (message.body) void message.body.cancel().catch(() => {});
@@ -34,11 +34,15 @@ async function readBounded(message, limit) {
   }
   if (!message.body) return new Uint8Array();
   const reader = message.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, {once: true});
+  if (signal.aborted) cancel();
   const chunks = [];
   let count = 0;
   try {
     for (;;) {
       const {done, value} = await reader.read();
+      if (signal.aborted) throw new Error('timeout');
       if (done) break;
       count += value.byteLength;
       if (count > limit) throw new LimitError();
@@ -48,6 +52,7 @@ async function readBounded(message, limit) {
     void reader.cancel().catch(() => {});
     throw error;
   } finally {
+    signal.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
   const bytes = new Uint8Array(count);
@@ -85,7 +90,7 @@ async function relay(request, env, signal) {
     return reply(415, "content_type");
   let payload;
   try {
-    payload = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(await readBounded(request, MAX_REQUEST)));
+    payload = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(await readBounded(request, MAX_REQUEST, signal)));
   } catch (error) {
     return reply(error instanceof LimitError ? 413 : 400, "request");
   }
@@ -104,7 +109,7 @@ async function relay(request, env, signal) {
   }
   let bytes;
   try {
-    bytes = await readBounded(upstream, MAX_RESPONSE);
+    bytes = await readBounded(upstream, MAX_RESPONSE, signal);
     const parsed = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return reply(502, "schema");
   } catch (error) {
