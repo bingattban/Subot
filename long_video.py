@@ -24,6 +24,8 @@ RATE = 16000
 BYTES_PER_FRAME = 2
 MAX_TOTAL_SECONDS = 24 * 3600
 MAX_WINDOW_BYTES = 8 * 1024 * 1024
+MAX_WINDOWS = 24
+MAX_OUTPUT_BYTES = 48 * 1024 * 1024
 DISK_RESERVE = 256 * 1024 * 1024
 TTL = 7 * 86400
 SCHEMA = 1
@@ -69,6 +71,8 @@ def window_plan(total_frames, declared_seconds, *, confirmed=False, window_secon
     if type(window_seconds) is not int or not 1 <= window_seconds <= MAX_VIDEO_SECONDS:
         raise ValueError("Invalid window size")
     step = window_seconds * RATE
+    if (total_frames + step - 1) // step > MAX_WINDOWS:
+        raise VideoDurationError("عدد نوافذ المعالجة يتجاوز حد الموارد.")
     return tuple(Window(start, min(step, total_frames-start))
                  for start in range(0, total_frames, step))
 
@@ -109,10 +113,11 @@ def _cues(result, window):
 
 def merge_windows(plan, results):
     plan, results = tuple(plan), tuple(results)
-    if not plan or len(plan) != len(results):
+    if not plan or len(plan) > MAX_WINDOWS or len(plan) != len(results):
         raise ValueError("Incomplete long-video windows")
     frames = 0
     lines = []
+    output_size = 0
     for window, result in zip(plan, results):
         if (not isinstance(window, Window) or type(window.frames) is not int
                 or type(window.start_frame) is not int or window.start_frame != frames
@@ -120,7 +125,11 @@ def merge_windows(plan, results):
                 or not 0 < window.frames <= MAX_VIDEO_SECONDS * RATE):
             raise ValueError("Invalid or discontinuous window plan")
         for a,b,text in _cues(result, window):
-            lines.append(f"{len(lines)+1}\n{_timestamp(a)} --> {_timestamp(b)}\n{text}")
+            block = f"{len(lines)+1}\n{_timestamp(a)} --> {_timestamp(b)}\n{text}"
+            output_size += len(block.encode("utf-8")) + 2
+            if output_size > MAX_OUTPUT_BYTES:
+                raise ValueError("Merged subtitle exceeds resource limit; checkpoints retained")
+            lines.append(block)
         frames += window.frames
     if not lines:
         raise ValueError("No speech in complete recording")
