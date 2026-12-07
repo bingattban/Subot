@@ -107,17 +107,17 @@ def _request_json(host, path, params, headers, *, secure_dh_retry=False):
         logging.getLogger(__name__).warning("Subtitle API %s TLS validation or handshake failed", host)
         raise ProviderError("Provider TLS failure") from None
     except socket.gaierror:
-        if not secure_dh_retry:
+        if not secure_dh_retry and host == "www.podnapisi.net":
             raise _RecoverableMetadataTransport("Provider DNS failure", "dns") from None
         raise ProviderError("Provider DNS failure") from None
     except json.JSONDecodeError:
         raise ProviderError("Provider invalid JSON") from None
     except TimeoutError:
-        if not secure_dh_retry:
+        if not secure_dh_retry and host == "www.podnapisi.net":
             raise _RecoverableMetadataTransport("Provider timeout", "timeout") from None
         raise ProviderError("Provider timeout") from None
     except (OSError, http.client.HTTPException):
-        if not secure_dh_retry:
+        if not secure_dh_retry and host == "www.podnapisi.net":
             raise _RecoverableMetadataTransport("Provider transport or JSON failure", "transport") from None
         raise ProviderError("Provider transport or JSON failure") from None
     except (ValueError, RecursionError):
