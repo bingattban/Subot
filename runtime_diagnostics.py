@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from runtime_safety import python_runtime, source_fingerprint
+from cloudflare_core import RelaySettings
 
 
 def result(name, status, detail=''):
@@ -180,5 +181,8 @@ def render_diagnostics(service, checks):
     lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
     lines.append('الاستئناف: ' + ('مهيأ محليا' if service.resume_store.path else 'غير متاح'))
     lines.append(render_movie_search_configuration())
+    relay = RelaySettings.from_env()
+    lines.append('Cloudflare: ' + {'disabled': 'غير مفعّل', 'invalid': 'إعداد غير صالح',
+                                   'configured': 'مهيأ محلياً فقط؛ لم يُربط بالمزودين بعد'}[relay.state])
     lines.append('هذا فحص محلي؛ لا يشغّل النماذج ولا يقيس دقة الترجمة أو سرعة GPU.')
     return '\n'.join(lines)
