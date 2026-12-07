@@ -1,7 +1,7 @@
-"""Opt-in Cloudflare transport foundation. No production callers in phase 61.
+"""Opt-in Cloudflare transport for Podnapisi metadata.
 
 Only an explicitly configured workers.dev endpoint and the fixed Podnapisi
-metadata operation are supported. Provider routing is a separate phase.
+metadata operation are supported. Direct provider routing remains primary.
 """
 from dataclasses import dataclass, field
 import http.client
@@ -102,7 +102,7 @@ def podnapisi_search(settings, params):
     """Send bounded JSON to the configured relay, not a user-provided URL.
 
     The Worker must independently authenticate and enforce the same operation
-    policy. Do not deploy or route production requests until phase 62.
+    policy. Activation requires a separately verified Worker deployment.
     """
     if not settings.usable():
         raise RelayFailure("disabled")
