@@ -30,6 +30,7 @@ from nllb_setup import NllbSetup, default_nllb_path
 from itertools import islice
 from video_duration import (VideoDurationError, require_video_info, require_duration, check_audio_duration,
                             direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES)
+from video_selection import candidate_from_info
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio, ChunkFallbackError
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
@@ -770,12 +771,14 @@ class SubtitleService:
     def validate_url(self, url: str) -> bool:
         return public_url_syntax(self._normalize_url(url))
 
-    def _get_full_video_info(self, url):
+    def _get_full_video_info(self, url, expected_identity=None):
         job = _CURRENT_JOB_ID.get()
         if job:
             with self._cache_lock:
                 cached = self._metadata.get(job, {}).get(url)
             if cached is not None:
+                if expected_identity is not None:
+                    self._check_selected_identity(cached, url, expected_identity)
                 require_video_info(cached)
                 return cached
         opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
@@ -788,9 +791,13 @@ class SubtitleService:
             logger.info("Video metadata attempt finished: %.2f seconds", time.monotonic()-started)
         if not isinstance(info, dict) or not info:
             raise RuntimeError("No video metadata")
+        if expected_identity is not None:
+            self._check_selected_identity(info, url, expected_identity)
         try:
             require_video_info(info)
-        except VideoDurationError:
+        except VideoDurationError as error:
+            if error.reason in ("duration_unknown", "duration_over_limit"):
+                error.video_candidate = candidate_from_info(info, url)
             # Missing duration for a finite direct file: verify locally before ASR.
             # Never bypass known over-limit durations or live/playlist checks.
             missing = info.get("duration") is None or (
@@ -854,9 +861,19 @@ class SubtitleService:
             shutil.rmtree(folder, ignore_errors=True)
             raise
 
-    def get_video_info(self, url):
+    @staticmethod
+    def _check_selected_identity(info, url, expected_identity):
+        candidate = candidate_from_info(info, url)
+        if candidate is None or candidate.identity != expected_identity:
+            raise VideoDurationError("تغيرت هوية الفيديو أو تعذر التحقق منها. أعد إرسال الرابط.")
+
+    def get_video_info(self, url, expected_identity=None):
         try:
-            info = self._get_full_video_info(self._normalize_url(url))
+            normalized = self._normalize_url(url)
+            if expected_identity is None:
+                info = self._get_full_video_info(normalized)
+            else:
+                info = self._get_full_video_info(normalized, expected_identity=expected_identity)
             runtime_events.record("video", "metadata", "ok")
             return {"title": info.get("title") or "فيديو بدون عنوان", "duration": info.get("duration") or 0}
         except VideoDurationError as exc:
