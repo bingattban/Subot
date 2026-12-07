@@ -548,7 +548,13 @@ async def _offer_video_choice(update, url, candidate, confirming=False):
         ("تحديث البيانات", "refresh")]
     rows = [[InlineKeyboardButton(label, callback_data=f"vs:{token}:{action}")] for label, action in actions]
     rows.append([InlineKeyboardButton("إلغاء", callback_data=f"vs:{token}:cancel")])
-    await update.message.reply_text(render_choice(candidate, confirming), reply_markup=InlineKeyboardMarkup(rows))
+    message = render_choice(candidate, confirming)
+    if long_video_enabled() and valid_consent(candidate.identity,candidate.seconds):
+        message = message.replace("المعالجة الطويلة غير متاحة حتى اكتمال المرحلة 64؛ لن يبدأ التفريغ الآن.",
+                                  "بعد التأكيد يبدأ التحقق من المصدر والموارد ثم المعالجة الكاملة إن كان مؤهلاً.")
+        message = message.replace("يحتاج إلى اختيار صريح ومعالجة طويلة لاحقاً.",
+                                  "يحتاج إلى اختيار صريح وتأكيد مستقل قبل المعالجة.")
+    await update.message.reply_text(message, reply_markup=InlineKeyboardMarkup(rows))
     return True
 
 
