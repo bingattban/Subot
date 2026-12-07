@@ -13,6 +13,7 @@ from typing import Optional, Dict, Any
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from types import SimpleNamespace
 from video_selection import VideoChoices, callback_owner, render_choice
+from browser_client import select_candidates
 from telegram.ext import ContextTypes
 
 from subtitle_service import SubtitleService
@@ -545,6 +546,26 @@ async def _offer_video_choice(update, url, candidate, confirming=False):
     return True
 
 
+async def _offer_browser_choices(update, options):
+    owner = callback_owner(update)
+    if owner is None:
+        return False
+    tokens = video_choices.offer_many(owner, options)
+    if not tokens:
+        return False
+    lines = ["لا يوجد فيديو مطابق لحد المعالجة التلقائية (5 ساعات). اختر مرشحاً حقيقياً:"]
+    rows = []
+    for index, ((url, candidate), token) in enumerate(zip(options, tokens), 1):
+        lines.append(f"{index}. {candidate.title} | {_format_duration(candidate.seconds)} | {candidate.source}"
+                     + (f" | {candidate.quality}" if candidate.quality else "")
+                     + (" — يحتاج تأكيداً" if candidate.long else " — يلزم التحقق من المدة"))
+        rows.append([InlineKeyboardButton(f"اختيار الفيديو {index}", callback_data=f"vs:{token}:select"),
+                     InlineKeyboardButton("تحديث", callback_data=f"vs:{token}:refresh")])
+    rows.append([InlineKeyboardButton("إلغاء", callback_data=f"vs:{tokens[0]}:cancel")])
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+    return True
+
+
 async def video_choice_callback(update, context):
     query = getattr(update, "callback_query", None)
     owner = callback_owner(update)
@@ -666,6 +687,40 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
                 subtitle_service.get_video_info,
                 url,
             )
+
+            if isinstance(video_info, dict) and "_subot_browser_options" in video_info:
+                # Do not change a selected request's identity or silently
+                # substitute a different video for a resumed request.
+                if selected is not None or resume_url:
+                    record.note("failed")
+                    await _safe_edit(processing_msg, "تعذر استئناف الوسيط نفسه. أعد إرسال الرابط.")
+                    return
+                automatic, choices = select_candidates(video_info["_subot_browser_options"])
+                if automatic is None:
+                    await _run_service(subtitle_service.resume_store.finish, resume_key)
+                    resume_key = None
+                    record.note("failed")
+                    offered = await _offer_browser_choices(update, choices)
+                    await _safe_edit(processing_msg, "تم عرض الخيارات." if offered else "لم تتوفر خيارات صالحة؛ أعد إرسال الرابط.")
+                    return
+                chosen_url, chosen = automatic
+                # Revalidate on the direct path, in the same job, before
+                # changing the resume key or starting translation.
+                url = chosen_url
+                video_info = await _run_service(subtitle_service.get_video_info, url, expected_identity=chosen.identity)
+                if not video_info:
+                    record.note("failed")
+                    await _safe_edit(processing_msg, "تعذر التحقق من المرشح. أعد إرسال الرابط.")
+                    return
+                await _run_service(subtitle_service.resume_store.finish, resume_key)
+                resume_key = await _run_service(subtitle_service.resume_store.begin, owner, url) if owner else None
+                snapshot = await _run_service(subtitle_service.resume_store.read_outputs, resume_key)
+                if snapshot is not None:
+                    record.note("send", engines=("كاش الملفات",))
+                    await _send_saved_outputs(update, resume_key, snapshot)
+                    record.note("done")
+                    await _safe_edit(processing_msg, "✅ تم استكمال إرسال الترجمة!")
+                    return
 
             if not video_info:
                 record.note("failed")

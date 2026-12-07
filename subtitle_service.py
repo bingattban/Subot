@@ -31,6 +31,7 @@ from itertools import islice
 from video_duration import (VideoDurationError, require_video_info, require_duration, check_audio_duration,
                             direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES)
 from video_selection import candidate_from_info
+from browser_client import BrowserSettings, resolve_candidates
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio, ChunkFallbackError
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
@@ -69,6 +70,10 @@ COMMON_HEADERS = {
     "Sec-Fetch-Mode": "navigate",
     "Connection": "keep-alive",
 }
+
+
+class NoVideoMetadata(RuntimeError):
+    pass
 
 
 class SubtitleService:
@@ -781,16 +786,7 @@ class SubtitleService:
                     self._check_selected_identity(cached, url, expected_identity)
                 require_video_info(cached)
                 return cached
-        opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
-                "socket_timeout": 20, "http_headers": COMMON_HEADERS, "logger": logger}
-        started = time.monotonic()
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-        finally:
-            logger.info("Video metadata attempt finished: %.2f seconds", time.monotonic()-started)
-        if not isinstance(info, dict) or not info:
-            raise RuntimeError("No video metadata")
+        info = self._extract_video_metadata(url)
         if expected_identity is not None:
             self._check_selected_identity(info, url, expected_identity)
         try:
@@ -815,6 +811,43 @@ class SubtitleService:
             with self._cache_lock:
                 self._metadata.setdefault(job, {})[url] = info
         return info
+
+    def _extract_video_metadata(self, url):
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
+                "socket_timeout": 20, "http_headers": COMMON_HEADERS, "logger": logger}
+        started = time.monotonic()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        finally:
+            logger.info("Video metadata attempt finished: %.2f seconds", time.monotonic()-started)
+        if not isinstance(info, dict) or not info:
+            raise NoVideoMetadata("No video metadata")
+        return info
+
+    def _browser_candidates(self, page):
+        settings = BrowserSettings.from_env()
+        if settings.state != "configured" or page not in settings.pages:
+            return ()
+
+        def verify(url):
+            # Only the exact, explicitly approved direct media URL is queried.
+            # Browser claims are ignored. No local download/probe at discovery.
+            try:
+                info = self._extract_video_metadata(url)
+                if any(info.get(key) not in (None, url) for key in ("webpage_url", "original_url", "url")):
+                    return None
+                formats = info.get("formats")
+                if formats is not None and (not isinstance(formats, list) or
+                        any(not isinstance(fmt, dict) or fmt.get("has_drm")
+                            or fmt.get("url") != url for fmt in formats)):
+                    return None
+                return candidate_from_info(info, url)
+            except Exception:
+                return None
+        candidates = resolve_candidates(settings, page, verify)
+        logger.info("Browser candidate verification: count=%d", len(candidates))
+        return candidates
 
     def _probe_finite_direct_media(self, url, info):
         """Only download a known-size direct HTTP video; probe the local file.
@@ -876,6 +909,16 @@ class SubtitleService:
                 info = self._get_full_video_info(normalized, expected_identity=expected_identity)
             runtime_events.record("video", "metadata", "ok")
             return {"title": info.get("title") or "فيديو بدون عنوان", "duration": info.get("duration") or 0}
+        except NoVideoMetadata:
+            # An explicit empty metadata result is the sole fallback trigger.
+            # HTTP/auth/TLS/DRM errors and ambiguous extractor exceptions never
+            # enter Browser Run; selected requests always stay direct.
+            if expected_identity is None:
+                options = self._browser_candidates(normalized)
+                if options:
+                    return {"_subot_browser_options": options}
+            runtime_events.record("video", "metadata", "failed", detail="metadata_unavailable")
+            return None
         except VideoDurationError as exc:
             runtime_events.record("video", "duration", "blocked", detail=exc.reason)
             logger.warning("Video duration verification blocked: reason=%s", exc.reason)

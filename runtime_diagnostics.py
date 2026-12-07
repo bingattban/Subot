@@ -11,6 +11,7 @@ import sys
 import tempfile
 from runtime_safety import python_runtime, source_fingerprint
 from cloudflare_core import RelaySettings
+from browser_client import BrowserSettings
 
 
 def result(name, status, detail=''):
@@ -184,5 +185,8 @@ def render_diagnostics(service, checks):
     relay = RelaySettings.from_env()
     lines.append('Cloudflare: ' + {'disabled': 'غير مفعّل', 'invalid': 'إعداد غير صالح',
                                    'configured': 'مهيأ محلياً فقط؛ مسار Podnapisi الاحتياطي مفعّل، الاتصال غير مختبر'}[relay.state])
+    browser = BrowserSettings.from_env()
+    lines.append('Browser Run: ' + {'disabled': 'غير مفعّل', 'invalid': 'إعداد غير صالح',
+                                    'configured': 'مهيأ محلياً؛ الاتصال غير مختبر'}[browser.state])
     lines.append('هذا فحص محلي؛ لا يشغّل النماذج ولا يقيس دقة الترجمة أو سرعة GPU.')
     return '\n'.join(lines)

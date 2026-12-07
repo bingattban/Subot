@@ -70,6 +70,7 @@ class Pending:
     candidate: Candidate
     expires: float
     confirming: bool = False
+    group: str = field(default="", repr=False)
 
 
 class VideoChoices:
@@ -95,6 +96,26 @@ class VideoChoices:
         self.pending[token] = Pending(owner, url, candidate, self.clock() + TTL, confirming)
         return token
 
+    def offer_many(self, owner, options):
+        """One group of real alternatives; choosing any consumes the group."""
+        self.prune()
+        options = tuple(options)
+        if not 1 <= len(options) <= 8 or len({c.identity for _, c in options}) != len(options):
+            return ()
+        for token, item in list(self.pending.items()):
+            if item.owner == owner:
+                del self.pending[token]
+        if len(self.pending) + len(options) > MAX_PENDING:
+            return ()
+        group = secrets.token_hex(12)
+        expires = self.clock() + TTL
+        tokens = []
+        for url, candidate in options:
+            token = secrets.token_hex(12)
+            self.pending[token] = Pending(owner, url, candidate, expires, False, group)
+            tokens.append(token)
+        return tuple(tokens)
+
     def consume(self, owner, token, action):
         self.prune()
         item = self.pending.get(token)
@@ -104,6 +125,10 @@ class VideoChoices:
         if action not in allowed:
             return None
         del self.pending[token]
+        if item.group:
+            for sibling, pending in list(self.pending.items()):
+                if pending.owner == owner and pending.group == item.group:
+                    del self.pending[sibling]
         return item
 
 

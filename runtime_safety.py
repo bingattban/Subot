@@ -30,7 +30,8 @@ class SecretFormatter(logging.Formatter):
                     'TMDB_API_KEY', 'TMDB_ACCESS_TOKEN', 'SUBDL_API_KEY',
                     'SUBSOURCE_API_KEY', 'WYZIE_API_KEY', 'OMDB_API_KEY',
                     'OPENSUBTITLES_API_KEY', 'OPENSUBTITLES_USERNAME', 'OPENSUBTITLES_PASSWORD',
-                    'SUBOT_CLOUDFLARE_TOKEN', 'SUBOT_CLOUDFLARE_URL'):
+                    'SUBOT_CLOUDFLARE_TOKEN', 'SUBOT_CLOUDFLARE_URL',
+                    'SUBOT_BROWSER_TOKEN', 'SUBOT_BROWSER_URL', 'SUBOT_BROWSER_MEDIA_MAP'):
             value = os.getenv(key, '').strip()
             if value:
                 message = message.replace(value, '[REDACTED]')
@@ -133,7 +134,7 @@ FINGERPRINT_FILES = (
     "runtime_diagnostics.py", "subtitle_service.py", "subtitle_providers.py",
     "subtitle_download.py", "providers.py", "movie_search_service.py",
     "movie_metadata.py", "movie_telegram.py", "video_duration.py",
-    "long_audio.py", "requirements.txt", "README.md", "cloudflare_core.py", "video_selection.py",
+    "long_audio.py", "requirements.txt", "README.md", "cloudflare_core.py", "video_selection.py", "browser_client.py",
 )
 
 
