@@ -578,12 +578,12 @@ async def video_choice_callback(update, context):
     record = job_registry.add(_resume_owner(target))
     try:
         await _handle_job(target, item.url, None, record, selected=item.candidate,
-                          confirm_long=action == "confirm")
+                          confirm_long=action == "confirm", refresh_only=action == "refresh")
     finally:
         job_registry.remove(record)
 
 
-async def _handle_job(update, url, resume_url, record, selected=None, confirm_long=False):
+async def _handle_job(update, url, resume_url, record, selected=None, confirm_long=False, refresh_only=False):
     processing_msg = await update.message.reply_text(
         "⏳ جاري تجهيز الطلب..."
     )
@@ -640,9 +640,9 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
                     record.note("failed")
                     await _safe_edit(processing_msg, "تعذر إعادة التحقق من الفيديو. أعد إرسال الرابط.")
                     return
-                if confirm_long:
+                if confirm_long or refresh_only:
                     record.note("failed")
-                    await _safe_edit(processing_msg, "تغيرت مدة الفيديو. أعد إرسال الرابط للتحقق مجدداً.")
+                    await _safe_edit(processing_msg, "أصبحت المدة مؤهلة للمعالجة التلقائية. أعد إرسال الرابط لبدء المعالجة.")
                     return
 
             owner = _resume_owner(update)
