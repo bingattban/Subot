@@ -13,6 +13,7 @@ from dataclasses import replace
 import unicodedata
 from urllib.parse import urlencode, urlsplit, parse_qsl
 from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail, podnapisi_tls_context, _podnapisi_dh_error
+from cloudflare_core import RelaySettings, RelayFailure, podnapisi_search
 from collections import Counter
 from threading import Lock
 from time import monotonic
@@ -38,8 +39,36 @@ _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SUBDL_PATH = _PATHS["dl.subdl.com"]
 
 
+class _RecoverableMetadataTransport(ProviderError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
 def request_json(host, path, params, headers):
-    return _request_json(host, path, params, headers)
+    started = monotonic()
+    try:
+        return _request_json(host, path, params, headers)
+    except _RecoverableMetadataTransport as direct_error:
+        if (host, path) != ("www.podnapisi.net", "/subtitles/search/advanced"):
+            raise
+        settings = RelaySettings.from_env()
+        if not settings.usable():
+            raise
+        log = logging.getLogger(__name__)
+        log.info("Podnapisi direct transport failed: %s elapsed=%.2fs",
+                 direct_error.code, monotonic() - started)
+        relay_started = monotonic()
+        try:
+            result = podnapisi_search(settings, params)
+        except RelayFailure as failure:
+            log.warning("Podnapisi relay failed: %s elapsed=%.2fs",
+                        failure.code, monotonic() - relay_started)
+        else:
+            log.info("Podnapisi relay response: elapsed=%.2fs", monotonic() - relay_started)
+            return result
+        # Preserve the original provider failure, not relay credentials or body.
+        raise direct_error from None
 
 
 def _request_json(host, path, params, headers, *, secure_dh_retry=False):
@@ -78,12 +107,20 @@ def _request_json(host, path, params, headers, *, secure_dh_retry=False):
         logging.getLogger(__name__).warning("Subtitle API %s TLS validation or handshake failed", host)
         raise ProviderError("Provider TLS failure") from None
     except socket.gaierror:
+        if not secure_dh_retry:
+            raise _RecoverableMetadataTransport("Provider DNS failure", "dns") from None
         raise ProviderError("Provider DNS failure") from None
     except json.JSONDecodeError:
         raise ProviderError("Provider invalid JSON") from None
     except TimeoutError:
+        if not secure_dh_retry:
+            raise _RecoverableMetadataTransport("Provider timeout", "timeout") from None
         raise ProviderError("Provider timeout") from None
-    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+    except (OSError, http.client.HTTPException):
+        if not secure_dh_retry:
+            raise _RecoverableMetadataTransport("Provider transport or JSON failure", "transport") from None
+        raise ProviderError("Provider transport or JSON failure") from None
+    except (ValueError, RecursionError):
         raise ProviderError("Provider transport or JSON failure") from None
     finally:
         conn.close()
