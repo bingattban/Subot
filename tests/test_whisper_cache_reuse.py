@@ -25,6 +25,7 @@ def real_orchestrator():
          "ChunkFallbackError":ChunkFallbackError,
          "require_video_info":lambda data:data["duration"],"check_audio_duration":Mock(return_value=60),
          "Path":Path,"shutil":Mock(),"logger":Mock(),
+         "time":SimpleNamespace(monotonic=Mock(side_effect=[10.0,12.5])),
          "runtime_events":RuntimeEvents()}
     exec(compile(ast.Module(body=[fn],type_ignores=[]),"<orchestration>","exec"),env)
     return env[fn.name],env
@@ -64,6 +65,10 @@ class WhisperCacheTests(TestCase):
         self.s._read_transcript.assert_not_called()
         self.s._download_video_audio_only.assert_not_called()
         self.s._translate_subtitle_content.assert_not_called()
+        report=self.env["runtime_events"].report()
+        self.assertIn("audio_output_cache",report)
+        self.assertNotIn("audio_decode_pipeline",report)
+        self.env["time"].monotonic.assert_not_called()
 
     def test_gpu_raw_preferred_to_cpu_cache(self):
         self.s._read_transcript.side_effect=lambda key:(RAW,"en") if key=="gpu" else None
@@ -105,6 +110,9 @@ class WhisperCacheTests(TestCase):
         self.s._get_whisper_model.assert_not_called()
         self.s._write_transcript.assert_called_once_with("gpu",RAW,"en",60)
         self.s._store_cached_outputs.assert_called_once_with("output-gpu",OUTPUTS)
+        report=self.env["runtime_events"].report()
+        self.assertIn("audio_decode_pipeline | audio_seconds=60.000 | elapsed=2.50s",report)
+        self.assertEqual(self.env["time"].monotonic.call_count,2)
 
     def test_gpu_failure_cpu_fallback_keeps_cpu_key(self):
         self.s.gpu_audio.transcribe.side_effect=RuntimeError("synthetic")
@@ -122,6 +130,20 @@ class WhisperCacheTests(TestCase):
         self.s._get_whisper_model.assert_not_called()
         self.s._translate_subtitle_content.assert_not_called()
         self.env["shutil"].rmtree.assert_called_once_with(Path("job"),ignore_errors=True)
+        report=self.env["runtime_events"].report()
+        self.assertIn("audio_cpu_cache",report)
+        self.assertNotIn("audio_decode_pipeline",report)
+
+    def test_cpu_raw_appearing_during_gpu_failure_is_not_fresh_decode(self):
+        self.s.gpu_audio.transcribe.side_effect=RuntimeError("synthetic")
+        self.s._read_transcript.side_effect=[None,None,(RAW,"en")]
+        self.assertEqual(self.run_job(),OUTPUTS)
+        self.s._get_whisper_model.assert_not_called()
+        self.s._transcribe_audio.assert_not_called()
+        report=self.env["runtime_events"].report()
+        self.assertIn("audio_cpu_cache",report)
+        self.assertNotIn("audio_decode_pipeline",report)
+        self.s._store_cached_outputs.assert_called_once_with("output-cpu",OUTPUTS)
 
     def test_mixed_decode_preserves_output_without_pure_decoder_cache(self):
         self.s.gpu_audio.transcribe.return_value=(RAW,"en",60,True)
@@ -141,6 +163,7 @@ class WhisperCacheTests(TestCase):
         with self.assertRaises(ChunkFallbackError):
             self.run_job()
         self.assertIn("| video | transcribe | failed",self.env["runtime_events"].report())
+        self.assertNotIn("audio_decode_pipeline",self.env["runtime_events"].report())
         self.s._get_whisper_model.assert_not_called()
         self.s._transcribe_audio.assert_not_called()
         self.s.long_audio.transcribe.assert_not_called()
