@@ -39,3 +39,6 @@ the field acceptance matrix separately. Do not attempt to evade access restricti
 The existing trusted publishing workflow is verify-only on main pushes. An
 explicitly approved workflow_dispatch with apply=true on main is required for
 publication. Keep external features disabled until their separate live tests pass.
+
+### Relay failure diagnosis
+After the next approved bot publication, /testproviders and /report distinguish direct DNS failure, relay HTTP status, and the fixed Worker error category when the response contains a matching bounded JSON error envelope. For example, worker_transport HTTP 502 indicates the Worker reported a transport failure, worker_upstream HTTP 502 an upstream HTTP failure mapped to 502, and worker_response HTTP 502 a response-read or JSON validation failure. These are reported categories, not independently verified upstream causes. Unrecognized responses retain only the HTTP status; no response text, query, or credential is logged. Do not retry blocked or quota-limited requests. No Worker or feature setting changes are needed for this diagnostic update. Do not restart the Space during active corpus indexing.

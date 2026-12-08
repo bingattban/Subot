@@ -66,8 +66,12 @@ def request_json(host, path, params, headers):
         except RelayFailure as failure:
             elapsed = monotonic() - relay_started
             direct_error.relay_detail = failure.detail
+            direct_error.relay_worker_detail = failure.worker_detail
             log.warning("Podnapisi relay failed: %s elapsed=%.2fs", failure.detail, elapsed)
             runtime_events.record("podnapisi", "relay", "failed", detail=failure.detail, elapsed=elapsed)
+            if failure.worker_detail:
+                log.warning("Podnapisi relay reported: %s", failure.worker_detail)
+                runtime_events.record("podnapisi", "relay_worker", "failed", detail=failure.worker_detail)
         else:
             elapsed = monotonic() - relay_started
             log.info("Podnapisi relay response: elapsed=%.2fs", elapsed)

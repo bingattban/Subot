@@ -68,6 +68,60 @@ class CloudflareCoreTests(unittest.TestCase):
         self.assertEqual(RelayFailure("private",403).detail,"invalid_request HTTP 403")
 
     @patch("cloudflare_core.http.client.HTTPSConnection")
+    def test_worker_error_envelope_classifies_without_exposing_body(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 502
+        response.getheader.side_effect = lambda name: {
+            "Content-Type": "application/json", "Cache-Control": "no-store"
+        }.get(name)
+        for body, expected in (
+            (b'{"error":"transport"}', "worker_transport HTTP 502"),
+            (b'{"error":"response"}', "worker_response HTTP 502"),
+            (b'{"error":"upstream"}', "worker_upstream HTTP 502"),
+            (b'{"error":"schema"}', "worker_schema HTTP 502"),
+            (b'{"error":"size"}', "worker_size HTTP 502"),
+            (b'{"error":"private credential"}', None),
+            (b'{"error":"auth"}', None),
+            (b'{"error":"transport","secret":"private"}', None),
+            (b'x' * 1025, None),
+            (b'not json', None),
+        ):
+            response.read.reset_mock()
+            response.read.return_value = body
+            with self.assertRaises(RelayFailure) as ctx:
+                podnapisi_search(RelaySettings.from_env(ENV), PARAMS)
+            self.assertEqual(ctx.exception.detail, "http HTTP 502")
+            self.assertEqual(ctx.exception.worker_detail, expected)
+            self.assertNotIn("private", str(ctx.exception))
+            response.read.assert_called_once_with(1025)
+
+    @patch("cloudflare_core.http.client.HTTPSConnection")
+    def test_untrusted_error_response_keeps_status_and_never_retries(self, connection):
+        conn = connection.return_value
+        response = conn.getresponse.return_value
+        response.status = 502
+        for headers in (
+            {"Content-Type":"text/html","Cache-Control":"no-store"},
+            {"Content-Type":"application/json","Cache-Control":"public"},
+            {"Content-Type":"application/json","Cache-Control":"no-store","Content-Length":"9999"},
+        ):
+            response.getheader.side_effect = headers.get
+            response.read.reset_mock()
+            conn.request.reset_mock()
+            with self.assertRaises(RelayFailure) as ctx:
+                podnapisi_search(RelaySettings.from_env(ENV), PARAMS)
+            self.assertEqual(ctx.exception.detail, "http HTTP 502")
+            self.assertIsNone(ctx.exception.worker_detail)
+            response.read.assert_not_called()
+            conn.request.assert_called_once()
+        response.getheader.side_effect = {"Content-Type":"application/json","Cache-Control":"no-store"}.get
+        response.read.side_effect = TimeoutError("private")
+        with self.assertRaises(RelayFailure) as ctx:
+            podnapisi_search(RelaySettings.from_env(ENV), PARAMS)
+        self.assertEqual(ctx.exception.detail, "http HTTP 502")
+        self.assertIsNone(ctx.exception.worker_detail)
+
+    @patch("cloudflare_core.http.client.HTTPSConnection")
     def test_fixed_authenticated_endpoint_and_bounded_read(self, connection):
         conn = connection.return_value
         response = conn.getresponse.return_value
@@ -200,13 +254,14 @@ class RelayRuntimeDiagnosticTests(unittest.TestCase):
         events = RuntimeEvents()
         with patch.dict("os.environ", ENV, clear=True), \
              patch("subtitle_providers._request_json", side_effect=_RecoverableMetadataTransport("Provider DNS failure","dns")), \
-             patch("subtitle_providers.podnapisi_search", side_effect=RelayFailure("http",502)) as relay, \
+             patch("subtitle_providers.podnapisi_search", side_effect=RelayFailure("http",502,"transport")) as relay, \
              patch("subtitle_providers.runtime_events",events):
             result = ProviderRegistry([PodnapisiProvider(enabled=True)]).search(
                 MovieIdentity("Example",2010,1,"tt1234567"))
         relay.assert_called_once()
-        self.assertEqual(dict(result.details)["podnapisi"],"dns | relay: http HTTP 502")
+        self.assertEqual(dict(result.details)["podnapisi"],"dns | relay: http HTTP 502 | worker_transport HTTP 502")
         self.assertIn("podnapisi | relay | failed | http HTTP 502",events.report())
+        self.assertIn("podnapisi | relay_worker | failed | worker_transport HTTP 502",events.report())
         self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"],events.report())
 
     def test_disabled_and_successful_fallback_report_separately(self):

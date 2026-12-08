@@ -281,6 +281,10 @@ class ProviderRegistry:
             if provider.key == "podnapisi" and isinstance(relay, str) and re.fullmatch(
                     r"(?:disabled|invalid_request|dns|timeout|transport|tls|http|auth|quota|redirect|invalid_json|size)(?: HTTP [1-5][0-9]{2})?", relay):
                 detail += " | relay: " + relay
+                worker = getattr(exc, "relay_worker_detail", None)
+                if isinstance(worker, str) and re.fullmatch(
+                        r"worker_(?:route|method|auth|content_type|request|operation|upstream|timeout|transport|schema|size|response) HTTP [1-5][0-9]{2}", worker):
+                    detail += " | " + worker
             return [], (provider.key, exc.reason), True, detail
         except Exception as exc:
             # A defective adapter must not hide the results of other providers.

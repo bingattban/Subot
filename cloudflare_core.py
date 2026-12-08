@@ -17,18 +17,68 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 _CODES = frozenset(("disabled", "invalid_request", "dns", "timeout", "transport",
                     "tls", "http", "auth", "quota", "redirect", "invalid_json", "size"))
 _RECOVERABLE = frozenset(("dns", "timeout", "transport"))
+# Only the fixed error envelope already emitted by our reviewed Worker.
+_WORKER_ERRORS = {
+    "route": (404,), "method": (405,), "auth": (401,),
+    "content_type": (415,), "request": (400, 413), "operation": (400,),
+    "upstream": (400, 401, 402, 403, 404, 429, 502),
+    "timeout": (504,), "transport": (502,), "schema": (502,),
+    "size": (502,), "response": (502,),
+}
+_MAX_ERROR_BYTES = 1024
 
 
 class RelayFailure(RuntimeError):
     """Fixed code only; never include request data, credentials or raw errors."""
-    def __init__(self, code, http_status=None):
+    def __init__(self, code, http_status=None, worker_error=None):
         self.code = code if isinstance(code, str) and code in _CODES else "invalid_request"
         self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+        self.worker_error = (worker_error if isinstance(worker_error, str)
+                             and self.http_status in _WORKER_ERRORS.get(worker_error, ()) else None)
         super().__init__(self.code)
 
     @property
     def detail(self):
         return f"{self.code} HTTP {self.http_status}" if self.http_status is not None else self.code
+
+
+    @property
+    def worker_detail(self):
+        return (f"worker_{self.worker_error} HTTP {self.http_status}"
+                if self.worker_error is not None else None)
+
+
+def _worker_error(response, status):
+    """Read a tiny fixed JSON error, never redirect or expose a raw body.
+
+    Failure to read this optional envelope must not replace the HTTP status.
+    A matching envelope is a reported category, not proof of upstream identity.
+    """
+    if not any(status in statuses for statuses in _WORKER_ERRORS.values()):
+        return None
+    try:
+        content_type = response.getheader("Content-Type")
+        cache_control = response.getheader("Cache-Control")
+        declared = response.getheader("Content-Length")
+        if (not isinstance(content_type, str)
+                or content_type.split(";")[0].strip().lower() != "application/json"
+                or not isinstance(cache_control, str)
+                or "no-store" not in {part.strip().lower() for part in cache_control.split(",")}):
+            return None
+        if declared is not None and (not isinstance(declared, str)
+                or not re.fullmatch(r"[0-9]{1,4}", declared)
+                or int(declared) > _MAX_ERROR_BYTES):
+            return None
+        raw = response.read(_MAX_ERROR_BYTES + 1)
+        if not isinstance(raw, bytes) or len(raw) > _MAX_ERROR_BYTES:
+            return None
+        value = json.loads(raw)
+        if not isinstance(value, dict) or set(value) != {"error"}:
+            return None
+        code = value["error"]
+        return code if isinstance(code, str) and status in _WORKER_ERRORS.get(code, ()) else None
+    except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
+        return None
 
 
 @dataclass(frozen=True)
@@ -125,12 +175,9 @@ def podnapisi_search(settings, params):
         status = response.status
         if 300 <= status < 400:
             raise RelayFailure("redirect", status)
-        if status in (401, 403):
-            raise RelayFailure("auth", status)
-        if status in (402, 429):
-            raise RelayFailure("quota", status)
         if status != 200:
-            raise RelayFailure("http", status)
+            code = "auth" if status in (401, 403) else "quota" if status in (402, 429) else "http"
+            raise RelayFailure(code, status, _worker_error(response, status))
         data = response.read(settings.max_bytes + 1)
         if len(data) > settings.max_bytes:
             raise RelayFailure("size")

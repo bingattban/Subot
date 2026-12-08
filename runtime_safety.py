@@ -223,7 +223,7 @@ def report_polling_error(update, error, logger):
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi",
                             "tmdb","omdb","video","telegram"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
-                           "translate","delivery","polling","processing","relay"))
+                           "translate","delivery","polling","processing","relay","relay_worker"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked"))
 _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
@@ -236,7 +236,10 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "duration_policy","duration_unknown","duration_over_limit","duration_playlist",
     "duration_live","duration_probe_timeout","duration_probe_failed",
     "duration_size_exceeded","duration_incomplete_file","metadata_unavailable","cpu_fallback",
-    "relay_disabled","relay_invalid","disabled","invalid_request"))
+    "relay_disabled","relay_invalid","disabled","invalid_request",
+    "worker_route","worker_method","worker_auth","worker_content_type","worker_request",
+    "worker_operation","worker_upstream","worker_timeout","worker_transport",
+    "worker_schema","worker_size","worker_response"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
