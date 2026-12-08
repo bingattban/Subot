@@ -8,6 +8,9 @@ import {qualifyPlaywright} from "./playwright-fixture.mjs";
 
 test("real Chromium executes the fixed JS fixture and blocks network", {timeout:60000}, async () => {
   let hits=0, browser, context, routeInstalled=false, blocked=false, contextClosed=false;
+  let phase="launch", probeError;
+  let markAborted;
+  const aborted=new Promise(resolve=>{markAborted=resolve;});
   const server=createServer((_req,res)=>{
     hits++;
     res.writeHead(200,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"});
@@ -18,47 +21,53 @@ test("real Chromium executes the fixed JS fixture and blocks network", {timeout:
   const probe="http://127.0.0.1:"+server.address().port+"/fixture";
   const binding={};
   try {
-    const launch=async (actual,options)=>{
+    const launch=async(actual,options)=>{
       assert.equal(actual,binding);
       assert.deepEqual(options.guardrails,{allowedDomains:["example.com"]});
-      // Local Chromium does not implement Cloudflare's guardrails. Exercise
-      // the actual common Playwright context/page APIs, not a fake DOM.
+      // Local Chromium does not implement Cloudflare's guardrails.
       browser=await chromium.launch({headless:true,timeout:20000});
+      phase="context";
       return {
         async newContext(options) {
           context=await browser.newContext(options);
           context.on("close",()=>{contextClosed=true;});
+          phase="route";
           return {
             async route(pattern,handler) {
               await context.route(pattern,async route=>{
-                if(route.request().url()===probe) blocked=true;
+                const isProbe=route.request().url()===probe;
                 await handler(route);
+                if(isProbe) {blocked=true;markAborted();}
               });
               routeInstalled=true;
             },
             async newPage(){
-              assert.equal(routeInstalled,true);
-              const page=await context.newPage();
-              return {
-                async setContent(html,options){
-                  await page.setContent(html,options);
-                  // A real navigation toward a controlled loopback server
-                  // must fail at interception before the server sees a request.
-                  const failed=page.waitForEvent("requestfailed",{
-                    predicate:req=>req.url()===probe,timeout:5000
-                  });
-                  const navigation=page.goto(probe,{timeout:5000}).then(()=>false,()=>true);
-                  const [request,rejected]=await Promise.all([failed,navigation]);
-                  assert.equal(request.url(),probe);
-                  assert.equal(rejected,true);
-                  assert.equal(blocked,true);
-                  assert.equal(hits,0);
-                  // Restore the generated page after the aborted navigation.
-                  await page.setContent(html,options);
-                },
-                locator:selector=>page.locator(selector),
-                title:()=>page.title(),
-              };
+              phase="network probe";
+              let probePage;
+              try {
+                assert.equal(routeInstalled,true);
+                probePage=await context.newPage();
+                // A navigation error alone is not proof of interception.
+                await assert.rejects(probePage.goto(probe,{timeout:5000}),
+                  /net::ERR_FAILED|net::ERR_ABORTED|net::ERR_BLOCKED_BY_CLIENT/);
+                let timer;
+                try {
+                  await Promise.race([aborted,new Promise((_,reject)=>{
+                    timer=setTimeout(()=>reject(Error("Probe route was not aborted")),5000);
+                  })]);
+                } finally {clearTimeout(timer);}
+                assert.equal(blocked,true);
+                assert.equal(hits,0);
+              } catch(error) {
+                probeError=error;
+                throw error;
+              } finally {
+                if(probePage) await probePage.close();
+              }
+              // An aborted navigation can leave Chromium on an error page.
+              // Run the DOM fixture on a fresh page in the same routed context.
+              phase="fresh DOM fixture";
+              return context.newPage();
             },
             close:()=>context.close(),
           };
@@ -66,7 +75,9 @@ test("real Chromium executes the fixed JS fixture and blocks network", {timeout:
         close:()=>browser.close(),
       };
     };
-    assert.equal(await qualifyPlaywright(launch,binding),true);
+    const qualified=await qualifyPlaywright(launch,binding);
+    if(probeError) throw probeError;
+    assert.equal(qualified,true,"Qualification failed at: "+phase);
     assert.equal(blocked,true);
     assert.equal(hits,0);
     assert.equal(contextClosed,true);
