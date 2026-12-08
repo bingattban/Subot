@@ -1888,9 +1888,11 @@ class SubtitleService:
                     message="تم استخدام نتيجة الذكاء الاصطناعي من الكاش",
                     engines=("نتيجة محفوظة",),
                 )
+                runtime_events.record("video", "job_timing", "ok", detail="audio_output_cache")
                 return cached
 
             if raw_hit:
+                runtime_events.record("video", "job_timing", "ok", detail="audio_transcript_cache")
                 srt_content, language = raw_hit
                 self._emit_progress(progress_callback, "transcribe", 100,
                                     message="تم استرجاع التفريغ الصوتي السابق؛ لا حاجة لإعادة التحميل", engines=("تفريغ محفوظ",))
@@ -1901,7 +1903,9 @@ class SubtitleService:
                     raise RuntimeError("فشل تحميل الصوت للتفريغ")
                 self._emit_progress(progress_callback, "download", 100, message="تم تحميل وتجهيز الصوت")
                 actual_duration = check_audio_duration(audio_path)
+                decode_started = time.monotonic()
                 gpu_done = False
+                cpu_cache_hit = False
                 if use_gpu:
                     try:
                         self._emit_progress(progress_callback, "transcribe", 0,
@@ -1935,9 +1939,12 @@ class SubtitleService:
                         if cpu_outputs:
                             self._emit_progress(progress_callback, "cache", 100,
                                 message="تم استرجاع نتيجة CPU السابقة", engines=("نتيجة محفوظة",))
+                            runtime_events.record("video", "job_timing", "ok", detail="audio_cpu_cache")
                             return cpu_outputs
                         cpu_hit = self._read_transcript(cpu_key)
                         if cpu_hit:
+                            cpu_cache_hit = True
+                            runtime_events.record("video", "job_timing", "ok", detail="audio_cpu_cache")
                             srt_content, language = cpu_hit
                             measured = actual_duration
                             gpu_done = True
@@ -1974,6 +1981,9 @@ class SubtitleService:
                         # Do not cache a standard decode as a chunked decode if metadata disagrees.
                         if self.long_audio_enabled and duration >= 1800:
                             whisper_fallback = True
+                if not cpu_cache_hit:
+                    runtime_events.record("video", "transcribe", "ok", detail="audio_decode_pipeline",
+                                          elapsed=time.monotonic()-decode_started, audio_seconds=actual_duration)
                 if not whisper_fallback:
                     self._write_transcript(transcript_key, srt_content, language, measured)
 
@@ -2181,6 +2191,8 @@ class SubtitleService:
                 size = files[0].stat().st_size
                 logger.info("Audio download complete: bytes=%d elapsed=%.3fs bytes_per_second=%.0f",
                             size, elapsed, size / elapsed)
+                runtime_events.record("video", "download", "ok", detail="audio_transfer",
+                                      elapsed=elapsed, byte_count=size)
                 return str(files[0])
 
             shutil.rmtree(
