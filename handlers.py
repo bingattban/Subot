@@ -355,6 +355,38 @@ async def diagnostics_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text(render_diagnostics(subtitle_service, checks))
 
 
+relay_check_lock = asyncio.Lock()
+
+
+async def test_relay_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manual private-owner preflight; no upstream requests or activation."""
+    if not update.message or callback_owner(update) is None:
+        return
+    if relay_check_lock.locked():
+        await update.message.reply_text("فحص Cloudflare قيد التنفيذ بالفعل.")
+        return
+    async with relay_check_lock:
+        from tools.relay_preflight import load_settings, checks
+        try:
+            results = await _run_service(lambda: checks(load_settings()))
+        except Exception:
+            await update.message.reply_text("تعذر إجراء فحص Cloudflare.")
+            return
+        labels = {
+            "configuration": "إعدادات الربط المحلية",
+            "wrong_route_rejected": "رفض المسار غير الصحيح",
+            "wrong_method_rejected": "رفض الطريقة غير الصحيحة",
+            "missing_auth_rejected": "رفض الطلب دون مفتاح",
+            "authenticated_invalid_operation_rejected": "المصادقة بالمفتاح المشترك",
+        }
+        lines = ["فحص ربط Cloudflare من بيئة البوت:"]
+        for key,label in labels.items():
+            lines.append(label + ": " + ("ناجح" if results.get(key) is True
+                         else "فشل أو لم يُختبر" if key in results else "لم يُختبر"))
+        lines.append("لم يُختبر المزود الخارجي، ولم تتغير إعدادات التفعيل.")
+        await update.message.reply_text("\n".join(lines))
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await start_command(update, context)
 

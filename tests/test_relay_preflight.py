@@ -58,6 +58,24 @@ class RelayPreflightTests(unittest.TestCase):
         self.assertFalse(probe.rejected(settings,"POST","/v1/relay",401,"auth"))
         self.assertTrue(probe.rejected(settings,"POST","/v1/relay",401,"auth"))
 
+    @patch("tools.relay_preflight.http.client.HTTPSConnection")
+    def test_bad_public_probe_never_sends_token(self,connection):
+        conn=connection.return_value
+        conn.getresponse.side_effect=[response(404,"wrong"),response(405,"method"),
+                                      response(401,"auth")]
+        results=probe.checks(probe.load_settings(ENV))
+        self.assertFalse(results["authenticated_invalid_operation_rejected"])
+        self.assertEqual(conn.request.call_count,3)
+        self.assertTrue(all("Authorization" not in call.kwargs["headers"]
+                            for call in conn.request.call_args_list))
+
+    def test_managed_and_fingerprint(self):
+        from runtime_safety import FINGERPRINT_FILES
+        from tools.publish_space import MANAGED, PRIVATE
+        self.assertEqual(MANAGED.count("tools/relay_preflight.py"),1)
+        self.assertEqual(FINGERPRINT_FILES.count("tools/relay_preflight.py"),1)
+        self.assertFalse(set(MANAGED)&set(PRIVATE))
+
     @patch("tools.relay_preflight.podnapisi_search")
     @patch("tools.relay_preflight.checks",return_value={"configuration":True,"auth":True})
     @patch("tools.relay_preflight.load_settings")
@@ -84,3 +102,35 @@ class RelayPreflightTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+class RelayTelegramTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_handler_checks_without_disclosing_values(self):
+        import ast
+        import asyncio
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        tree=ast.parse((Path(__file__).resolve().parents[1]/"handlers.py").read_text())
+        method=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef)
+                    and n.name=="test_relay_command")
+        async def run(func):
+            return func()
+        env=dict(Update=object,ContextTypes=SimpleNamespace(DEFAULT_TYPE=object),
+                 callback_owner=lambda update: (1,2),relay_check_lock=asyncio.Lock(),
+                 _run_service=run)
+        exec(compile(ast.Module(body=[method],type_ignores=[]),"<relay-handler>","exec"),env)
+        message=SimpleNamespace(reply_text=AsyncMock())
+        with patch.object(probe,"load_settings",return_value=probe.load_settings(ENV)), \
+             patch.object(probe,"checks",return_value={"configuration":True,
+                 "authenticated_invalid_operation_rejected":True}) as checks:
+            await env[method.name](SimpleNamespace(message=message),None)
+        checks.assert_called_once()
+        text=message.reply_text.await_args.args[0]
+        self.assertIn("المصادقة بالمفتاح المشترك: ناجح",text)
+        self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"],text)
+        self.assertNotIn(ENV["SUBOT_CLOUDFLARE_URL"],text)
+        message.reply_text.reset_mock()
+        env["callback_owner"]=lambda update: None
+        await env[method.name](SimpleNamespace(message=message),None)
+        message.reply_text.assert_not_called()

@@ -1,6 +1,6 @@
 # Smart Worker Relay — Phase 62
 
-Status (2026-12-08): the reviewed metadata Worker has been created in the approved Cloudflare account. Last verified: workers.dev disabled, preview URLs disabled, no secret bindings. No live upstream test or bot activation yet. Do not activate until provider authorization and account limits have been reviewed.
+Status (2026-12-08): the reviewed metadata Worker has been created in the approved Cloudflare account. Last verified: workers.dev enabled, preview URLs disabled, token stored as secret_text (converted from a plaintext binding without returning its value). No live upstream test or bot activation yet. Do not activate until provider authorization and account limits have been reviewed.
 
 - Direct Podnapisi metadata search is primary. Only DNS, timeout and transport failures trigger at most one fallback when explicitly configured. HTTP responses, TLS failures (including the existing safe DH retry), invalid JSON and invalid endpoints never trigger relay. Other providers and file downloads remain direct. No bypass of authentication, rate limits, geographical or source restrictions.
 - The Worker supports only POST /v1/relay with a bearer secret and fixed operation podnapisi_search. It issues a GET to the fixed Podnapisi search endpoint. There are no user-controlled URLs, cookies or credential forwarding, redirects, cache, storage, or application logs. Request 4 KiB, response 2 MiB, deadline 8s. The caller's JSON response still goes through existing identity, language and pagination validation.
@@ -26,8 +26,8 @@ endpoint and token already securely injected as environment variables. The
 four default HTTPS requests must prove rejection of wrong route, wrong method,
 missing authentication and an authenticated but invalid operation. They cannot
 reach the fixed upstream on the reviewed Worker. The tool prints fixed PASS/FAIL
-labels only. It never changes application configuration. It is a manual operator
-tool, not run against a real service by CI or deployed with the Space.
+labels only. It never changes application configuration. It is a manual operator tool, not run against a real service by CI.
+After approved Space publication the private owner can run /testrelay to execute the same no-upstream preflight using the actual Space environment.
 
 After review of provider authorization, optionally run
 python tools/relay_preflight.py --upstream --title "permitted test title" --year 2000
