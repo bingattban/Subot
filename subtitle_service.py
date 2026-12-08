@@ -29,7 +29,7 @@ from nllb_engine import NllbEngine, LANGS
 from nllb_setup import NllbSetup, default_nllb_path
 from itertools import islice
 from video_duration import (VideoDurationError, require_video_info, require_duration, check_audio_duration,
-                            direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES)
+                            direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES, missing_duration)
 from video_selection import candidate_from_info
 from browser_client import BrowserSettings, resolve_candidates
 from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format
@@ -795,17 +795,15 @@ class SubtitleService:
         if expected_identity is not None:
             self._check_selected_identity(info, url, expected_identity)
         try:
-            require_video_info(info)
+            seconds = require_video_info(info)
+            info = dict(info, duration=seconds)
         except VideoDurationError as error:
             if error.reason in ("duration_unknown", "duration_over_limit"):
                 error.video_candidate = candidate_from_info(info, url)
             # Missing duration for a finite direct file: verify locally before ASR.
             # Never bypass known over-limit durations or live/playlist checks.
-            missing = info.get("duration") is None or (
-                type(info.get("duration")) in (int, float) and info["duration"] == 0)
-            if (not job or not missing or info.get("_type", "video") != "video"
-                    or info.get("entries") is not None or info.get("is_live")
-                    or info.get("live_status") in ("is_live", "is_upcoming", "post_live")):
+            if (error.reason != "duration_unknown" or not job
+                    or not missing_duration(info.get("duration"))):
                 raise
             local = self._probe_finite_direct_media(url, info)
             if local is None:
@@ -913,7 +911,7 @@ class SubtitleService:
             else:
                 info = self._get_full_video_info(normalized, expected_identity=expected_identity)
             runtime_events.record("video", "metadata", "ok")
-            return {"title": info.get("title") or "فيديو بدون عنوان", "duration": info.get("duration") or 0}
+            return {"title": info.get("title") or "فيديو بدون عنوان", "duration": require_duration(info.get("duration"))}
         except NoVideoMetadata:
             # An explicit empty metadata result is the sole fallback trigger.
             # HTTP/auth/TLS/DRM errors and ambiguous extractor exceptions never
