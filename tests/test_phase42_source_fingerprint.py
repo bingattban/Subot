@@ -8,7 +8,9 @@ from runtime_safety import FINGERPRINT_FILES, compute_source_fingerprint, source
 class SourceFingerprintTests(TestCase):
     def fixture(self, root):
         for name in FINGERPRINT_FILES:
-            (root/name).write_bytes(name.encode("ascii"))
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode("ascii"))
 
     def test_deterministic_and_private_data_ignored(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -29,6 +31,19 @@ class SourceFingerprintTests(TestCase):
             (root/"app.py").unlink()
             self.assertIsNone(compute_source_fingerprint(root))
             (root/"app.py").symlink_to(root/"handlers.py")
+            self.assertIsNone(compute_source_fingerprint(root))
+
+    def test_nested_managed_path_participates_in_fingerprint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.fixture(root)
+            nested = root / "tools/relay_preflight.py"
+            self.assertTrue(nested.is_file())
+            first = compute_source_fingerprint(root)
+            self.assertRegex(first, r"^[a-f0-9]{64}$")
+            nested.write_bytes(b"changed nested source")
+            self.assertNotEqual(first, compute_source_fingerprint(root))
+            nested.unlink()
             self.assertIsNone(compute_source_fingerprint(root))
 
     def test_report_contains_only_digest_and_cache_is_stable(self):
