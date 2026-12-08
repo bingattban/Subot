@@ -810,6 +810,7 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
                 record.note("send", engines=("كاش الملفات",))
                 await _send_saved_outputs(update, resume_key, snapshot)
                 record.note("done")
+                runtime_events.record("video", "job_timing", "ok", detail="resumed_delivery", elapsed=record.elapsed())
                 await _safe_edit(processing_msg, "✅ تم استكمال إرسال الترجمة!\nالوقت المنقضي: " + duration(record.elapsed()))
                 return
 
@@ -854,6 +855,7 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
                     record.note("send", engines=("كاش الملفات",))
                     await _send_saved_outputs(update, resume_key, snapshot)
                     record.note("done")
+                    runtime_events.record("video", "job_timing", "ok", detail="resumed_delivery", elapsed=record.elapsed())
                     await _safe_edit(processing_msg, "✅ تم استكمال إرسال الترجمة!")
                     return
 
@@ -922,6 +924,7 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
                     record.note("send", engines=("ترجمة عربية جاهزة",))
                     await _send_outputs(update, output_files, safe_filename, "الترجمة العربية المستخرجة", resume_key)
                     record.note("done")
+                    runtime_events.record("video", "job_timing", "ok", detail="ready_arabic", elapsed=record.elapsed())
                     await _safe_edit(status_msg, "✅ تم إرسال الترجمة بنجاح!\n" + record.render())
                     return
 
@@ -971,6 +974,7 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
                     record.note("send")
                     await _send_outputs(update, output_files, safe_filename, "الترجمة العربية المترجمة برمجياً", resume_key)
                     record.note("done")
+                    runtime_events.record("video", "job_timing", "ok", detail="foreign_caption", elapsed=record.elapsed())
                     await _safe_edit(status_msg, "✅ تم إرسال الترجمات المترجمة بنجاح!\n" + record.render())
                     return
 
@@ -1011,6 +1015,7 @@ async def _handle_job(update, url, resume_url, record, selected=None, confirm_lo
             )
 
             record.note("done")
+            runtime_events.record("video", "job_timing", "ok", detail="audio_pipeline", elapsed=record.elapsed())
             await _safe_edit(status_msg,
                 "✅ تم إرسال الترجمات الصوتية بنجاح!\n" + record.render()
             )
