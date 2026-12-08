@@ -291,9 +291,37 @@ def _subdl_default_episode_fields(row):
 
 _SUBDL_EPISODE_MARKER = re.compile(r"(?i)(?:\bs\d{1,3}[ ._-]*e\d{1,4}\b|\b\d{1,3}x\d{1,4}\b|\b(?:episode|season|ep)[ ._-]*\d+|\bseason[ ._-]*pack\b)")
 
+def _explicit_episode_release(value):
+    """Only reject extra episodic evidence when the filename is release-like.
+
+    GuessIt is supplementary; it cannot override verified movie identity,
+    infer an IMDb ID, or make an ordinary title into an episode by itself.
+    """
+    if not isinstance(value, str):
+        return False
+    if _SUBDL_EPISODE_MARKER.search(value):
+        return True
+    if not 1 <= len(value) <= 300:
+        return False
+    # Explicit season/episode token, including underscore-separated releases.
+    # Avoid interpreting standalone numbers in movie titles as episode numbers.
+    if not re.search(r"(?i)(?:^|[ ._-])(?:s\d{1,3}(?:e\d{1,4})?|e\d{1,4})(?:$|[ ._-])", value):
+        return False
+    if not re.search(r"(?i)(?:\.(?:srt|vtt|ass|ssa|mkv|mp4)$|(?:^|[ ._-])(?:720p|1080p|2160p|webrip|web-dl|bluray)(?:$|[ ._-]))", value):
+        return False
+    try:
+        from guessit import guessit
+        parsed = guessit(value)
+        return parsed.get("type") == "episode" and any(
+            parsed.get(key) is not None for key in ("season", "episode"))
+    except Exception:
+        # No new rejection on parser failure; retain the original guard.
+        return False
+
+
 def _subdl_episode_name(row):
-    return any(_SUBDL_EPISODE_MARKER.search(v) for v in
-               (row.get("name"),row.get("release_name")) if isinstance(v,str))
+    return any(_explicit_episode_release(v) for v in
+               (row.get("name"),row.get("release_name")))
 
 
 class SubdlProvider(_MetadataProvider):
