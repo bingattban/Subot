@@ -6,6 +6,7 @@ Adaptive streams, DRM, unknown sizes and multi-file downloads are rejected.
 """
 from dataclasses import dataclass, field
 import math
+import json
 from pathlib import Path
 import re
 import shutil
@@ -23,6 +24,9 @@ DEMUXERS = {"m4a":"mov","mp4":"mov","mov":"mov","mp3":"mp3","webm":"matroska",
             "mkv":"matroska","opus":"ogg","ogg":"ogg","wav":"wav","flac":"flac"}
 FORMAT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 NORMALIZE_TIMEOUT = 7200
+TRACK_PROBE_TIMEOUT = 30
+_TRACK_NOTE = re.compile(r"commentary|descriptive|dubbed|alternate|audio description", re.I)
+_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 
 
 @dataclass(frozen=True)
@@ -40,12 +44,43 @@ def _error(message, reason="duration_policy"):
     return VideoDurationError(message, reason=reason)
 
 
+def _verify_audio_inventory(formats):
+    """Inspect audio evidence before excluding unsupported/oversized formats."""
+    languages = []
+    for f in formats:
+        if not isinstance(f, dict):
+            raise _error("بيانات الصيغ غير مكتملة.")
+        if f.get("acodec") == "none":
+            continue
+        codec = f.get("acodec")
+        note = f.get("format_note")
+        if (not isinstance(codec, str) or codec in ("", "unknown")
+                or f.get("audio_track") not in (None, "")
+                or f.get("language_preference") not in (None, 0)
+                or (note is not None and (not isinstance(note, str) or _TRACK_NOTE.search(note)))):
+            raise _error("توجد مسارات صوتية غير محسومة؛ يلزم مصدر محدد.")
+        language = f.get("language")
+        if language is None or language == "":
+            languages.append(None)
+        elif (isinstance(language, str) and _LANGUAGE.fullmatch(language)
+              and language.lower() not in ("und", "mul", "zxx")):
+            languages.append(language.lower())
+        else:
+            raise _error("تعذر إثبات لغة المسار الصوتي.")
+    # A lone audio-bearing format can have no language label, but an
+    # unlabelled alternative among multiple formats cannot be disambiguated.
+    if not languages or (len(languages) > 1 and
+                         (None in languages or len(set(languages)) != 1)):
+        raise _error("توجد مسارات صوتية غير محسومة؛ يلزم مصدر محدد.")
+
+
 def choose_acquisition(info, url, identity, confirmed_seconds, *, confirmed=False):
     if confirmed is not True:
         raise _error("يلزم تأكيد صريح لمعالجة الفيديو الطويل.")
     candidate = candidate_from_info(info, url)
     if (candidate is None or candidate.identity != identity or not candidate.long
-            or type(confirmed_seconds) not in (int,float) or not math.isfinite(confirmed_seconds)
+            or type(confirmed_seconds) not in (int,float) or not 0 < confirmed_seconds <= MAX_TOTAL_SECONDS
+            or not math.isfinite(confirmed_seconds)
             or candidate.seconds != confirmed_seconds or candidate.seconds > MAX_TOTAL_SECONDS):
         raise _error("تغيرت هوية الفيديو أو مدته أو تجاوزت حد الموارد.")
     if not public_url_syntax(url) or info.get("has_drm"):
@@ -53,6 +88,7 @@ def choose_acquisition(info, url, identity, confirmed_seconds, *, confirmed=Fals
     formats = info.get("formats")
     if not isinstance(formats, list) or not 1 <= len(formats) <= 512:
         raise _error("تعذر إثبات صيغة صوتية مكتملة.")
+    _verify_audio_inventory(formats)
     choices = []
     counts = {}
     for f in formats:
@@ -82,19 +118,12 @@ def choose_acquisition(info, url, identity, confirmed_seconds, *, confirmed=Fals
             continue
         abr = f.get("abr")
         # Audio-only first, avoid an aggressively low-quality audio track.
-        if only and (type(abr) not in (int,float) or not math.isfinite(abr) or abr < 64):
+        if only and (type(abr) not in (int,float) or not 64 <= abr <= 10**6 or not math.isfinite(abr)):
             continue
         choices.append((Acquisition(identity,candidate.seconds,fid,size,ext,media,only),f))
     choices = [(c,f) for c,f in choices if counts[c.format_id] == 1]
     if not choices:
         raise _error("لا توجد صيغة مباشرة ذات حجم دقيق ومسموح بها.")
-    # Refuse ambiguity about audio language or alternate tracks; do not
-    # switch the source language merely to obtain a smaller file.
-    languages = {f.get("language") for _,f in choices if isinstance(f.get("language"),str)}
-    if (len(languages)>1 or (languages and any(not isinstance(f.get("language"),str)
-            or f["language"] not in languages for _,f in choices))
-            or any(f.get("format_note") and not isinstance(f.get("format_note"),str) for _,f in choices)):
-        raise _error("توجد مسارات صوتية غير محسومة؛ يلزم مصدر محدد.")
     return min((c for c,_ in choices),key=lambda c:(not c.audio_only,c.size,c.format_id))
 
 
@@ -119,6 +148,24 @@ def verify_download(folder, plan):
     return target
 
 
+def _verify_single_audio_stream(source, extension):
+    """Refuse a container with multiple audio streams before selecting 0:a:0."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                            "-f", DEMUXERS[extension], "-select_streams", "a",
+                            "-show_entries", "stream=index", "-of", "json", str(source)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=TRACK_PROBE_TIMEOUT)
+    if len(probe.stdout) > 65536:
+        raise ValueError("Unexpected audio inventory size")
+    data = json.loads(probe.stdout)
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if (not isinstance(streams, list) or len(streams) != 1
+            or not isinstance(streams[0], dict)
+            or type(streams[0].get("index")) is not int
+            or streams[0]["index"] < 0):
+        raise ValueError("Expected exactly one audio stream")
+
+
 def normalize_complete_audio(source, target, plan):
     """Decode all samples locally, never truncate to an accepted duration."""
     source,target = Path(source),Path(target)
@@ -130,6 +177,7 @@ def normalize_complete_audio(source, target, plan):
     # any output reaching the bound or with mismatched samples is rejected.
     limit = math.ceil((plan.duration+3)*RATE)*2+65536
     try:
+        _verify_single_audio_stream(source, plan.extension)
         subprocess.run(["ffmpeg","-nostdin","-v","error","-xerror",
             "-protocol_whitelist","file","-f",DEMUXERS[plan.extension],"-i",str(source),"-map","0:a:0",
             "-vn","-sn","-dn",
@@ -147,6 +195,6 @@ def normalize_complete_audio(source, target, plan):
                 or abs(seconds-plan.duration)>2):
             raise ValueError("Audio duration mismatch")
         return target
-    except (OSError,ValueError,EOFError,wave.Error,subprocess.SubprocessError):
+    except (OSError,ValueError,TypeError,KeyError,RecursionError,EOFError,wave.Error,subprocess.SubprocessError):
         target.unlink(missing_ok=True)
         raise _error("تعذر تجهيز الصوت الطويل كاملاً أو مطابقة مدته.", "duration_probe_failed") from None
