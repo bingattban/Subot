@@ -1,0 +1,13 @@
+# Build-only qualification, never deploy.
+name = "subot-playwright-qualification"
+main = "playwright-check.mjs"
+compatibility_date = "2026-12-07"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[browser]
+binding = "BROWSER"
+
+[observability]
+enabled = false
