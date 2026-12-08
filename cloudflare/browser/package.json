@@ -2,6 +2,14 @@
   "name": "subot-browser-resolver",
   "private": true,
   "type": "module",
-  "scripts": {"test": "node --test resolver.test.mjs"},
-  "dependencies": {"@cloudflare/puppeteer": "2.0.0"}
+  "scripts": {
+    "test": "node --test resolver.test.mjs",
+    "check:bundle": "wrangler deploy --dry-run --outdir .wrangler-check"
+  },
+  "dependencies": {
+    "@cloudflare/puppeteer": "2.0.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.124.0"
+  }
 }
