@@ -60,6 +60,13 @@ class CloudflareCoreTests(unittest.TestCase):
                          Mock(side_effect=RelayFailure("auth")))
         self.assertEqual(ctx.exception.code, "dns")
 
+    def test_safe_http_status_diagnostic(self):
+        self.assertEqual(RelayFailure("http",502).detail,"http HTTP 502")
+        self.assertEqual(str(RelayFailure("http",502)),"http")
+        for value in (True,600,99,"private",None):
+            self.assertEqual(RelayFailure("http",value).detail,"http")
+        self.assertEqual(RelayFailure("private",403).detail,"invalid_request HTTP 403")
+
     @patch("cloudflare_core.http.client.HTTPSConnection")
     def test_fixed_authenticated_endpoint_and_bounded_read(self, connection):
         conn = connection.return_value
@@ -98,6 +105,8 @@ class CloudflareCoreTests(unittest.TestCase):
             with self.assertRaises(RelayFailure) as ctx:
                 podnapisi_search(settings, PARAMS)
             self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(ctx.exception.http_status, status)
+            self.assertEqual(ctx.exception.detail, f"{code} HTTP {status}")
         response.read.assert_not_called()
         response.status = 200
         for data, code in ((b"x" * (settings.max_bytes + 1), "size"),
@@ -181,6 +190,40 @@ class CloudflarePrivacyIntegrationTests(unittest.TestCase):
         self.assertEqual(len(MANAGED), len(set(MANAGED)))
         self.assertFalse(set(PRIVATE) & set(MANAGED))
         self.assertFalse(set(PRIVATE) & set(FINGERPRINT_FILES))
+
+
+class RelayRuntimeDiagnosticTests(unittest.TestCase):
+    def test_failed_relay_retains_dns_and_reports_safe_status(self):
+        from subtitle_providers import PodnapisiProvider, _RecoverableMetadataTransport
+        from providers import ProviderRegistry, MovieIdentity
+        from runtime_safety import RuntimeEvents
+        events = RuntimeEvents()
+        with patch.dict("os.environ", ENV, clear=True), \
+             patch("subtitle_providers._request_json", side_effect=_RecoverableMetadataTransport("Provider DNS failure","dns")), \
+             patch("subtitle_providers.podnapisi_search", side_effect=RelayFailure("http",502)) as relay, \
+             patch("subtitle_providers.runtime_events",events):
+            result = ProviderRegistry([PodnapisiProvider(enabled=True)]).search(
+                MovieIdentity("Example",2010,1,"tt1234567"))
+        relay.assert_called_once()
+        self.assertEqual(dict(result.details)["podnapisi"],"dns | relay: http HTTP 502")
+        self.assertIn("podnapisi | relay | failed | http HTTP 502",events.report())
+        self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"],events.report())
+
+    def test_disabled_and_successful_fallback_report_separately(self):
+        from subtitle_providers import request_json, _RecoverableMetadataTransport
+        from runtime_safety import RuntimeEvents
+        events = RuntimeEvents()
+        with patch("subtitle_providers._request_json",side_effect=_RecoverableMetadataTransport("Provider DNS failure","dns")), \
+             patch("subtitle_providers.podnapisi_search",return_value={"data":[]}) as relay, \
+             patch("subtitle_providers.runtime_events",events):
+            with patch.dict("os.environ",{},clear=True):
+                with self.assertRaises(_RecoverableMetadataTransport):
+                    request_json("www.podnapisi.net","/subtitles/search/advanced",PARAMS,{})
+                relay.assert_not_called()
+            with patch.dict("os.environ",ENV,clear=True):
+                self.assertEqual(request_json("www.podnapisi.net","/subtitles/search/advanced",PARAMS,{}),{"data":[]})
+        self.assertIn("podnapisi | relay | blocked | relay_disabled",events.report())
+        self.assertIn("podnapisi | relay | ok",events.report())
 
 
 if __name__ == "__main__":

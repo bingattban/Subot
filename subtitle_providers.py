@@ -14,6 +14,7 @@ import unicodedata
 from urllib.parse import urlencode, urlsplit, parse_qsl
 from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail, podnapisi_tls_context, _podnapisi_dh_error
 from cloudflare_core import RelaySettings, RelayFailure, podnapisi_search
+from runtime_safety import runtime_events
 from collections import Counter
 from threading import Lock
 from time import monotonic
@@ -54,6 +55,7 @@ def request_json(host, path, params, headers):
             raise
         settings = RelaySettings.from_env()
         if not settings.usable():
+            runtime_events.record("podnapisi", "relay", "blocked", detail="relay_disabled" if settings.state == "disabled" else "relay_invalid")
             raise
         log = logging.getLogger(__name__)
         log.info("Podnapisi direct transport failed: %s elapsed=%.2fs",
@@ -62,10 +64,14 @@ def request_json(host, path, params, headers):
         try:
             result = podnapisi_search(settings, params)
         except RelayFailure as failure:
-            log.warning("Podnapisi relay failed: %s elapsed=%.2fs",
-                        failure.code, monotonic() - relay_started)
+            elapsed = monotonic() - relay_started
+            direct_error.relay_detail = failure.detail
+            log.warning("Podnapisi relay failed: %s elapsed=%.2fs", failure.detail, elapsed)
+            runtime_events.record("podnapisi", "relay", "failed", detail=failure.detail, elapsed=elapsed)
         else:
-            log.info("Podnapisi relay response: elapsed=%.2fs", monotonic() - relay_started)
+            elapsed = monotonic() - relay_started
+            log.info("Podnapisi relay response: elapsed=%.2fs", elapsed)
+            runtime_events.record("podnapisi", "relay", "ok", elapsed=elapsed)
             return result
         # Preserve the original provider failure, not relay credentials or body.
         raise direct_error from None
