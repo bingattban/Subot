@@ -1,0 +1,6 @@
+# Qualification environment only; not installed on Hugging Face.
+subliminal==2.8.0
+babelfish==0.6.1
+guessit==4.5.2
+pysubs2==1.8.1
+opensubtitlescom==0.1.5

@@ -23,3 +23,5 @@ spaces
 
 # ISO language metadata for ready-made subtitle search.
 pycountry==24.6.1
+# Strict WebVTT conversion for ready-made subtitles; Python 3.10/3.11.
+pysubs2==1.8.1
