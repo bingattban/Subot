@@ -192,5 +192,7 @@ def render_diagnostics(service, checks):
     lines.append('Browser Run: ' + {'disabled': 'غير مفعّل', 'invalid': 'إعداد غير صالح',
                                     'configured': 'مهيأ محلياً؛ الاتصال غير مختبر'}[browser.state])
     lines.append('Smart Audio: ' + ('مفعّل اختيارياً' if smart_audio_enabled() else 'المسار الأصلي'))
+    from long_video_delivery import enabled as long_video_enabled
+    lines.append('الفيديو الطويل: ' + ('مفعّل اختيارياً؛ يلزم تحقق المصدر والموارد' if long_video_enabled() else 'غير مفعّل؛ الحد التلقائي خمس ساعات'))
     lines.append('هذا فحص محلي؛ لا يشغّل النماذج. إحصاءات ASR من التشغيل السابق وليست اختبار سرعة أو دقة مقارناً.')
     return '\n'.join(lines)
