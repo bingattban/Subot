@@ -17,7 +17,8 @@ import wave
 from pathlib import Path
 from threading import RLock
 from video_duration import require_duration, VideoDurationError, MAX_VIDEO_SECONDS
-from zero_gpu import GPUCooldownActive
+from zero_gpu import GPUCooldownActive, ZeroGPUClient
+from asr_metrics import asr_metrics
 
 log = logging.getLogger(__name__)
 SCHEMA = 1
@@ -347,6 +348,7 @@ class LongAudio:
                 return self._transcribe(model,source,duration,profile,options,normalize_language,
                                         timestamp,progress,**args)
             except AudioChunkDurationError:
+                asr_metrics.record('normalized_retry')
                 log.warning('Audio extraction mismatch; retrying with a normalized PCM source')
                 with tempfile.TemporaryDirectory(prefix='asr-normalized-', dir=Path(source).parent) as temp:
                     normalized=Path(temp)/'audio.wav'
@@ -386,6 +388,7 @@ class LongAudio:
             lines = []
             recovered = 0
             fallback_model = None
+            primary = 'gpu' if isinstance(model, ZeroGPUClient) else ('batched' if isinstance(model, BatchedChunkDecoder) else 'cpu')
             with tempfile.TemporaryDirectory(prefix='asr-chunk-', dir=Path(source).parent) as temp:
                 wav = Path(temp) / 'audio.wav'
                 for start in range(0, total, self.chunk_seconds * 1000):
@@ -393,9 +396,12 @@ class LongAudio:
                     path = folder / f'{start:08d}.json'
                     hit = self._read(path, start, length, language)
                     cpu_path = folder / fallback_tag / path.name if fallback_tag else None
+                    if hit is not None:
+                        asr_metrics.record('gpu_cache' if primary == 'gpu' else 'cpu_cache', length/1000)
                     if hit is None and cpu_path is not None:
                         hit = self._read(cpu_path, start, length, language)
                         if hit is not None:
+                            asr_metrics.record('cpu_cache', length/1000)
                             recovered += 1
                     if hit is None:
                         actual = extract_chunk(source, wav, start, length)
@@ -405,9 +411,12 @@ class LongAudio:
                             hit, data = self._decode(model, wav, actual, length, start,
                                                      language, options, normalize_language)
                             self._save(path, data)
+                            asr_metrics.record(primary+'_ok', length/1000, time.monotonic()-started)
                         except VideoDurationError:
                             raise
                         except Exception as exc:
+                            event = 'gpu_cooldown' if primary == 'gpu' and isinstance(exc, GPUCooldownActive) else primary+'_failed'
+                            asr_metrics.record(event, length/1000, time.monotonic()-started)
                             if fallback_factory is None:
                                 raise
                             if isinstance(exc, GPUCooldownActive):
@@ -415,17 +424,20 @@ class LongAudio:
                             else:
                                 log.warning('ASR chunk offset_ms=%d primary failed (%s); recovering this chunk only',
                                             start, type(exc).__name__)
+                            fallback_started = time.monotonic()
                             try:
                                 if fallback_model is None:
                                     fallback_model = fallback_factory()
                                 hit, data = self._decode(fallback_model, wav, actual, length, start,
                                     language, fallback_options or {}, normalize_language)
                                 self._save(cpu_path, data)
+                                asr_metrics.record('cpu_ok', length/1000, time.monotonic()-fallback_started)
                                 recovered += 1
                                 engine = 'fallback'
                             except VideoDurationError:
                                 raise
                             except Exception as fallback_exc:
+                                asr_metrics.record('cpu_failed', length/1000, time.monotonic()-fallback_started)
                                 log.warning('ASR chunk offset_ms=%d recovery failed (%s); checkpoints retained',
                                             start, type(fallback_exc).__name__)
                                 raise ChunkFallbackError('ASR chunk recovery failed; retry can resume') from None

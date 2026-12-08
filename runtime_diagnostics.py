@@ -181,6 +181,8 @@ def render_diagnostics(service, checks):
     gpu = getattr(service, 'zero_gpu', None)
     gpu_state = {'ready': 'مهيأ تجريبيا', 'success': 'نجح آخر طلب', 'fallback': 'CPU بديل'}
     lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
+    from asr_metrics import asr_metrics
+    lines.extend(asr_metrics.render())
     lines.append('الاستئناف: ' + ('مهيأ محليا' if service.resume_store.path else 'غير متاح'))
     lines.append(render_movie_search_configuration())
     relay = RelaySettings.from_env()
@@ -190,5 +192,5 @@ def render_diagnostics(service, checks):
     lines.append('Browser Run: ' + {'disabled': 'غير مفعّل', 'invalid': 'إعداد غير صالح',
                                     'configured': 'مهيأ محلياً؛ الاتصال غير مختبر'}[browser.state])
     lines.append('Smart Audio: ' + ('مفعّل اختيارياً' if smart_audio_enabled() else 'المسار الأصلي'))
-    lines.append('هذا فحص محلي؛ لا يشغّل النماذج ولا يقيس دقة الترجمة أو سرعة GPU.')
+    lines.append('هذا فحص محلي؛ لا يشغّل النماذج. إحصاءات ASR من التشغيل السابق وليست اختبار سرعة أو دقة مقارناً.')
     return '\n'.join(lines)

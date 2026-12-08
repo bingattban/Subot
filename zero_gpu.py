@@ -132,7 +132,11 @@ def read_ticket(root, ticket):
             if (wav.getnchannels()!=1 or wav.getsampwidth()!=2 or wav.getframerate()!=16000
                     or not 0 < wav.getnframes() <= CHUNK_SECONDS*16000+4000):
                 raise ValueError('Invalid GPU audio')
-            return wav.readframes(wav.getnframes())
+            frames = wav.getnframes()
+            pcm = wav.readframes(frames)
+            if len(pcm) != frames * 2:
+                raise ValueError('Incomplete GPU audio')
+            return pcm
     finally:
         claimed.unlink(missing_ok=True)
 
@@ -183,13 +187,22 @@ class ZeroGPUClient:
             if (wav.getframerate()!=16000 or wav.getnchannels()!=1 or wav.getsampwidth()!=2
                     or not 0 < wav.getnframes() <= CHUNK_SECONDS*16000+4000):
                 raise ValueError('Invalid local GPU audio')
-            duration = wav.getnframes()/16000
+            frames = wav.getnframes()
+            pcm = wav.readframes(frames)
+            if len(pcm) != frames * 2:
+                raise ValueError('Incomplete local GPU audio')
+            duration = frames/16000
         ticket = secrets.token_hex(32)
         dest = self.root / (ticket + '.wav')
         try:
             # Private directory, no Gradio file-upload or user-controlled path.
-            with dest.open('xb') as out, open(path,'rb') as src:
-                shutil.copyfileobj(src,out)
+            # Rebuild just the validated PCM frames. Do not copy arbitrary
+            # WAV metadata, trailing bytes or an unexpectedly large container.
+            with dest.open('xb') as out, wave.open(out,'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(pcm)
             if self._client is None:
                 factory = self._factory
                 if factory is None:
