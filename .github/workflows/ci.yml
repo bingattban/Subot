@@ -35,7 +35,7 @@ jobs:
         with:
           node-version: '24'
       - name: Mandatory Worker contracts
-        run: node --test cloudflare/worker.test.mjs cloudflare/browser/resolver.test.mjs
+        run: node --test cloudflare/worker.test.mjs cloudflare/browser/resolver.test.mjs cloudflare/browser/playwright-fixture.test.mjs
       - name: Install pinned browser build tools
         working-directory: cloudflare/browser
         run: npm install --ignore-scripts --no-audit --no-fund --no-package-lock
@@ -44,7 +44,7 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: 'false'
           CI: 'true'
-        run: npm run check:bundle
+        run: npm run check:bundle && npm run check:playwright
   dependencies:
     runs-on: ubuntu-latest
     steps:

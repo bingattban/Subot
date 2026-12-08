@@ -3,13 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test resolver.test.mjs",
-    "check:bundle": "wrangler deploy --dry-run --outdir .wrangler-check"
+    "test": "node --test resolver.test.mjs playwright-fixture.test.mjs",
+    "check:bundle": "wrangler deploy --dry-run --outdir .wrangler-check",
+    "check:playwright": "wrangler deploy --dry-run --config wrangler.playwright-check.toml --outdir .wrangler-playwright-check"
   },
   "dependencies": {
     "@cloudflare/puppeteer": "2.0.0"
   },
   "devDependencies": {
-    "wrangler": "4.124.0"
+    "wrangler": "4.124.0",
+    "@cloudflare/playwright": "1.4.0"
   }
 }
