@@ -275,6 +275,12 @@ class ProviderRegistry:
             from subtitle_download import safe_failure_detail
             detail = safe_failure_detail(exc)
             runtime_events.record(provider.key, "search", exc.reason, detail=detail, elapsed=monotonic()-started)
+            # Preserve the direct error for classification. Only a fixed safe
+            # relay diagnostic may accompany it in the explicit provider probe.
+            relay = getattr(exc, "relay_detail", None)
+            if provider.key == "podnapisi" and isinstance(relay, str) and re.fullmatch(
+                    r"(?:disabled|invalid_request|dns|timeout|transport|tls|http|auth|quota|redirect|invalid_json|size)(?: HTTP [1-5][0-9]{2})?", relay):
+                detail += " | relay: " + relay
             return [], (provider.key, exc.reason), True, detail
         except Exception as exc:
             # A defective adapter must not hide the results of other providers.
