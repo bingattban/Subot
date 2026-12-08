@@ -223,7 +223,7 @@ def report_polling_error(update, error, logger):
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi",
                             "tmdb","omdb","video","telegram"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
-                           "translate","delivery","polling","processing","relay","relay_worker"))
+                           "translate","delivery","polling","processing","relay","relay_worker","job_timing"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked"))
 _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
@@ -239,7 +239,10 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "relay_disabled","relay_invalid","disabled","invalid_request",
     "worker_route","worker_method","worker_auth","worker_content_type","worker_request",
     "worker_operation","worker_upstream","worker_timeout","worker_transport",
-    "worker_schema","worker_size","worker_response"))
+    "worker_schema","worker_size","worker_response",
+    "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
+    "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
+    "audio_decode_pipeline"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
@@ -252,7 +255,7 @@ class RuntimeEvents:
         self._lock = Lock()
         self._total = 0
 
-    def record(self, source, stage, state, *, detail="", elapsed=None, count=None):
+    def record(self, source, stage, state, *, detail="", elapsed=None, count=None, byte_count=None, audio_seconds=None):
         if not all(type(x) is str for x in (source, stage, state)):
             return
         if source not in _EVENT_SOURCES or stage not in _EVENT_STAGES or state not in _EVENT_STATES:
@@ -269,6 +272,10 @@ class RuntimeEvents:
             row += " | " + code
         if type(count) is int and 0 <= count <= 10000000:
             row += f" | count={count}"
+        if type(byte_count) is int and 0 <= byte_count <= 2**40:
+            row += f" | bytes={byte_count}"
+        if type(audio_seconds) in (int,float) and 0 < audio_seconds <= 86400 and math.isfinite(audio_seconds):
+            row += f" | audio_seconds={audio_seconds:.3f}"
         if type(elapsed) in (int,float) and 0 <= elapsed <= 86400 and math.isfinite(elapsed):
             row += f" | elapsed={elapsed:.2f}s"
         with self._lock:
