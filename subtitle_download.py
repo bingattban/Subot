@@ -270,12 +270,73 @@ def validate_srt(data, language):
     return output
 
 
+_VTT_STAMP = re.compile(r"(?:(\d{2,3}):)?([0-5]\d):([0-5]\d)\.(\d{3})")
+_VTT_TIMING = re.compile(r"(\S+)[ \t]+-->[ \t]+(\S+)")
+
+
+def _validate_vtt(data, language):
+    """Convert a deliberately narrow, lossless plain-text WebVTT subset."""
+    if not isinstance(data, bytes) or not 0 < len(data) <= MAX_SRT:
+        raise ProviderError("Invalid subtitle size")
+    lang = normalize_language(language)
+    if lang is None:
+        raise ProviderError("Unknown subtitle language")
+    text = _decode(data, lang.code).replace("\r\n", "\n").replace("\r", "\n").strip()
+    blocks = re.split(r"\n[ \t]*\n+", text)
+    if not blocks or blocks[0] != "WEBVTT" or not 2 <= len(blocks) <= MAX_CUES + 1:
+        raise ProviderError("Invalid subtitle content")
+    expected = []
+    for block in blocks[1:]:
+        lines = block.split("\n")
+        if lines and "-->" not in lines[0]:
+            # Optional simple cue identifier. No NOTE/STYLE/REGION blocks.
+            if not re.fullmatch(r"[0-9]{1,9}", lines[0]):
+                raise ProviderError("Invalid subtitle cue")
+            lines = lines[1:]
+        if len(lines) < 2:
+            raise ProviderError("Invalid subtitle cue")
+        timing = _VTT_TIMING.fullmatch(lines[0])
+        if not timing:
+            raise ProviderError("Invalid subtitle timing")
+        stamps = [_VTT_STAMP.fullmatch(value) for value in timing.groups()]
+        if any(stamp is None for stamp in stamps):
+            raise ProviderError("Invalid subtitle timing")
+        start, end = (_ms((stamp.group(1) or "0", *stamp.groups()[1:])) for stamp in stamps)
+        caption = "\n".join(lines[1:])
+        # No markup, entities, SSA overrides, cue positioning or karaoke.
+        # Do not silently drop formatting or alter text on conversion.
+        if end <= start or not caption.strip() or any(c in caption for c in "<>&{}\\"):
+            raise ProviderError("Invalid subtitle content")
+        expected.append((start, end, caption))
+    try:
+        import pysubs2
+        subs = pysubs2.SSAFile.from_string(text, format_="vtt")
+        actual = [(cue.start, cue.end, cue.plaintext) for cue in subs]
+        if actual != expected:
+            raise ValueError("Cue conversion mismatch")
+        converted = subs.to_string("srt").encode("utf-8")
+        # Verify the serialization itself, not only the parser.
+        roundtrip = pysubs2.SSAFile.from_string(converted.decode("utf-8"), format_="srt")
+        if [(cue.start, cue.end, cue.plaintext) for cue in roundtrip] != expected:
+            raise ValueError("Cue serialization mismatch")
+    except Exception:
+        raise ProviderError("Invalid subtitle content") from None
+    return validate_srt(converted, language)
+
+
+def _validate_subtitle(data, language):
+    # Detect only an explicit WebVTT header; malformed SRT remains rejected.
+    if data.startswith((b"WEBVTT\n", b"WEBVTT\r\n", b"\xef\xbb\xbfWEBVTT\n", b"\xef\xbb\xbfWEBVTT\r\n")):
+        return _validate_vtt(data, language)
+    return validate_srt(data, language)
+
+
 def validate_payload(data, language):
     """Read ZIP members in memory; never extract to disk or guess among versions."""
     if not isinstance(data, bytes) or not 0 < len(data) <= MAX_DOWNLOAD:
         raise ProviderError("Invalid download size")
     if not data.startswith(b"PK"):
-        return validate_srt(data, language)
+        return _validate_subtitle(data, language)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             members = archive.infolist()
@@ -288,14 +349,14 @@ def validate_payload(data, language):
                         or ".." in name.split("/") or stat.S_ISLNK(m.external_attr >> 16)
                         or m.flag_bits & 1):
                     raise ProviderError("Unsafe archive member")
-                if m.is_dir() or not name.lower().endswith(".srt"):
+                if m.is_dir() or not name.lower().endswith((".srt", ".vtt")):
                     continue
                 if m.file_size > MAX_SRT or m.file_size > max(1,m.compress_size)*200:
                     raise ProviderError("Archive expansion limit exceeded")
                 with archive.open(m) as stream:
                     content = stream.read(MAX_SRT+1)
                 try:
-                    output.add(validate_srt(content, language))
+                    output.add(_validate_vtt(content, language) if name.lower().endswith(".vtt") else validate_srt(content, language))
                 except ProviderError:
                     continue
                 if len(output) > 1:
