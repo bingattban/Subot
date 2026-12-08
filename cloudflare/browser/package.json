@@ -5,13 +5,15 @@
   "scripts": {
     "test": "node --test resolver.test.mjs playwright-fixture.test.mjs",
     "check:bundle": "wrangler deploy --dry-run --outdir .wrangler-check",
-    "check:playwright": "wrangler deploy --dry-run --config wrangler.playwright-check.toml --outdir .wrangler-playwright-check"
+    "check:playwright": "wrangler deploy --dry-run --config wrangler.playwright-check.toml --outdir .wrangler-playwright-check",
+    "test:real-browser": "node --test playwright-real.test.mjs"
   },
   "dependencies": {
     "@cloudflare/puppeteer": "2.0.0"
   },
   "devDependencies": {
     "wrangler": "4.124.0",
-    "@cloudflare/playwright": "1.4.0"
+    "@cloudflare/playwright": "1.4.0",
+    "playwright": "1.58.2"
   }
 }
