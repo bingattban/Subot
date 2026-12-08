@@ -22,7 +22,7 @@ jobs:
       - name: Verify runtime target
         run: python -c "from runtime_safety import python_runtime; assert python_runtime()[1], 'Expected Python 3.11'"
       - name: Install lightweight search test dependency
-        run: python -m pip install 'pycountry==24.6.1' 'python-telegram-bot==22.8'
+        run: python -m pip install 'pycountry==24.6.1' 'python-telegram-bot==22.8' 'pysubs2==1.8.1'
       - name: Ensure FFmpeg for real audio regression fixtures
         run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Compile Python
@@ -31,6 +31,12 @@ jobs:
         run: python -c "from runtime_safety import source_fingerprint; value=source_fingerprint(); assert value != 'unavailable'; print('Public source fingerprint v1:', value)"
       - name: Offline regression and privacy checks
         run: python -m unittest discover -s tests -v
+      - name: Qualify subtitle libraries in isolated Python 3.11 environment
+        run: |
+          python -m venv "$RUNNER_TEMP/subtitle-qualification"
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" -m pip install -r tools/requirements-subtitle-qualification.txt
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" -m pip check
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" tools/qualify_subtitle_libraries.py
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -91,6 +97,12 @@ jobs:
         run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Install declared dependencies for Python 3.10
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
+      - name: Qualify subtitle libraries in isolated Python 3.10 environment
+        run: |
+          python -m venv "$RUNNER_TEMP/subtitle-qualification"
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" -m pip install -r tools/requirements-subtitle-qualification.txt
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" -m pip check
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" tools/qualify_subtitle_libraries.py
       - name: Verify compatible downloader and dependencies
         run: |
           python -m pip check
