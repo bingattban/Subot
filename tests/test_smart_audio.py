@@ -47,6 +47,36 @@ class SmartAudioTests(unittest.TestCase):
         for value in (None, {}, {"formats": []}, {"formats": [audio("a", 120, 750)]}):
             self.assertEqual(smart_audio_format(value), LEGACY_FORMAT)
 
+    def test_duplicate_selector_in_combined_or_video_format(self):
+        tracks = [audio("a", 120, 750), audio("b", 160, 1000)]
+        for combined in (
+            {"format_id": "a", "acodec": "opus", "vcodec": "vp9"},
+            {"format_id": "a", "acodec": "none", "vcodec": "vp9"},
+            {"format_id": "b", "acodec": "opus", "vcodec": "vp9"},
+        ):
+            self.assertEqual(smart_audio_format({"formats": tracks + [combined]}), LEGACY_FORMAT)
+
+    def test_alternate_audio_evidence_outside_independent_tracks(self):
+        tracks = [audio("a", 120, 750), audio("b", 160, 1000)]
+        for changes in ({"language": "fr"}, {"audio_track": "alternate"},
+                        {"language_preference": -1}, {"format_note": "audio description"}):
+            combined = {"format_id": "v", "vcodec": "vp9", "acodec": "opus",
+                        "language": "en", **changes}
+            self.assertEqual(smart_audio_format({"formats": tracks + [combined]}), LEGACY_FORMAT)
+        # Video-only metadata cannot introduce a competing audio track.
+        video = {"format_id": "v", "vcodec": "vp9", "acodec": "none", "language": "fr"}
+        self.assertEqual(smart_audio_format({"formats": tracks + [video]}), "a/" + LEGACY_FORMAT)
+
+    def test_invalid_root_inventory_and_numeric_values(self):
+        tracks = [audio("a", 120, 750), audio("b", 160, 1000)]
+        self.assertEqual(smart_audio_format({"formats": tracks, "has_drm": True}), LEGACY_FORMAT)
+        self.assertEqual(smart_audio_format({"formats": tracks + [None]}), LEGACY_FORMAT)
+        self.assertEqual(smart_audio_format({"formats": tracks + [{}]*511}), LEGACY_FORMAT)
+        for lang in ("", " ", "und", "mul", "zxx"):
+            self.assertEqual(smart_audio_format({"formats": [dict(f, language=lang) for f in tracks]}), LEGACY_FORMAT)
+        for changes in ({"abr": 10**1000}, {"asr": 10**1000}, {"audio_channels": True}):
+            self.assertEqual(smart_audio_format({"formats": [dict(tracks[0], **changes), tracks[1]]}), LEGACY_FORMAT)
+
     def test_manifest(self):
         from runtime_safety import FINGERPRINT_FILES
         from tools.publish_space import MANAGED, PRIVATE
