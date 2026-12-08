@@ -51,6 +51,12 @@ jobs:
           WRANGLER_SEND_METRICS: 'false'
           CI: 'true'
         run: npm run check:bundle && npm run check:playwright
+      - name: Install Chromium headless shell for real browser qualification
+        working-directory: cloudflare/browser
+        run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Real browser fixture and network isolation
+        working-directory: cloudflare/browser
+        run: npm run test:real-browser
   dependencies:
     runs-on: ubuntu-latest
     steps:
