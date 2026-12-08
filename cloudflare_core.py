@@ -21,9 +21,14 @@ _RECOVERABLE = frozenset(("dns", "timeout", "transport"))
 
 class RelayFailure(RuntimeError):
     """Fixed code only; never include request data, credentials or raw errors."""
-    def __init__(self, code):
+    def __init__(self, code, http_status=None):
         self.code = code if isinstance(code, str) and code in _CODES else "invalid_request"
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
         super().__init__(self.code)
+
+    @property
+    def detail(self):
+        return f"{self.code} HTTP {self.http_status}" if self.http_status is not None else self.code
 
 
 @dataclass(frozen=True)
@@ -119,13 +124,13 @@ def podnapisi_search(settings, params):
         response = conn.getresponse()
         status = response.status
         if 300 <= status < 400:
-            raise RelayFailure("redirect")
+            raise RelayFailure("redirect", status)
         if status in (401, 403):
-            raise RelayFailure("auth")
+            raise RelayFailure("auth", status)
         if status in (402, 429):
-            raise RelayFailure("quota")
+            raise RelayFailure("quota", status)
         if status != 200:
-            raise RelayFailure("http")
+            raise RelayFailure("http", status)
         data = response.read(settings.max_bytes + 1)
         if len(data) > settings.max_bytes:
             raise RelayFailure("size")
