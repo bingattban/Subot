@@ -1,4 +1,4 @@
-"""Explicit operator-only live relay preflight. Never called by the bot or CI.
+"""Explicit operator-only live relay preflight. Never called automatically.
 
 Uses the existing relay settings parser and HTTPS-only exact route. The
 default probes cannot call the upstream provider. An optional, explicitly
@@ -60,14 +60,17 @@ def rejected(settings, method, path, status, code, *, authenticated=False):
 def checks(settings):
     if not settings.usable():
         return {"configuration":False}
-    return {
+    results = {
         "configuration": True,
         "wrong_route_rejected": rejected(settings,"POST","/v1/relay?probe=1",404,"route"),
         "wrong_method_rejected": rejected(settings,"GET","/v1/relay",405,"method"),
         "missing_auth_rejected": rejected(settings,"POST","/v1/relay",401,"auth"),
-        "authenticated_invalid_operation_rejected": rejected(settings,"POST","/v1/relay",400,"operation",
-                                                             authenticated=True),
     }
+    # Never send the bearer credential unless the unauthenticated endpoint
+    # first exhibits the expected rejection behavior.
+    results["authenticated_invalid_operation_rejected"] = (
+        all(results.values()) and rejected(settings,"POST","/v1/relay",400,"operation",authenticated=True))
+    return results
 
 
 def main(argv=None):
