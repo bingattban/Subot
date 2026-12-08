@@ -20,7 +20,7 @@ from runtime_safety import (configure_logging, owner_id, owner_only, polling_rea
 
 # إعداد الـ Logging قبل إنشاء الخدمة.
 configure_logging(getattr(logging, LOG_LEVEL, logging.INFO))
-from handlers import start_command, library_command, resume_command, status_command, help_command, diagnostics_command, handle_message, subtitle_service, video_choice_callback
+from handlers import start_command, library_command, resume_command, status_command, help_command, diagnostics_command, handle_message, subtitle_service, video_choice_callback, test_relay_command
 from movie_telegram import movie_telegram, CALLBACK_PATTERN
 from video_selection import CALLBACK_PATTERN as VIDEO_CALLBACK_PATTERN
 logger = logging.getLogger(__name__)
@@ -144,6 +144,7 @@ def main(serve_web=True):
 
     if owner is not None:
         application.add_handler(CommandHandler("diagnostics", owner_only(diagnostics_command, owner), block=False))
+        application.add_handler(CommandHandler("testrelay", owner_only(test_relay_command, owner), block=False))
         application.add_handler(CommandHandler("report", owner_only(runtime_report_command, owner), block=False))
         application.add_handler(CommandHandler("logs", owner_only(runtime_logs_command, owner), block=False))
         application.add_handler(CommandHandler(["testproviders", "testprovides"], owner_only(movie_telegram.test_providers, owner), block=False))
