@@ -24,25 +24,55 @@ class VideoDurationError(ValueError):
         self.reason = reason if isinstance(reason, str) and reason in DURATION_REASONS else "duration_policy"
 
 
-def require_duration(value):
+def duration_seconds(value):
+    """Parse a positive finite duration consistently for discovery and processing."""
     try:
-        if isinstance(value, bool):
-            raise ValueError
+        if type(value) not in (int, float, str):
+            return None
         seconds = float(value)
-        if not math.isfinite(seconds) or seconds <= 0:
-            raise ValueError
+        return seconds if math.isfinite(seconds) and seconds > 0 else None
     except (ValueError, TypeError, OverflowError):
-        raise VideoDurationError('تعذر تحديد مدة الفيديو؛ يلزم التحقق من أنها لا تتجاوز 5 ساعات.', reason='duration_unknown') from None
+        return None
+
+
+def missing_duration(value):
+    """Only absent, empty, or explicit zero duration may use a local probe."""
+    if value is None:
+        return True
+    if type(value) is str:
+        value = value.strip()
+        if not value:
+            return True
+        try:
+            return float(value) == 0
+        except (ValueError, OverflowError):
+            return False
+    return type(value) in (int, float) and value == 0
+
+
+def require_duration(value):
+    seconds = duration_seconds(value)
+    if seconds is None:
+        raise VideoDurationError('تعذر تحديد مدة الفيديو؛ يلزم التحقق من أنها لا تتجاوز 5 ساعات.', reason='duration_unknown')
     if seconds > MAX_VIDEO_SECONDS:
         raise VideoDurationError('مدة الفيديو تتجاوز الحد الأقصى (5 ساعات).', reason='duration_over_limit')
     return seconds
 
-def require_video_info(info):
+
+def require_single_video(info):
+    """Shared eligibility checks, independent of duration and selection."""
     if not isinstance(info, dict) or info.get('_type', 'video') != 'video' or info.get('entries') is not None:
         raise VideoDurationError('أرسل رابط فيديو واحداً، وليس قائمة تشغيل.', reason='duration_playlist')
     if info.get('is_live') or info.get('live_status') in ('is_live', 'is_upcoming', 'post_live'):
         raise VideoDurationError('لا يمكن التحقق من مدة بث غير مكتمل. أرسل رابط التسجيل بعد انتهائه.', reason='duration_live')
+    if info.get('has_drm') or info.get('availability') in ('private', 'premium_only', 'subscriber_only', 'needs_auth'):
+        raise VideoDurationError('المصدر غير مؤهل للمعالجة.', reason='duration_policy')
+
+
+def require_video_info(info):
+    require_single_video(info)
     return require_duration(info.get('duration'))
+
 
 def check_audio_duration(path):
     # Probe the local file before loading the potentially expensive AI model.
@@ -62,14 +92,12 @@ def direct_probe_metadata(info):
     or a conflicting root/format value. Return a copy; no network calls.
     The caller validates public URL syntax and actual downloaded bytes.
     """
-    if (not isinstance(info, dict)
-            or str(info.get("extractor_key") or "").lower() != "generic"
-            or info.get("_type", "video") != "video"
-            or info.get("entries") is not None or info.get("is_live")
-            or info.get("live_status") in ("is_live", "is_upcoming", "post_live")):
+    try:
+        require_single_video(info)
+    except VideoDurationError:
         return None
-    if info.get("duration") is not None and (
-            type(info["duration"]) not in (int, float) or info["duration"] != 0):
+    if (str(info.get("extractor_key") or "").lower() != "generic"
+            or not missing_duration(info.get("duration"))):
         return None
     chosen = dict(info)
     formats = info.get("formats")
