@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   core:
-    runs-on: ubuntu-latest
+    # Playwright 1.58.2 Chromium binaries support Ubuntu 24.04, not 26.04.
+    # Keep the real browser gate mandatory on a compatible runner.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
