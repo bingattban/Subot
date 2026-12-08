@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import shutil
+import subprocess
 import wave
 
 from long_video_acquisition import (choose_acquisition, Acquisition, ensure_space,
@@ -73,6 +74,66 @@ class AcquisitionTests(unittest.TestCase):
         for formats in ((fmt(),fmt()),(fmt(),fmt("other",language="fr"))):
             with self.assertRaises(VideoDurationError):
                 choose(info(*formats))
+
+    def test_ineligible_formats_still_reveal_audio_ambiguity(self):
+        for alternate in (
+            fmt("other", language="fr", filesize=None),
+            fmt("other", audio_track="alternate", protocol="m3u8_native"),
+            fmt("other", format_note="audio description", filesize=None),
+            fmt("other", language_preference=-1, has_drm=True),
+            fmt("other", language=None, abr=32),
+            fmt("other", language="und", filesize=None),
+            {"format_id":"uncertain","vcodec":"h264"},
+            None,
+        ):
+            with self.subTest(alternate=alternate),self.assertRaises(VideoDurationError):
+                choose(info(fmt(),alternate))
+        video={"format_id":"video-only","vcodec":"h264","acodec":"none","language":"fr"}
+        self.assertEqual(choose(info(fmt(),video)).format_id,"audio")
+        self.assertEqual(choose(info(fmt(language=None))).format_id,"audio")
+
+    def test_multiple_unlabelled_tracks_and_invalid_numeric_metadata(self):
+        for data in (
+            info(fmt(language=None),fmt("other",language=None)),
+            info(fmt(abr=10**1000)),
+        ):
+            with self.assertRaises(VideoDurationError):
+                choose(data)
+        with self.assertRaises(VideoDurationError):
+            choose(info(fmt()),seconds=10**1000)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),"requires media tools")
+    def test_real_two_audio_streams_rejected_before_normalization(self):
+        with tempfile.TemporaryDirectory() as temp,patch("long_video_acquisition.MAX_VIDEO_SECONDS",2):
+            root=Path(temp); source=root/"source.mkv"; target=root/"complete.wav"
+            subprocess.run(["ffmpeg","-nostdin","-v","error",
+                            "-f","lavfi","-i","anullsrc=r=16000:cl=mono",
+                            "-f","lavfi","-i","sine=frequency=440:sample_rate=16000",
+                            "-map","0:a:0","-map","1:a:0","-t","3",
+                            "-c:a","pcm_s16le",str(source)],check=True,
+                           capture_output=True,timeout=20)
+            plan=Acquisition("identity",3,"audio",source.stat().st_size,"mkv",URL,False)
+            with patch("long_video_acquisition.subprocess.run",wraps=subprocess.run) as run:
+                with self.assertRaises(VideoDurationError):
+                    normalize_complete_audio(source,target,plan)
+                self.assertEqual(run.call_count,1)
+                self.assertEqual(run.call_args.args[0][0],"ffprobe")
+            self.assertFalse(target.exists())
+            self.assertTrue(source.is_file())
+
+    def test_missing_or_untrusted_stream_inventory_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source=Path(temp)/"source.m4a"; source.write_bytes(b"x"*1024)
+            target=Path(temp)/"complete.wav"
+            plan=choose(info(fmt()))
+            for data in (b'{"streams":[]}', b'{"streams":[{"index":true}]}',
+                         b'{"streams":[{"index":0},{"index":1}]}', b'not json'):
+                with patch("long_video_acquisition.subprocess.run") as run:
+                    run.return_value.stdout=data
+                    with self.assertRaises(VideoDurationError):
+                        normalize_complete_audio(source,target,plan)
+                    self.assertEqual(run.call_count,1)
+                    self.assertFalse(target.exists())
 
     def test_space_checked_before_download(self):
         selected=choose(info(fmt()))
