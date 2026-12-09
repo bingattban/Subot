@@ -148,12 +148,21 @@ def polling_ready(application):
 
 # Hash a fixed set of public source files, never environment values, private
 # dictionaries, runtime data, or arbitrary directory contents. No network.
+# Mirror the full reviewed publishing manifest. CI checks equality with MANAGED.
 FINGERPRINT_FILES = (
-    "app.py", "handlers.py", "space_app.py", "runtime_safety.py",
-    "runtime_diagnostics.py", "subtitle_service.py", "subtitle_providers.py",
-    "subtitle_download.py", "providers.py", "movie_search_service.py",
-    "movie_metadata.py", "movie_telegram.py", "video_duration.py",
-    "long_audio.py", "requirements.txt", "README.md", "cloudflare_core.py", "video_selection.py", "browser_client.py", "smart_audio.py", "long_video.py", "long_video_decode.py", "long_video_acquisition.py", "long_video_delivery.py", "asr_metrics.py", "tools/relay_preflight.py",
+    ".dockerignore", ".gitattributes", "Dockerfile", "README.md",
+    "app.py", "asr_metrics.py", "browser_client.py", "cloudflare_core.py",
+    "config.py", "corpus_setup.py", "handlers.py", "job_status.py",
+    "long_audio.py", "long_video.py", "long_video_acquisition.py", "long_video_decode.py",
+    "long_video_delivery.py", "movie_metadata.py", "movie_search_cache.py", "movie_search_service.py",
+    "movie_telegram.py", "nllb_engine.py", "nllb_setup.py", "opensubtitles_memory.py",
+    "opus_engine.py", "opus_setup.py", "packages.txt", "persistent_memory.py",
+    "personal_glossary.py", "providers.py", "requirements-opus.txt", "requirements.txt",
+    "resume_store.py", "runtime_diagnostics.py", "runtime_safety.py", "smart_audio.py",
+    "space_app.py", "storage_paths.py", "subtitle_download.py", "subtitle_providers.py",
+    "subtitle_quality.py", "subtitle_service.py", "tools/build_opensubtitles.py", "tools/prepare_nllb_model.py",
+    "tools/prepare_opus_model.py", "tools/relay_preflight.py", "translation_memory.py", "video_duration.py",
+    "video_selection.py", "zero_gpu.py",
 )
 
 
