@@ -19,9 +19,10 @@ def timing_parts(timing):
         raise ValueError(f'Invalid SRT interval: {timing}')
     return start, end
 
-def context_groups(blocks: Iterable, enabled=True):
+def context_groups(blocks: Iterable, enabled=True, protected=None):
     """Join adjacent unfinished cues conservatively. No invented sub-cue alignment.
-    Preserve outer timestamps and never merge dialogue/speaker changes or overlaps.
+    Preserve outer timestamps; stop at explicit dialogue boundaries, protected
+    phrases and overlaps.
     Limits here govern sentence grouping, not video length or processing time.
     """
     current = None
@@ -30,22 +31,24 @@ def context_groups(blocks: Iterable, enabled=True):
         text = ' '.join(lines).strip()
         if not text:
             continue
+        # A speaker change can be on the second line of a cue; flattening
+        # before checking would conceal it. Do not absorb approved phrases.
+        boundary = enabled and (any(re.match(r'^[-–—\[<(♪♫]|\w{1,20}:\s', line.strip())
+                                    for line in lines)
+                                or (protected is not None and protected(text)))
         if current:
-            prev_timing, prev_text, prev_start, prev_end, count = current
-            continuation = (enabled and count < 3 and 0 <= start-prev_end <= 350
+            prev_timing, prev_text, prev_start, prev_end, count, prev_boundary = current
+            continuation = (enabled and not boundary and not prev_boundary and count < 3 and 0 <= start-prev_end <= 350
                 and end-prev_start <= 6500 and len(prev_text)+len(text) <= 150
                 and not re.search(r'[.!?؟…:]["\'”»)]?$', prev_text)
-                and not re.match(r'^[-–—\[<(♪♫]', text)
-                and not re.match(r'^[-–—\[<(♪♫]', prev_text)
-                and not re.match(r'^\w{1,20}:\s', text)
                 and not re.search(r'\n|<[^>]+>', prev_text+' '+text)
                 and bool(re.match(r'^[a-z]', text)))
             if continuation:
                 current = (prev_timing.split('-->')[0].strip()+' --> '+timing.split('-->')[1].strip(),
-                           prev_text+' '+text, prev_start, end, count+1)
+                           prev_text+' '+text, prev_start, end, count+1, False)
                 continue
             yield prev_timing, prev_text, count
-        current = (timing, text, start, end, 1)
+        current = (timing, text, start, end, 1, boundary)
     if current:
         yield current[0], current[1], current[4]
 

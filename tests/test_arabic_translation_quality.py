@@ -184,7 +184,7 @@ class UnifiedTranslationBatchTests(TestCase):
         self.assertTrue(self.s._opus_fallback)
         self.s.translation_memory.set_many.assert_not_called()
 
-    def test_full_subtitle_uses_batch_even_without_neural_route_and_resumes(self):
+    def subtitle_runner(self):
         import hashlib
         from itertools import islice
         from contextvars import ContextVar
@@ -196,9 +196,14 @@ class UnifiedTranslationBatchTests(TestCase):
         env=dict(self.env,ProgressCallback=object,hashlib=hashlib,islice=islice,
                  digest=digest,context_groups=context_groups,_TRANSLATION_SOURCES=ContextVar("test_sources",default=set()))
         exec(compile(ast.Module(body=[fn],type_ignores=[]),"<subtitle-batch>","exec"),env)
-        run=env["_translate_subtitle_content_impl"]
+        return env["_translate_subtitle_content_impl"]
+
+    def test_full_subtitle_uses_batch_even_without_neural_route_and_resumes(self):
+        run=self.subtitle_runner()
         self.s._has_neural_route.return_value=False
         self.s.context_translation=False
+        self.s.personal_glossary.lookup.return_value=None
+        self.s.use_glossary=False
         self.s.opus_batch_size=16
         self.s._parse_srt_blocks.return_value=[
             ("00:00:01,000 --> 00:00:02,000",[EN]),
@@ -222,3 +227,73 @@ class UnifiedTranslationBatchTests(TestCase):
         self.assertEqual(run(self.s,"fixture srt","en"),result)
         self.s._translate_batch_fast.assert_called_once()
         self.assertEqual(self.s._translate_argos.call_count,2)
+
+
+    def test_context_preserves_approved_cues_and_rejects_stale_checkpoint(self):
+        run=self.subtitle_runner()
+        self.s.context_translation=True
+        self.s.opus_batch_size=16
+        self.s.use_glossary=True
+        self.s._cache_key.return_value="context-fixture"
+        first, second = "I have your back", "and we will leave immediately."
+        approved, arabic = "أنا إلى جانبك", "وسنغادر فوراً."
+        timings = ["00:00:01,000 --> 00:00:02,000",
+                   "00:00:02,100 --> 00:00:04,000"]
+        self.s._parse_srt_blocks.return_value=list(zip(timings, [[first],[second]]))
+        self.s.personal_glossary.lookup.side_effect=lambda t,l: approved if t==first else None
+        self.s.translation_memory.lookup_glossary.side_effect=lambda t,l: arabic if t==second else None
+        self.s.resume_store.read_batch.return_value=["ترجمة قديمة",second]
+        self.s._translate_batch_fast.return_value=[approved,arabic]
+        output=run(self.s,"fixture","en")
+        self.s._translate_batch_fast.assert_called_once_with([first,second],"en")
+        self.assertEqual(output.count("-->"),2)
+        for timing, text in zip(timings,[approved,arabic]):
+            self.assertIn(timing+"\n"+text,output)
+        self.s.resume_store.save_batch.assert_called_once()
+
+    def test_resume_echo_retranslated_and_invalid_fresh_batch_not_saved(self):
+        run=self.subtitle_runner()
+        self.s.context_translation=False
+        self.s.opus_batch_size=16
+        self.s.use_glossary=False
+        self.s.personal_glossary.lookup.return_value=None
+        self.s._cache_key.return_value="context-fixture"
+        self.s._parse_srt_blocks.return_value=[("00:00:01,000 --> 00:00:02,000",[EN])]
+        self.s.resume_store.read_batch.return_value=[EN]
+        self.s._translate_batch_fast.return_value=[AR]
+        self.assertIn(AR,run(self.s,"fixture","en"))
+        self.s._translate_batch_fast.assert_called_once_with([EN],"en")
+        self.s.resume_store.save_batch.assert_called_once()
+        self.s.resume_store.save_batch.reset_mock()
+        self.s._translate_batch_fast.return_value=[EN]
+        with self.assertRaises(RuntimeError):
+            run(self.s,"fixture","en")
+        self.s.resume_store.save_batch.assert_not_called()
+
+
+class ContextBoundaryTests(TestCase):
+    def test_unfinished_sentence_still_groups_with_original_outer_timing(self):
+        from subtitle_quality import context_groups
+        cues=[("00:00:01,000 --> 00:00:02,000",["I know"]),
+              ("00:00:02,100 --> 00:00:03,000",["what you mean."])]
+        self.assertEqual(list(context_groups(cues)),[
+            ("00:00:01,000 --> 00:00:03,000","I know what you mean.",2)])
+
+    def test_multiline_dialogue_and_speaker_label_never_merge(self):
+        from subtitle_quality import context_groups
+        for first in (["I know","- We should go"],["Alice: I know"],
+                      ["I know","Bob: I disagree"]):
+            cues=[("00:00:01,000 --> 00:00:02,000",first),
+                  ("00:00:02,100 --> 00:00:03,000",["what you mean."])]
+            groups=list(context_groups(cues))
+            self.assertEqual([g[0] for g in groups],[c[0] for c in cues])
+            self.assertEqual([g[2] for g in groups],[1,1])
+
+    def test_protected_phrase_on_either_side_preserves_each_timing(self):
+        from subtitle_quality import context_groups
+        cues=[("00:00:01,000 --> 00:00:02,000",["I know"]),
+              ("00:00:02,100 --> 00:00:03,000",["what you mean."])]
+        for text in ("I know","what you mean."):
+            groups=list(context_groups(cues,protected=lambda value:value==text))
+            self.assertEqual([g[0] for g in groups],[c[0] for c in cues])
+            self.assertEqual([g[2] for g in groups],[1,1])
