@@ -196,6 +196,18 @@ class ChunkFallbackError(RuntimeError):
     """Both decoders failed for a chunk; preserve completed checkpoints."""
 
 
+class BatchMemoryUnavailable(RuntimeError):
+    """Batching was suspended for this job after a confirmed memory failure."""
+
+
+def _batch_memory_failure(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and any(
+        marker in str(exc).lower()[:512]
+        for marker in ("out of memory", "cannot allocate memory", "std::bad_alloc"))
+
+
 class BatchedChunkDecoder:
     """Opt-in CPU batching; retain VAD and fall back to standard per interval.
 
@@ -208,8 +220,16 @@ class BatchedChunkDecoder:
             raise ValueError("Invalid long audio batch size")
         self.model, self.batch_size, self.factory = model, batch_size, factory
         self._pipeline = None
+        self._memory_suspended = False
+
+    def suspend_after_memory_failure(self):
+        # The decoder instance belongs to this job, not the shared model.
+        self._memory_suspended = True
+        self._pipeline = None
 
     def transcribe(self, path, **options):
+        if self._memory_suspended:
+            raise BatchMemoryUnavailable("Batching suspended after memory failure")
         if options.get("vad_filter") is not True:
             # A batched long recording without VAD needs explicit clip
             # boundaries. Delegate recovery to the contextual decoder.
@@ -416,11 +436,20 @@ class LongAudio:
                             raise
                         except Exception as exc:
                             event = 'gpu_cooldown' if primary == 'gpu' and isinstance(exc, GPUCooldownActive) else primary+'_failed'
+                            if primary == 'batched':
+                                if isinstance(exc, BatchMemoryUnavailable):
+                                    event = 'batched_memory_skip'
+                                elif fallback_factory is not None and _batch_memory_failure(exc):
+                                    # This also catches failures during lazy segment iteration.
+                                    model.suspend_after_memory_failure()
+                                    log.warning('ASR batching suspended for this job after memory failure')
                             asr_metrics.record(event, length/1000, time.monotonic()-started)
                             if fallback_factory is None:
                                 raise
                             if isinstance(exc, GPUCooldownActive):
                                 log.info('ASR chunk offset_ms=%d GPU cooldown active; using CPU without remote request', start)
+                            elif isinstance(exc, BatchMemoryUnavailable):
+                                log.info('ASR chunk offset_ms=%d batching suspended; using contextual CPU', start)
                             else:
                                 log.warning('ASR chunk offset_ms=%d primary failed (%s); recovering this chunk only',
                                             start, type(exc).__name__)

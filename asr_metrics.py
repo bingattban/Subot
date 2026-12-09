@@ -3,7 +3,7 @@ from threading import Lock
 import math
 
 EVENTS = ("gpu_ok","gpu_failed","gpu_cooldown","cpu_ok","cpu_failed",
-          "gpu_cache","cpu_cache","batched_ok","batched_failed","normalized_retry")
+          "gpu_cache","cpu_cache","batched_ok","batched_failed","batched_memory_skip","normalized_retry")
 
 
 class ASRMetrics:
@@ -35,6 +35,7 @@ class ASRMetrics:
                          +(f" | RTF {elapsed/audio:.3f}" if audio>0 else ""))
         lines.append(f"GPU فشل: {rows['gpu_failed'][0]} | CPU أثناء تهدئة GPU: {rows['gpu_cooldown'][0]}")
         lines.append(f"CPU فشل: {rows['cpu_failed'][0]} | دفعي فشل: {rows['batched_failed'][0]}")
+        lines.append(f"تجاوز الدفعي بعد نفاد الذاكرة: {rows['batched_memory_skip'][0]}")
         lines.append(f"استرجاع نقاط الحفظ GPU: {rows['gpu_cache'][0]} | CPU: {rows['cpu_cache'][0]}")
         lines.append(f"إعادة تجهيز PCM: {rows['normalized_retry'][0]}")
         return lines
