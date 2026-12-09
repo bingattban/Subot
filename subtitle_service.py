@@ -396,7 +396,7 @@ class SubtitleService:
     # ------------------------- Cache: 3 hours -------------------------
 
     def _cache_key(self, *parts: str) -> str:
-        raw = "||".join(str(x) for x in ("subot-v10-pivot" if self.nllb.revision == "off" else "subot-v10-pivot:" + self.nllb.revision, self.opus.revision, self.subtitle_corpus.revision, self.whisper_model_name, self.whisper_beam, self.context_translation, self.use_glossary, self.personal_glossary.revision, self.glossary_revision, self.hotwords, self.model_revision, self.local_argos_revision, self.argos_version, TRANSLATION_VALIDATION_REVISION, *parts))
+        raw = "||".join(str(x) for x in ("subot-v11-context-boundaries" if self.nllb.revision == "off" else "subot-v11-context-boundaries:" + self.nllb.revision, self.opus.revision, self.subtitle_corpus.revision, self.whisper_model_name, self.whisper_beam, self.context_translation, self.use_glossary, self.personal_glossary.revision, self.glossary_revision, self.hotwords, self.model_revision, self.local_argos_revision, self.argos_version, TRANSLATION_VALIDATION_REVISION, *parts))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _cache_valid(self, path: Path) -> bool:
@@ -437,30 +437,64 @@ class SubtitleService:
         ).start()
 
     def _snapshot_cache(self, key, names):
-        # Copy to job-owned files while locked; expiry cannot delete active results.
+        # Optional cache reads must not abort the actual job on a disk error.
+        # Copy under the cleanup lock and expose only a complete snapshot.
         with self._cache_lock:
-            folder = self.cache_dir / key
-            if not self._cache_valid(folder) or not all((folder / n).is_file() and (folder / n).stat().st_size for n in names):
+            dest = None
+            try:
+                folder = self.cache_dir / key
+                if not self._cache_valid(folder) or not all(
+                        (folder / n).is_file() and (folder / n).stat().st_size for n in names):
+                    return None
+                dest = self._new_temp_dir("cache_hit")
+                for name in names:
+                    shutil.copy2(folder / name, dest / name)
+                return {name: str(dest / name) for name in names}
+            except OSError:
+                if dest is not None:
+                    shutil.rmtree(dest, ignore_errors=True)
+                logger.warning("Cache snapshot unavailable; continuing without it")
                 return None
-            dest = self._new_temp_dir("cache_hit")
-            for name in names:
-                shutil.copy2(folder / name, dest / name)
-            return {name: str(dest / name) for name in names}
 
     def _publish_cache(self, key, sources):
-        # Staging and publication share the cleanup lock. Original job files remain valid.
+        # Cache publication is optional. Keep the previous entry until the
+        # replacement is fully staged; roll it back if installation fails.
+        # All readers and the cleaner share this lock.
         with self._cache_lock:
             stage = self.cache_dir / ("stage_" + os.urandom(8).hex())
-            stage.mkdir()
+            target = self.cache_dir / key
+            backup = self.cache_dir / ("backup_" + os.urandom(8).hex())
+            staged = False
+            backed_up = False
+            installed = False
             try:
+                stage.mkdir()
+                staged = True
                 for name, source in sources.items():
                     shutil.copy2(source, stage / name)
+                    if not (stage / name).stat().st_size:
+                        raise OSError("Empty cache file")
                 os.utime(stage, None)
-                target = self.cache_dir / key
-                shutil.rmtree(target, ignore_errors=True)
+                if target.exists():
+                    target.rename(backup)
+                    backed_up = True
                 stage.rename(target)
+                installed = True
+            except OSError:
+                if backed_up and not installed:
+                    try:
+                        backup.rename(target)
+                        backed_up = False
+                    except OSError:
+                        # Leave the previous entry intact for normal expiry.
+                        # Never expose a half-installed replacement.
+                        logger.warning("Cache rollback unavailable; backup retained")
+                logger.warning("Cache publication unavailable; continuing without it")
             finally:
-                shutil.rmtree(stage, ignore_errors=True)
+                if staged:
+                    shutil.rmtree(stage, ignore_errors=True)
+                if backed_up and installed:
+                    shutil.rmtree(backup, ignore_errors=True)
 
     def _get_cached_file(self, key, name="subtitle.srt"):
         hit = self._snapshot_cache(key, [name])
