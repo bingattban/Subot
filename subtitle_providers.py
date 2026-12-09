@@ -11,8 +11,8 @@ import ssl
 import socket
 from dataclasses import replace
 import unicodedata
-from urllib.parse import urlencode, urlsplit, parse_qsl
-from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail, podnapisi_tls_context, _podnapisi_dh_error
+from urllib.parse import urlencode, urlsplit, parse_qsl, quote, unquote
+from subtitle_download import request_bytes, validate_payload, _PATHS, safe_failure_detail, podnapisi_tls_context, _podnapisi_dh_error, MAX_DOWNLOAD
 from cloudflare_core import RelaySettings, RelayFailure, podnapisi_search
 from runtime_safety import runtime_events
 from collections import Counter
@@ -82,7 +82,7 @@ def request_json(host, path, params, headers):
 
 
 def _request_json(host, path, params, headers, *, secure_dh_retry=False):
-    if (host, path) not in API_ENDPOINTS:
+    if (host, path) not in API_ENDPOINTS and not (host == _SUBTIS_HOST and not params and _subtis_api_path(path)):
         raise ProviderError("Unapproved API endpoint")
     context = podnapisi_tls_context() if secure_dh_retry and host == "www.podnapisi.net" else ssl.create_default_context()
     conn = http.client.HTTPSConnection(host, timeout=10, context=context)
@@ -1061,7 +1061,202 @@ class PodnapisiProvider(SubtitleProvider):
             raise
 
 
+_SUBTIS_HOST = "api.subt.is"
+_SUBTIS_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_SUBTIS_ID = re.compile(r"[1-9][0-9]{0,11}")
+_SUBTIS_STORAGE = re.compile(r"[a-z0-9]{20}\.supabase\.co")
+
+
+def _subtis_api_path(path):
+    if not isinstance(path, str) or len(path) > 4096:
+        return False
+    prefix = "/v1/titles/search/"
+    if path.startswith(prefix):
+        try:
+            raw = unquote(path[len(prefix):], errors="strict")
+        except (ValueError, UnicodeError):
+            return False
+        return (1 <= len(raw) <= 300 and raw.strip() == raw
+                and raw not in (".", "..") and not any(c in raw for c in "/\\")
+                and all(ord(c) >= 32 and ord(c) != 127 for c in raw)
+                and path == prefix + quote(raw, safe=""))
+    prefix = "/v1/subtitles/movie/"
+    return (path.startswith(prefix) and len(path[len(prefix):]) <= 256
+            and bool(_SUBTIS_SLUG.fullmatch(path[len(prefix):])))
+
+
+def subtis_configured(env=None):
+    env = os.environ if env is None else env
+    return (env.get("MOVIE_SEARCH_ENABLED", "0") == "1"
+            and env.get("SUBTIS_ENABLED", "0") == "1"
+            and env.get("WYZIE_ALL_SOURCES", "0") != "1"
+            and bool(_SUBTIS_STORAGE.fullmatch(env.get("SUBTIS_STORAGE_HOST", ""))))
+
+
+def _subtis_storage_target(location, host):
+    """One documented public subtitle-bucket hop, never an arbitrary redirect."""
+    if not isinstance(location, str) or len(location) > 4096 or not _SUBTIS_STORAGE.fullmatch(host):
+        raise ProviderError("Unapproved subtitle download target")
+    try:
+        u = urlsplit(location)
+        prefix = "/storage/v1/object/public/subtitles/"
+        if (u.scheme != "https" or u.netloc != host or u.fragment
+                or not u.path.startswith(prefix) or any(ord(c) <= 32 or ord(c) == 127 for c in location)
+                or "\\" in location):
+            raise ValueError
+        filename = unquote(u.path[len(prefix):], errors="strict")
+        if (not 1 <= len(filename) <= 1024 or filename in (".", "..")
+                or any(c in filename for c in "/\\%") or not filename.lower().endswith(".srt")
+                or any(ord(c) < 32 or ord(c) == 127 for c in filename)):
+            raise ValueError
+        params = parse_qsl(u.query, strict_parsing=True, keep_blank_values=True, max_num_fields=1) if u.query else []
+        if params and (params[0][0] != "download" or len(params[0][1]) > 1024
+                       or any(c in params[0][1] for c in "/\\")
+                       or any(ord(c) < 32 or ord(c) == 127 for c in params[0][1])):
+            raise ValueError
+        return u.path + ("?" + u.query if u.query else "")
+    except (ValueError, TypeError, UnicodeError):
+        raise ProviderError("Unapproved subtitle download target") from None
+
+
+def _subtis_download(subtitle_id, storage_host):
+    if not isinstance(subtitle_id, str) or not _SUBTIS_ID.fullmatch(subtitle_id):
+        raise ProviderError("Invalid subtitle ID")
+    if not _SUBTIS_STORAGE.fullmatch(storage_host):
+        raise ProviderConfigError("Provider not configured")
+    host, target = _SUBTIS_HOST, "/v1/subtitle/link/" + subtitle_id
+    for hop in range(2):
+        conn = http.client.HTTPSConnection(host, timeout=15, context=ssl.create_default_context())
+        try:
+            conn.request("GET", target, headers={"Accept":"text/plain, application/x-subrip, application/octet-stream",
+                         "Accept-Encoding":"identity", "User-Agent":"Subot v1.0"})
+            res = conn.getresponse()
+            if hop == 0 and res.status in (302, 303, 307, 308):
+                target = _subtis_storage_target(res.getheader("Location"), storage_host)
+                host = storage_host
+                continue
+            if res.status in (401,403):
+                raise ProviderAuthError("Download authorization failed", http_status=res.status)
+            if res.status in (402,429):
+                raise ProviderRateLimitError("Download rate limited", http_status=res.status)
+            if res.status != 200:
+                raise ProviderError("Download HTTP failure", http_status=res.status)
+            if (res.getheader("Content-Encoding") or "identity").lower() != "identity":
+                raise ProviderError("Unexpected HTTP content encoding")
+            length = res.getheader("Content-Length")
+            if length is not None and (not length.isascii() or not length.isdigit() or len(length)>12 or int(length)>MAX_DOWNLOAD):
+                raise ProviderError("Download size invalid")
+            data = res.read(MAX_DOWNLOAD+1)
+            if not data or len(data)>MAX_DOWNLOAD or (length is not None and len(data)!=int(length)):
+                raise ProviderError("Download size invalid")
+            return data
+        except (OSError, http.client.HTTPException, ValueError):
+            raise ProviderError("Download transport failure") from None
+        finally:
+            conn.close()
+    raise ProviderError("Unapproved subtitle download target")
+
+
+class SubtisProvider(SubtitleProvider):
+    """Additional Spanish movie source discovered in Subliminal 2.8.
+
+    Use the documented title/list API instead of the filename/hash cascade,
+    since the latter cannot establish canonical identity for title-only search.
+    """
+    key = "subtis"
+
+    def __init__(self, env=None, transport=request_json, download_transport=_subtis_download):
+        env = os.environ if env is None else env
+        self._enabled = subtis_configured(env)
+        self._storage_host = env.get("SUBTIS_STORAGE_HOST", "")
+        self._transport, self._download_transport = transport, download_transport
+
+    def configured(self):
+        return self._enabled
+
+    def _request(self, path):
+        if not self.configured():
+            raise ProviderConfigError("Provider not configured")
+        if not _subtis_api_path(path):
+            raise ProviderError("Unapproved API endpoint")
+        return self._transport(_SUBTIS_HOST, path, {}, {"Accept":"application/json",
+                             "Accept-Encoding":"identity","User-Agent":"Subot v1.0"})
+
+    @staticmethod
+    def _match_title(row, movie):
+        if not isinstance(row,dict) or row.get("type")!="movie" or not movie.imdb_id or movie.year is None:
+            return None
+        if row.get("imdb_id") != movie.imdb_id or _number(row.get("year")) != movie.year:
+            return None
+        slug = row.get("slug")
+        if not isinstance(slug,str) or len(slug)>256 or not _SUBTIS_SLUG.fullmatch(slug):
+            return None
+        identity = _identity(dict(row,name=row.get("title_name")),movie)
+        return slug if identity is not None else None
+
+    def search(self, movie):
+        if not self.configured():
+            raise ProviderConfigError("Provider not configured")
+        if not movie.imdb_id or movie.year is None:
+            return ProviderBatch((),True)
+        data = self._request("/v1/titles/search/"+quote(movie.title,safe=""))
+        if not isinstance(data,dict) or not isinstance(data.get("results"),list) or len(data["results"])>1000:
+            raise ProviderError("Unexpected provider response")
+        slugs = {slug for row in data["results"] if (slug:=self._match_title(row,movie))}
+        if len(slugs)!=1:
+            return ProviderBatch((),True)
+        slug = next(iter(slugs))
+        data = self._request("/v1/subtitles/movie/"+slug)
+        if not isinstance(data,dict) or self._match_title(data.get("title"),movie)!=slug:
+            raise ProviderError("Subtis movie identity mismatch")
+        rows = data.get("results")
+        if not isinstance(rows,list) or len(rows)>1000:
+            raise ProviderError("Unexpected provider response")
+        found = {}
+        partial = _number(data.get("total"))!=len(rows)
+        for row in rows:
+            if not isinstance(row,dict):
+                partial=True
+                continue
+            sub, group = row.get("subtitle"), row.get("subtitle_group")
+            if not isinstance(sub,dict) or not isinstance(group,dict):
+                partial=True
+                continue
+            # Only the independently identified SubDivX upstream, not the
+            # SubDL files already present in the existing source registry.
+            if group.get("subtitle_group_name")!="SubDivX" or sub.get("is_valid") is not True:
+                continue
+            if any(sub.get(k) not in (None,0,"0") for k in ("current_season","current_episode")):
+                continue
+            if any(sub.get(k) not in (None,False,0,"0","") for k in ("ai_translated","machine_translated","foreign_only")):
+                continue
+            language = sub.get("language")
+            if language is not None and (not normalize_language(language) or normalize_language(language).code!="es"):
+                continue
+            sid = str(sub.get("id")) if type(sub.get("id")) is int else ""
+            filename = sub.get("subtitle_file_name")
+            if (not _SUBTIS_ID.fullmatch(sid) or sub.get("subtitle_link")!="https://api.subt.is/v1/subtitle/link/"+sid
+                    or not isinstance(filename,str) or not filename.lower().endswith(".srt")
+                    or _explicit_episode_release(filename)):
+                partial=True
+                continue
+            candidate = SubtitleCandidate(movie,"es",sid," ".join(filename.split())[:300],
+                                          upstream_source="subdivx")
+            found.setdefault(sid,candidate)
+        return ProviderBatch(tuple(found.values()),partial)
+
+    def download(self, candidate):
+        if (not self.configured() or not isinstance(candidate,SubtitleCandidate)
+                or candidate.language!="es" or candidate.upstream_source!="subdivx"
+                or not isinstance(candidate.subtitle_id,str) or not _SUBTIS_ID.fullmatch(candidate.subtitle_id)):
+            raise ProviderError("Invalid Subtis candidate")
+        # Re-establish title and source association before requesting the file.
+        if candidate not in self.search(candidate.movie).candidates:
+            raise ProviderError("Subtis candidate no longer verified")
+        return validate_payload(self._download_transport(candidate.subtitle_id,self._storage_host),"es")
+
+
 def build_provider_registry():
     """Local constructors only; independent configured sources share global ranking."""
     return ProviderRegistry((SubdlProvider(), SubSourceProvider(), WyzieProvider(),
-                             OpenSubtitlesProvider(), PodnapisiProvider()))
+                             OpenSubtitlesProvider(), PodnapisiProvider(), SubtisProvider()))

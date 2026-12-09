@@ -76,13 +76,23 @@ class WyzieTests(unittest.TestCase):
         self.assertFalse(p.search(MOVIE).incomplete)
         self.assertEqual(self.calls[0][2]["source"],"all")
 
-    def test_environment_registry_and_no_network(self):
-        with patch.dict(os.environ,{"SUBDL_API_KEY":"a","SUBSOURCE_API_KEY":"b",
-                                   "WYZIE_API_KEY":"c","WYZIE_ALL_SOURCES":"1"},clear=True):
+    @patch("subtitle_providers.http.client.HTTPSConnection")
+    def test_environment_registry_and_no_network(self, connection):
+        env = {"SUBDL_API_KEY":"a","SUBSOURCE_API_KEY":"b",
+               "WYZIE_API_KEY":"c","WYZIE_ALL_SOURCES":"1",
+               "MOVIE_SEARCH_ENABLED":"1","SUBTIS_ENABLED":"1",
+               "SUBTIS_STORAGE_HOST":"abcdefghijklmnopqrst.supabase.co"}
+        with patch.dict(os.environ,env,clear=True):
             r=build_provider_registry()
-            self.assertEqual([p.key for p in r.providers],["subdl","subsource","wyzie","opensubtitles","podnapisi"])
+            self.assertEqual([p.key for p in r.providers],["subdl","subsource","wyzie","opensubtitles","podnapisi","subtis"])
             self.assertTrue(all(p.configured() for p in r.providers[:3]))
             self.assertTrue(r.providers[2]._all_sources)
+            self.assertFalse(r.providers[5].configured())
+        with patch.dict(os.environ,dict(env,WYZIE_ALL_SOURCES="0"),clear=True):
+            r=build_provider_registry()
+            self.assertFalse(r.providers[2]._all_sources)
+            self.assertTrue(r.providers[5].configured())
+        connection.assert_not_called()
 
     def test_global_arabic_over_english_from_subdl(self):
         data={"status":True,"results":[{"tmdb_id":42,"type":"movie","year":2010}],
