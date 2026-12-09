@@ -72,6 +72,7 @@ def smart_audio_format(info):
     if any(f.get("has_drm") is not False for f in audio):
         return LEGACY_FORMAT
     eligible = []
+    low_bitrate = []
     for f in audio:
         fmt = f.get("format_id")
         abr = f.get("abr")
@@ -82,17 +83,28 @@ def smart_audio_format(info):
                 or not isinstance(codec, str) or not codec.lower().startswith(_AUDIO_CODECS)
                 or f.get("protocol") not in ("http", "https") or f.get("has_drm") is not False
                 or f.get("fragments") is not None or f.get("manifest_url")
-                or not _number(abr) or not 64 <= abr <= 160
+                or not _number(abr) or not 0 < abr <= 160
                 or type(size) is not int or size <= 0
                 or not _number(f.get("asr")) or f["asr"] < 16000
                 or type(f.get("audio_channels")) is not int or f["audio_channels"] not in (1, 2)):
-            continue
-        eligible.append(f)
-    if len(eligible) != len(audio) or len({f["format_id"] for f in eligible}) != len(eligible):
+            return LEGACY_FORMAT
+        if abr < 64:
+            low_bitrate.append(f)
+        else:
+            eligible.append(f)
+    if len(eligible) < 2 or len({f["format_id"] for f in eligible}) != len(eligible):
         return LEGACY_FORMAT
     # Compare only identical codec, sampling rate and channel count so
     # byte savings cannot come from switching track/codec or sample rate.
     reference = max(eligible, key=lambda f: (f["abr"], f["filesize"]))
+    # A well-described, lower-bitrate rendition must not veto two useful
+    # alternatives. It is never selected. All the track/transport/DRM checks
+    # above still apply to it; it must match the reference's audio properties.
+    # Unknown or different audio remains ambiguous and keeps the legacy path.
+    if any(f["acodec"] != reference["acodec"] or f["asr"] != reference["asr"]
+           or f["audio_channels"] != reference["audio_channels"]
+           or f["filesize"] >= reference["filesize"] for f in low_bitrate):
+        return LEGACY_FORMAT
     peers = [f for f in eligible if f["acodec"] == reference["acodec"]
              and f["asr"] == reference["asr"] and f["audio_channels"] == reference["audio_channels"]
              and f["abr"] >= max(80, reference["abr"] * .75)]

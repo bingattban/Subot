@@ -77,6 +77,23 @@ class SmartAudioTests(unittest.TestCase):
         for changes in ({"abr": 10**1000}, {"asr": 10**1000}, {"audio_channels": True}):
             self.assertEqual(smart_audio_format({"formats": [dict(tracks[0], **changes), tracks[1]]}), LEGACY_FORMAT)
 
+    def test_known_low_bitrate_does_not_block_safe_savings(self):
+        tracks = [audio("low", 48, 300), audio("a", 120, 750),
+                  audio("b", 160, 1000)]
+        self.assertEqual(smart_audio_format({"formats": tracks}), "a/" + LEGACY_FORMAT)
+        self.assertEqual(smart_audio_format({"formats": tracks[:1] + tracks[2:]}), LEGACY_FORMAT)
+
+    def test_low_bitrate_must_still_match_reference_and_track_constraints(self):
+        tracks = [audio("a", 120, 750), audio("b", 160, 1000)]
+        for changes in ({"language": "fr"}, {"language": None}, {"has_drm": True},
+                        {"audio_track": "alternate"}, {"acodec": "aac"},
+                        {"asr": 44100}, {"audio_channels": 1}, {"filesize": 1000},
+                        {"filesize": None}, {"protocol": "m3u8_native"},
+                        {"format_id": "a"}, {"abr": 0}, {"abr": float("nan")}):
+            low = dict(audio("low", 48, 300), **changes)
+            with self.subTest(changes=changes):
+                self.assertEqual(smart_audio_format({"formats": [low] + tracks}), LEGACY_FORMAT)
+
     def test_manifest(self):
         from runtime_safety import FINGERPRINT_FILES
         from tools.publish_space import MANAGED, PRIVATE
