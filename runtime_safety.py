@@ -220,7 +220,7 @@ def report_polling_error(update, error, logger):
 
 # A dedicated structured event buffer, not a logging handler. Never retain raw
 # LogRecords, exceptions, requests, filenames, titles, transcript text or IDs.
-_EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi",
+_EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis",
                             "tmdb","omdb","video","telegram"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
                            "translate","delivery","polling","processing","relay","relay_worker","job_timing"))
