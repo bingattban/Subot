@@ -13,6 +13,7 @@ from runtime_safety import python_runtime, source_fingerprint
 from cloudflare_core import RelaySettings
 from browser_client import BrowserSettings
 from smart_audio import smart_audio_enabled
+from subtitle_providers import subtis_configured
 
 
 def result(name, status, detail=''):
@@ -104,6 +105,7 @@ def movie_search_configuration(env=None):
         "wyzie_all": env.get("WYZIE_ALL_SOURCES", "0") == "1",
         "opensubtitles": env.get("OPENSUBTITLES_ENABLED", "1") == "1" and all(present(k) for k in ("OPENSUBTITLES_API_KEY","OPENSUBTITLES_USERNAME","OPENSUBTITLES_PASSWORD")),
         "podnapisi": env.get("MOVIE_SEARCH_ENABLED", "0") == "1" and env.get("PODNAPISI_ENABLED", "1") == "1",
+        "subtis": subtis_configured(env),
     }
 
 
@@ -114,8 +116,9 @@ def render_movie_search_configuration(env=None):
                        ("SubSource", "subsource"), ("Wyzie", "wyzie"), ("OpenSubtitles API", "opensubtitles")):
         lines.append(label + ": " + ("مفتاح مهيأ" if state[key] else "غير مهيأ"))
     lines.append("Podnapisi: " + ("مفعّل (دون مفتاح)" if state["podnapisi"] else "غير مفعّل"))
+    lines.append("Subtis (Subliminal): " + ("مهيأ محلياً؛ الاتصال غير مختبر" if state["subtis"] else "غير مفعّل"))
     lines.append("Wyzie — جميع المصادر: " + ("مفعّل" if state["wyzie_all"] else "غير مفعّل"))
-    if state["enabled"] and not ((state["metadata"] or state["omdb"]) and any(state[k] for k in ("subdl","subsource","wyzie","opensubtitles","podnapisi"))):
+    if state["enabled"] and not ((state["metadata"] or state["omdb"]) and any(state[k] for k in ("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis"))):
         lines.append("إعدادات البحث غير مكتملة.")
     lines.append("وجود المفتاح لا يثبت صلاحية الاتصال بالخدمة.")
     return "\n".join(lines)
