@@ -5,12 +5,11 @@ deliberately unavailable until phase 64. No playlist expansion or site search.
 """
 from dataclasses import dataclass, field
 import hashlib
-import math
 import re
 import secrets
 import time
 
-from video_duration import MAX_VIDEO_SECONDS
+from video_duration import MAX_VIDEO_SECONDS, VideoDurationError, require_single_video, duration_seconds
 
 CALLBACK_PATTERN = r"^vs:"
 TTL = 300
@@ -31,10 +30,9 @@ class Candidate:
 
 
 def candidate_from_info(info, original_url):
-    if (not isinstance(info, dict) or info.get("_type", "video") != "video"
-            or info.get("entries") is not None or info.get("is_live")
-            or info.get("live_status") in ("is_live", "is_upcoming", "post_live")
-            or info.get("has_drm") or info.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth")):
+    try:
+        require_single_video(info)
+    except VideoDurationError:
         return None
     source = info.get("extractor_key") or info.get("extractor")
     media_id = info.get("id")
@@ -45,13 +43,7 @@ def candidate_from_info(info, original_url):
     # Bind to the original URL and actual extractor identity; never store a
     # signed media URL or provider headers in a Telegram callback.
     identity = hashlib.sha256((source.lower() + "\0" + media_id + "\0" + original_url).encode("utf-8", errors="surrogatepass")).hexdigest()
-    raw = info.get("duration")
-    try:
-        seconds = float(raw) if not isinstance(raw, bool) else None
-        if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
-            seconds = None
-    except (ValueError, TypeError, OverflowError):
-        seconds = None
+    seconds = duration_seconds(info.get("duration"))
     title = info.get("title")
     title = " ".join(title.split())[:180] if isinstance(title, str) else ""
     title = "".join(c for c in title if c.isprintable())
