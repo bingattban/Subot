@@ -184,6 +184,12 @@ def render_diagnostics(service, checks):
     gpu = getattr(service, 'zero_gpu', None)
     gpu_state = {'ready': 'مهيأ تجريبيا', 'success': 'نجح آخر طلب', 'fallback': 'CPU بديل'}
     lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
+    modes = {"standard": "الاعتيادي", "fast": "السريع (تجريبي)", "quality": "الجودة (تجريبي)"}
+    mode = getattr(service, "processing_mode", None)
+    beam = getattr(service, "whisper_beam", None)
+    batch = getattr(service, "whisper_batch_size", None)
+    if isinstance(mode, str) and mode in modes and type(beam) is int and type(batch) is int:
+        lines.append(f"وضع المعالجة: {modes[mode]} | Beam: {beam} | Batch: {batch}")
     from asr_metrics import asr_metrics
     lines.extend(asr_metrics.render())
     lines.append('الاستئناف: ' + ('مهيأ محليا' if service.resume_store.path else 'غير متاح'))
