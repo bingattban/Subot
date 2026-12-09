@@ -19,7 +19,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from long_audio import LongAudio, ChunkFallbackError
 from resume_store import ResumeStore, FORMATS, digest
-from subtitle_quality import context_groups, timing_parts
+from subtitle_quality import context_groups, timing_parts, usable_translation
+from personal_glossary import PersonalGlossary
 from zero_gpu import CHUNK_SECONDS, GPUCooldownActive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,6 +119,7 @@ def service_harness():
     env={"ProgressCallback":object,"Dict":Dict,"List":List,"Tuple":Tuple,
          "hashlib":hashlib,"islice":islice,"digest":digest,"re":re,"os":os,"Path":Path,
          "timing_parts":timing_parts,"context_groups":context_groups,
+         "usable_translation":usable_translation,
          "_TRANSLATION_SOURCES":ContextVar("fixture_sources",default=set()),"_used_source":Mock()}
     cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=nodes,decorator_list=[])
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),
@@ -137,6 +139,10 @@ class FiveHourTranslationDeliveryTests(IsolatedAsyncioTestCase):
                 service.resume_store=ResumeStore(db)
                 service._normalize_lang=lambda lang:lang
                 service.context_translation=True
+                # Match the real service's glossary configuration without
+                # loading any private owner data into the integration test.
+                service.personal_glossary=PersonalGlossary(root/"empty-personal-glossary.json")
+                service.use_glossary=False
                 service.opus_batch_size=16
                 service._opus_fallback=False
                 service._cache_key=lambda *args:digest(args)
