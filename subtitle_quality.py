@@ -21,7 +21,8 @@ def timing_parts(timing):
 
 def context_groups(blocks: Iterable, enabled=True, protected=None):
     """Join adjacent unfinished cues conservatively. No invented sub-cue alignment.
-    Preserve outer timestamps and never merge dialogue/speaker changes or overlaps.
+    Preserve outer timestamps; stop at explicit dialogue boundaries, protected
+    phrases and overlaps.
     Limits here govern sentence grouping, not video length or processing time.
     """
     current = None
@@ -40,9 +41,6 @@ def context_groups(blocks: Iterable, enabled=True, protected=None):
             continuation = (enabled and not boundary and not prev_boundary and count < 3 and 0 <= start-prev_end <= 350
                 and end-prev_start <= 6500 and len(prev_text)+len(text) <= 150
                 and not re.search(r'[.!?؟…:]["\'”»)]?$', prev_text)
-                and not re.match(r'^[-–—\[<(♪♫]', text)
-                and not re.match(r'^[-–—\[<(♪♫]', prev_text)
-                and not re.match(r'^\w{1,20}:\s', text)
                 and not re.search(r'\n|<[^>]+>', prev_text+' '+text)
                 and bool(re.match(r'^[a-z]', text)))
             if continuation:
