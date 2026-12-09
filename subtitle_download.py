@@ -308,14 +308,18 @@ def _validate_vtt(data, language):
         if end <= start or not caption.strip() or any(c in caption for c in "<>&{}\\"):
             raise ProviderError("Invalid subtitle content")
         expected.append((start, end, caption))
+    return _convert_plain_subtitle(text, "vtt", expected, language)
+
+
+def _convert_plain_subtitle(text, format_name, expected, language):
+    """Require one-to-one text and millisecond timing through serialization."""
     try:
         import pysubs2
-        subs = pysubs2.SSAFile.from_string(text, format_="vtt")
+        subs = pysubs2.SSAFile.from_string(text, format_=format_name)
         actual = [(cue.start, cue.end, cue.plaintext) for cue in subs]
-        if actual != expected:
+        if actual != expected or any(cue.is_comment for cue in subs):
             raise ValueError("Cue conversion mismatch")
         converted = subs.to_string("srt").encode("utf-8")
-        # Verify the serialization itself, not only the parser.
         roundtrip = pysubs2.SSAFile.from_string(converted.decode("utf-8"), format_="srt")
         if [(cue.start, cue.end, cue.plaintext) for cue in roundtrip] != expected:
             raise ValueError("Cue serialization mismatch")
@@ -324,10 +328,131 @@ def _validate_vtt(data, language):
     return validate_srt(converted, language)
 
 
+_ASS_STAMP = re.compile(r"(\d{1,3}):([0-5]\d):([0-5]\d)\.(\d{2})")
+_ASS_EVENTS = "Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+_SSA_EVENTS = "Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+_ASS_STYLES = ("Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+               "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
+               "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding")
+_SSA_STYLES = ("Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, "
+               "Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, "
+               "AlphaLevel, Encoding")
+
+
+def _ass_fields(line):
+    return [field.strip() for field in line.split(",")]
+
+
+def _validate_ass(data, language, declared_format=None):
+    """Plain dialogue only: preserve words and timing, not visual styling."""
+    if not isinstance(data, bytes) or not 0 < len(data) <= MAX_SRT:
+        raise ProviderError("Invalid subtitle size")
+    lang = normalize_language(language)
+    if lang is None:
+        raise ProviderError("Unknown subtitle language")
+    text = _decode(data, lang.code).replace("\r\n", "\n").replace("\r", "\n").strip()
+    sections = {}
+    section = None
+    for line in text.split("\n"):
+        if not line.strip() or line.lstrip().startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+            if section in sections or section not in ("[Script Info]", "[V4+ Styles]", "[V4 Styles]", "[Events]"):
+                raise ProviderError("Invalid subtitle content")
+            sections[section] = []
+        elif section is None:
+            raise ProviderError("Invalid subtitle content")
+        else:
+            sections[section].append(line)
+    format_name = "ass" if "[V4+ Styles]" in sections else "ssa"
+    style_section = "[V4+ Styles]" if format_name == "ass" else "[V4 Styles]"
+    if (list(sections) != ["[Script Info]", style_section, "[Events]"]
+            or (declared_format is not None and declared_format != format_name)):
+        raise ProviderError("Invalid subtitle content")
+
+    # Reject unknown timing-affecting script metadata. Global typography is
+    # not represented in SRT; no alternate styles or per-cue effects allowed.
+    metadata = {}
+    allowed = {"Title", "ScriptType", "WrapStyle", "ScaledBorderAndShadow", "YCbCr Matrix",
+               "PlayResX", "PlayResY", "LayoutResX", "LayoutResY", "Timer", "Collisions",
+               "Original Script", "Original Translation", "Original Editing", "Original Timing",
+               "Synch Point", "Script Updated By", "Update Details"}
+    for line in sections["[Script Info]"]:
+        key, sep, value = line.partition(":")
+        if not sep or key not in allowed or key in metadata:
+            raise ProviderError("Invalid subtitle content")
+        metadata[key] = value.strip()
+    if metadata.get("ScriptType") != ("v4.00+" if format_name == "ass" else "v4.00"):
+        raise ProviderError("Invalid subtitle content")
+    if ("Synch Point" in metadata and metadata["Synch Point"]
+            or "Timer" in metadata and not re.fullmatch(r"100(?:\.0+)?", metadata["Timer"])):
+        raise ProviderError("Invalid subtitle timing")
+
+    styles = sections[style_section]
+    fields = _ass_fields(_ASS_STYLES if format_name == "ass" else _SSA_STYLES)
+    if (len(styles) != 2 or not styles[0].startswith("Format:")
+            or _ass_fields(styles[0][7:]) != fields or not styles[1].startswith("Style:")):
+        raise ProviderError("Invalid subtitle content")
+    values = _ass_fields(styles[1][6:])
+    if len(values) != len(fields):
+        raise ProviderError("Invalid subtitle content")
+    style = dict(zip(fields, values))
+    if style["Name"] != "Default" or style["Alignment"] != "2":
+        raise ProviderError("Invalid subtitle content")
+    for field, value in style.items():
+        if field in ("Name", "Fontname"):
+            if not value or any(c in value for c in "<>&{}\\"):
+                raise ProviderError("Invalid subtitle content")
+        elif field.endswith("Colour"):
+            if not re.fullmatch(r"(?:&H[0-9A-Fa-f]{1,8}&?|-?\d{1,10})", value):
+                raise ProviderError("Invalid subtitle content")
+        elif not re.fullmatch(r"-?\d{1,6}(?:\.\d{1,6})?", value):
+            raise ProviderError("Invalid subtitle content")
+    if (format_name == "ass" and (float(style["Angle"]) != 0
+            or float(style["ScaleX"]) != 100 or float(style["ScaleY"]) != 100)
+            or format_name == "ssa" and float(style["AlphaLevel"]) != 0):
+        raise ProviderError("Invalid subtitle content")
+
+    events = sections["[Events]"]
+    fields = _ass_fields(_ASS_EVENTS if format_name == "ass" else _SSA_EVENTS)
+    if (not 2 <= len(events) <= MAX_CUES + 1 or not events[0].startswith("Format:")
+            or _ass_fields(events[0][7:]) != fields):
+        raise ProviderError("Invalid subtitle content")
+    expected = []
+    for line in events[1:]:
+        if not line.startswith("Dialogue:"):
+            raise ProviderError("Invalid subtitle cue")
+        parts = line[len("Dialogue:"):].lstrip(" ").split(",", 9)
+        if len(parts) != 10:
+            raise ProviderError("Invalid subtitle cue")
+        layer, start, end, style_name, actor, left, right, vertical, effect = [v.strip() for v in parts[:9]]
+        caption = parts[9]
+        if (layer != ("0" if format_name == "ass" else "Marked=0")
+                or style_name != "Default" or actor or effect
+                or any(not re.fullmatch(r"0{1,4}", value) for value in (left, right, vertical))):
+            raise ProviderError("Invalid subtitle cue")
+        stamps = [_ASS_STAMP.fullmatch(value) for value in (start, end)]
+        if any(stamp is None for stamp in stamps):
+            raise ProviderError("Invalid subtitle timing")
+        start_ms, end_ms = (_ms((*stamp.groups()[:3], stamp.group(4)+"0")) for stamp in stamps)
+        # Only hard line breaks have an unambiguous SRT equivalent.
+        # Never drop inline overrides, drawings, karaoke or positioning.
+        caption = caption.replace(r"\N", "\n")
+        if (end_ms <= start_ms or any(c in caption for c in "<>&{}\\")
+                or any(not part.strip() for part in caption.split("\n"))):
+            raise ProviderError("Invalid subtitle content")
+        expected.append((start_ms, end_ms, caption))
+    return _convert_plain_subtitle(text, format_name, expected, language)
+
+
 def _validate_subtitle(data, language):
-    # Detect only an explicit WebVTT header; malformed SRT remains rejected.
+    # Detect only explicit format headers; malformed SRT remains rejected.
     if data.startswith((b"WEBVTT\n", b"WEBVTT\r\n", b"\xef\xbb\xbfWEBVTT\n", b"\xef\xbb\xbfWEBVTT\r\n")):
         return _validate_vtt(data, language)
+    if data.startswith((b"[Script Info]\n", b"[Script Info]\r\n",
+                        b"\xef\xbb\xbf[Script Info]\n", b"\xef\xbb\xbf[Script Info]\r\n")):
+        return _validate_ass(data, language)
     return validate_srt(data, language)
 
 
@@ -349,14 +474,21 @@ def validate_payload(data, language):
                         or ".." in name.split("/") or stat.S_ISLNK(m.external_attr >> 16)
                         or m.flag_bits & 1):
                     raise ProviderError("Unsafe archive member")
-                if m.is_dir() or not name.lower().endswith((".srt", ".vtt")):
+                if m.is_dir() or not name.lower().endswith((".srt", ".vtt", ".ass", ".ssa")):
                     continue
                 if m.file_size > MAX_SRT or m.file_size > max(1,m.compress_size)*200:
                     raise ProviderError("Archive expansion limit exceeded")
                 with archive.open(m) as stream:
                     content = stream.read(MAX_SRT+1)
                 try:
-                    output.add(_validate_vtt(content, language) if name.lower().endswith(".vtt") else validate_srt(content, language))
+                    suffix = name.rsplit(".", 1)[-1].lower()
+                    if suffix in ("ass", "ssa"):
+                        validated = _validate_ass(content, language, suffix)
+                    elif suffix == "vtt":
+                        validated = _validate_vtt(content, language)
+                    else:
+                        validated = validate_srt(content, language)
+                    output.add(validated)
                 except ProviderError:
                     continue
                 if len(output) > 1:
