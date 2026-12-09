@@ -260,7 +260,7 @@ class SubtitleService:
 
     def _memory_namespace(self, opus_revision):
         return hashlib.sha256(repr((
-            "subot-v10-pivot" if self.nllb.revision == "off" else "subot-v10-pivot:" + self.nllb.revision, opus_revision, self.argos_version, self.model_revision,
+            "subot-v11-context-boundaries" if self.nllb.revision == "off" else "subot-v11-context-boundaries:" + self.nllb.revision, opus_revision, self.argos_version, self.model_revision,
             self.local_argos_revision, self.personal_glossary.revision,
             self.glossary_revision, self.use_glossary, self.context_translation, TRANSLATION_VALIDATION_REVISION,
         )).encode("utf-8")).hexdigest()
@@ -1443,13 +1443,39 @@ class SubtitleService:
 
         block_index = 0
         resume_key = self._cache_key("translation-checkpoint-v1", hashlib.sha256(srt_content.encode()).hexdigest(), source)
-        groups = iter(context_groups(blocks, self.context_translation and source == "en"))
+        def approved(text):
+            clean = " ".join(text.split())
+            value = self.personal_glossary.lookup(clean, source)
+            if value is not None:
+                return value
+            if self.use_glossary:
+                return self.translation_memory.lookup_glossary(clean, source)
+            return None
+
+        def valid_batch(values, batch):
+            if not isinstance(values, (list, tuple)) or len(values) != len(batch):
+                return False
+            for (_, text, _), value in zip(batch, values):
+                trusted = approved(text)
+                if trusted is not None and trusted != "":
+                    # Owner-approved exact translations remain authoritative,
+                    # including names or intentional non-Arabic phrases.
+                    if not isinstance(value, str) or not value.strip() or value != trusted:
+                        return False
+                elif not usable_translation(text, value, source):
+                    return False
+            return True
+
+        groups = iter(context_groups(blocks, self.context_translation and source == "en",
+                                     protected=lambda text: bool(approved(text))))
         while True:
             batch = list(islice(groups, self.opus_batch_size))
             if not batch:
                 break
             batch_key = digest([resume_key, block_index, batch])
             translations = self.resume_store.read_batch(batch_key, len(batch))
+            if translations is not None and not valid_batch(translations, batch):
+                translations = None
             if translations is not None:
                 _used_source("دفعات محفوظة")
             if translations is None:
@@ -1458,8 +1484,8 @@ class SubtitleService:
                 # Argos as the per-phrase engine, and persist validated
                 # translations in one transaction instead of one per cue.
                 translations = self._translate_batch_fast([text for _, text, _ in batch], source)
-                if len(translations) != len(batch) or any(not isinstance(t, str) or not t.strip() for t in translations):
-                    raise RuntimeError("Incomplete translation batch")
+                if not valid_batch(translations, batch):
+                    raise RuntimeError("Incomplete or invalid translation batch")
                 # A fallback must never be persisted as primary-model output.
                 if not self._opus_fallback:
                     self.resume_store.save_batch(batch_key, translations)
