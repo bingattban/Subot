@@ -199,6 +199,8 @@ class UnifiedTranslationBatchTests(TestCase):
         run=env["_translate_subtitle_content_impl"]
         self.s._has_neural_route.return_value=False
         self.s.context_translation=False
+        self.s.personal_glossary.lookup.return_value=None
+        self.s.use_glossary=False
         self.s.opus_batch_size=16
         self.s._parse_srt_blocks.return_value=[
             ("00:00:01,000 --> 00:00:02,000",[EN]),
