@@ -72,6 +72,25 @@ def read_env_int(name, default):
         return default
 
 
+def processing_profile(beam, batch, mode=None):
+    """Resolve opt-in ASR settings once at service initialization.
+
+    Keep the existing model, translation routes and resource policy.
+    The returned beam/batch values already participate in decoder keys.
+    """
+    if mode is None:
+        mode = os.getenv("SUBOT_PROCESSING_MODE", "standard")
+    if mode not in ("standard", "fast", "quality"):
+        logging.getLogger(__name__).warning(
+            "Invalid SUBOT_PROCESSING_MODE; using standard")
+        mode = "standard"
+    if mode == "fast":
+        return mode, min(beam, 2), batch
+    if mode == "quality":
+        return mode, max(beam, 5), 0
+    return mode, beam, batch
+
+
 def owner_id(value):
     value = (value or '').strip()
     if not value:

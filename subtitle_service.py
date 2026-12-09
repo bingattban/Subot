@@ -41,7 +41,7 @@ from long_video_acquisition import (choose_acquisition, ensure_space, verify_dow
                                     normalize_complete_audio)
 from zero_gpu import PROFILE as GPU_PROFILE, CHUNK_SECONDS as GPU_CHUNK_SECONDS
 from resume_store import ResumeStore, default_path, digest
-from runtime_safety import public_url_syntax, read_env_int, runtime_events
+from runtime_safety import public_url_syntax, read_env_int, runtime_events, processing_profile
 from storage_paths import default_memory_path
 
 logger = logging.getLogger(__name__)
@@ -96,6 +96,10 @@ class SubtitleService:
         if not 0 <= self.whisper_batch_size <= 8:
             self.whisper_batch_size = 0
         self.context_translation = os.getenv("CONTEXT_TRANSLATION", "1") != "0"
+        # Fixed for the lifetime of this service, including resumed jobs.
+        # Use the effective values everywhere, including ASR cache keys.
+        self.processing_mode, self.whisper_beam, self.whisper_batch_size = processing_profile(
+            self.whisper_beam, self.whisper_batch_size)
         self.use_glossary = os.getenv("USE_GLOSSARY", "0") == "1"
         self.hotwords = os.getenv("WHISPER_HOTWORDS", "").strip()
         self.model_revision = os.getenv("MODEL_REVISION", "1")
