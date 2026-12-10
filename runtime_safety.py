@@ -251,7 +251,7 @@ def report_polling_error(update, error, logger):
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis",
                             "tmdb","omdb","video","telegram","subtitle"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
-                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation"))
+                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation","job_stage_timing"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked"))
 _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
@@ -277,7 +277,11 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "gpu_request_ok", "gpu_result_rejected", "gpu_cooldown_skip",
     "cue_order_overlap", "cue_order_span", "cue_order_neighbor",
     "cue_order_budget", "cue_order_remaining", "cue_interval_invalid",
-    "cue_text_empty", "cue_order_repaired"))
+    "cue_text_empty", "cue_order_repaired",
+    "job_stage_queued", "job_stage_validate", "job_stage_metadata",
+    "job_stage_arabic", "job_stage_foreign", "job_stage_download",
+    "job_stage_model", "job_stage_transcribe", "job_stage_prepare_translation",
+    "job_stage_translate", "job_stage_output", "job_stage_cache", "job_stage_send"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
