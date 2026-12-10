@@ -2264,8 +2264,8 @@ class SubtitleService:
                 # Failure to inspect must not reject an otherwise usable file.
                 media_kind = inspect_local_audio(files[0])
                 logger.info("Audio download media: %s", media_kind)
-                runtime_events.record("video", "download", "ok",
-                                      detail=media_kind, byte_count=size)
+                runtime_events.record("video", "media_inspect", "ok" if media_kind != "audio_media_unknown" else "partial",
+                                      detail=media_kind)
                 return str(files[0])
 
             shutil.rmtree(
