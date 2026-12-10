@@ -1,5 +1,8 @@
 """Conservative opt-in audio selection, independent of yt-dlp network access."""
 import math
+import json
+from pathlib import Path
+import subprocess
 import os
 import re
 
@@ -115,3 +118,65 @@ def smart_audio_format(info):
         return LEGACY_FORMAT
     # Strict validated format id, followed by the existing fallback.
     return chosen["format_id"] + "/" + LEGACY_FORMAT
+
+
+# Diagnostic only: no new selection rules, media URLs, or network requests.
+_LOCAL_DEMUXERS = {"m4a":"mov","mp4":"mov","mov":"mov","mp3":"mp3",
+                   "webm":"matroska","mkv":"matroska","opus":"ogg",
+                   "ogg":"ogg","wav":"wav","flac":"flac","avi":"avi","m4v":"mov"}
+
+
+def audio_inventory_counts(info):
+    """Report metadata counts, not proof of accessible or equivalent tracks."""
+    formats = info.get("formats") if isinstance(info, dict) else None
+    if not isinstance(formats, list) or not 1 <= len(formats) <= 512:
+        return None
+    independent = combined = unknown = 0
+    for item in formats:
+        if not isinstance(item, dict):
+            unknown += 1
+            continue
+        audio, video = item.get("acodec"), item.get("vcodec")
+        if audio == "none":
+            continue
+        if not isinstance(audio, str) or audio in ("", "unknown"):
+            unknown += 1
+        elif video == "none":
+            independent += 1
+        elif isinstance(video, str) and video not in ("", "unknown"):
+            combined += 1
+        else:
+            unknown += 1
+    return independent, combined, unknown
+
+
+def inspect_local_audio(path):
+    """Classify completed local media; never change delivery on probe failure."""
+    try:
+        source = Path(path)
+        demuxer = _LOCAL_DEMUXERS.get(source.suffix.lower().lstrip("."))
+        if not demuxer or source.is_symlink() or not source.is_file():
+            return "audio_media_unknown"
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+             "-f", demuxer, "-show_entries", "stream=codec_type", "-of", "json",
+             str(source.resolve())], check=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=10)
+        if len(result.stdout) > 65536:
+            return "audio_media_unknown"
+        data = json.loads(result.stdout)
+        streams = data.get("streams") if isinstance(data, dict) else None
+        if (not isinstance(streams, list) or not 1 <= len(streams) <= 128
+                or any(not isinstance(x, dict) or x.get("codec_type") not in
+                       ("audio", "video", "subtitle", "data", "attachment")
+                       for x in streams)):
+            return "audio_media_unknown"
+        audio = sum(x["codec_type"] == "audio" for x in streams)
+        video = sum(x["codec_type"] == "video" for x in streams)
+        if audio > 1:
+            return "audio_media_multiple_tracks"
+        if audio == 1:
+            return "audio_media_combined" if video else "audio_media_independent"
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        pass
+    return "audio_media_unknown"
