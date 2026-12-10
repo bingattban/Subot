@@ -13,6 +13,7 @@ from unittest import TestCase
 from unittest.mock import Mock, MagicMock, patch
 from video_duration import VideoDurationError, require_video_info, check_audio_duration, FFPROBE_TIMEOUT
 
+from runtime_safety import RuntimeEvents
 from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format, audio_inventory_counts
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -53,7 +54,8 @@ class DownloadReuseTests(TestCase):
         service=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SubtitleService")
         names={"_download_using_job_metadata","_completed_audio_files","_smart_audio_options"}
         nodes=[n for n in service.body if isinstance(n,ast.FunctionDef) and n.name in names]
-        env={"_CURRENT_JOB_ID":self.job,"yt_dlp":SimpleNamespace(YoutubeDL=self.ydl),
+        self.events=RuntimeEvents()
+        env={"runtime_events":self.events,"_CURRENT_JOB_ID":self.job,"yt_dlp":SimpleNamespace(YoutubeDL=self.ydl),
              "deepcopy":deepcopy,"require_video_info":require_video_info,
              "VideoDurationError":VideoDurationError,"logger":logging.getLogger(__name__),
              "shutil":shutil,"LEGACY_FORMAT":LEGACY_FORMAT,
@@ -161,3 +163,22 @@ class DownloadReuseTests(TestCase):
         self.client.extract_info.assert_called_once_with(URL,download=False)
         self.client.process_ie_result.assert_called_once()
         self.assertEqual(opts,{"format":LEGACY_FORMAT})
+
+    def test_report_records_selector_decisions_without_format_ids(self):
+        info = self.audio_inventory()
+        opts = {"format": LEGACY_FORMAT}
+        with patch.dict(os.environ, {"SUBOT_SMART_AUDIO_ENABLED":"0"}):
+            self.assertIs(self.s._smart_audio_options(info, opts), opts)
+        with patch.dict(os.environ, {"SUBOT_SMART_AUDIO_ENABLED":"1"}):
+            self.assertIs(self.s._smart_audio_options({}, opts), opts)
+            custom = {"format":"private-format"}
+            self.assertIs(self.s._smart_audio_options(info, custom), custom)
+            self.assertEqual(self.s._smart_audio_options(info, opts)["format"],
+                             "small/"+LEGACY_FORMAT)
+        report = self.events.report()
+        self.assertIn("audio_selector_disabled | independent=2 combined=0 unknown=0", report)
+        self.assertIn("metadata | partial | audio_selector_legacy", report)
+        self.assertIn("audio_selector_unchanged | independent=2 combined=0 unknown=0", report)
+        self.assertIn("audio_selector_smart | independent=2 combined=0 unknown=0", report)
+        self.assertNotIn("private-format", report)
+        self.assertNotIn("small", report)
