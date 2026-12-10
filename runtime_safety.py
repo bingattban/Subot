@@ -272,7 +272,9 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
     "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
     "audio_media_multiple_tracks", "audio_media_unknown",
-    "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart"))
+    "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
+    "gpu_ticket_failed", "gpu_client_init_failed", "gpu_request_failed",
+    "gpu_request_ok", "gpu_result_rejected", "gpu_cooldown_skip"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
