@@ -32,7 +32,7 @@ from video_duration import (VideoDurationError, require_video_info, require_dura
                             direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES, missing_duration)
 from video_selection import candidate_from_info
 from browser_client import BrowserSettings, resolve_candidates
-from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format
+from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format, audio_inventory_counts, inspect_local_audio
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
 from long_audio import LongAudio, ChunkFallbackError
 from long_video import LongVideoWindows, RATE
@@ -2107,6 +2107,11 @@ class SubtitleService:
 
     @staticmethod
     def _smart_audio_options(info, opts):
+        counts = audio_inventory_counts(info)
+        if counts is None:
+            logger.info("Audio inventory: unknown")
+        else:
+            logger.info("Audio inventory: independent=%d combined=%d unknown=%d", *counts)
         if not smart_audio_enabled() or opts.get("format") != LEGACY_FORMAT:
             return opts
         selector = smart_audio_format(info)
@@ -2255,6 +2260,12 @@ class SubtitleService:
                             size, elapsed, size / elapsed)
                 runtime_events.record("video", "download", "ok", detail="audio_transfer",
                                       elapsed=elapsed, byte_count=size)
+                # Measure actual completed media separately from transfer time.
+                # Failure to inspect must not reject an otherwise usable file.
+                media_kind = inspect_local_audio(files[0])
+                logger.info("Audio download media: %s", media_kind)
+                runtime_events.record("video", "download", "ok",
+                                      detail=media_kind, byte_count=size)
                 return str(files[0])
 
             shutil.rmtree(
