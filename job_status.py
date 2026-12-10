@@ -4,6 +4,7 @@ import math
 import time
 import logging
 import secrets
+from runtime_safety import runtime_events
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class JobStatus:
     _stage_started: float = field(init=False, repr=False)
     _logged_bucket: int = field(default=-1, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
+    _stage_times: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
         self.created = self.clock()
@@ -57,6 +59,14 @@ class JobStatus:
         self.started = self.clock()
         self.note('validate')
 
+    def _accumulate_stage(self, now):
+        # Terminal UI/cleanup time is not processing or delivery time.
+        if self.stage in ("done", "failed"):
+            return
+        elapsed = now - self._stage_started
+        if math.isfinite(elapsed) and elapsed >= 0:
+            self._stage_times[self.stage] = self._stage_times.get(self.stage, 0.0) + elapsed
+
     def note(self, stage, percent=None, engines=()):
         if self._closed:
             return
@@ -65,6 +75,7 @@ class JobStatus:
         stage = stage if isinstance(stage, str) and stage in STAGES else 'validate'
         now = self.clock()
         if stage != self.stage:
+            self._accumulate_stage(now)
             logger.info("Video job %s stage=%s ended elapsed=%.2fs next=%s",
                         self.trace, self.stage, max(0, now-self._stage_started), stage)
             self._stage_started = now
@@ -85,7 +96,14 @@ class JobStatus:
         if self._closed:
             return
         self._closed = True
+        self._accumulate_stage(self.clock())
         outcome = self.stage if self.stage in ("done", "failed") else "ended_without_completion"
+        state = {"done": "ok", "failed": "failed"}.get(outcome, "partial")
+        # Aggregate repeated stage visits once per finished job, not per
+        # progress callback. Outcome describes the job, not each stage.
+        for stage, elapsed in self._stage_times.items():
+            runtime_events.record("video", "job_stage_timing", state,
+                                  detail="job_stage_" + stage, elapsed=elapsed)
         logger.info("Video job %s outcome=%s final_stage=%s elapsed=%.2fs stage_elapsed=%.2fs",
                     self.trace, outcome, self.stage, max(0,self.elapsed()),
                     max(0,self.clock()-self._stage_started))
