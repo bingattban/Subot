@@ -270,7 +270,8 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "worker_schema","worker_size","worker_response",
     "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
-    "audio_decode_pipeline"))
+    "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
+    "audio_media_multiple_tracks", "audio_media_unknown"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
