@@ -13,7 +13,7 @@ from unittest import TestCase
 from unittest.mock import Mock, MagicMock, patch
 from video_duration import VideoDurationError, require_video_info, check_audio_duration, FFPROBE_TIMEOUT
 
-from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format
+from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format, audio_inventory_counts
 
 ROOT=Path(__file__).resolve().parents[1]
 URL="https://example.invalid/video"
@@ -57,7 +57,8 @@ class DownloadReuseTests(TestCase):
              "deepcopy":deepcopy,"require_video_info":require_video_info,
              "VideoDurationError":VideoDurationError,"logger":logging.getLogger(__name__),
              "shutil":shutil,"LEGACY_FORMAT":LEGACY_FORMAT,
-             "smart_audio_enabled":smart_audio_enabled,"smart_audio_format":smart_audio_format}
+             "smart_audio_enabled":smart_audio_enabled,"smart_audio_format":smart_audio_format,
+             "audio_inventory_counts":audio_inventory_counts}
         cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=nodes,decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),"<download>","exec"),env)
         self.s=env["Harness"]()
