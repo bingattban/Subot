@@ -91,6 +91,37 @@ def import_probes(*, gradio=True, zero_gpu=False):
     return checks
 
 
+# Keep these two qualified pins in sync with requirements.txt.
+DOWNLOADER_PINS = {(3, 10): "2026.10.21", (3, 11): "2026.11.23"}
+
+
+def downloader_qualification(version_info=None):
+    """Check installed package metadata, without importing or running yt-dlp."""
+    version_info = sys.version_info if version_info is None else version_info
+    expected = DOWNLOADER_PINS.get(tuple(version_info[:2]))
+    if expected is None:
+        return "unsupported_runtime", None
+    try:
+        actual = importlib.metadata.version("yt-dlp")
+    except importlib.metadata.PackageNotFoundError:
+        return "missing", expected
+    except Exception:
+        return "metadata_unavailable", expected
+    return ("match" if actual == expected else "mismatch"), expected
+
+
+def render_downloader_qualification():
+    state, expected = downloader_qualification()
+    labels = {
+        "match": "مطابق للإصدار المؤهل",
+        "mismatch": "لا يطابق الإصدار المؤهل",
+        "missing": "غير مثبت",
+        "metadata_unavailable": "تعذر قراءة بيانات الحزمة",
+        "unsupported_runtime": "إصدار Python غير مؤهل في CI",
+    }
+    return "yt-dlp: " + labels[state] + (f"؛ المتوقع {expected}" if expected else "")
+
+
 def movie_search_configuration(env=None):
     """Local configuration only. Never return secret values or make requests."""
     env = os.environ if env is None else env
@@ -175,6 +206,7 @@ def render_diagnostics(service, checks):
     lines = ['🔧 فحص التشغيل المحلي', 'Telegram: تم استلام أمر الفحص',
              f'Python: {version} — ' + ('مطابق للهدف 3.11' if expected else 'مختلف عن الهدف 3.11')]
     lines.append('بصمة المصدر v1: ' + source_fingerprint())
+    lines.append(render_downloader_qualification())
     labels = {'SQLite WAL roundtrip': 'اختبار SQLite', 'FFmpeg/FFprobe roundtrip': 'اختبار الصوت FFmpeg'}
     for item in checks:
         if item['check'] in labels:

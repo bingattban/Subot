@@ -25,8 +25,18 @@ class RuntimeStabilityTests(TestCase):
         self.assertEqual(workflow.count("python-version: '3.11'"),2)
         self.assertIn("  compatibility-310:",workflow)
         self.assertEqual(workflow.count("python-version: '3.10'"),1)
-        self.assertIn("assert version('yt-dlp') == '2026.10.21'",workflow)
-        self.assertIn("python -m pip install -r requirements.txt",workflow)
+        # Verify the exact qualified version independently in each dependency
+        # job. The shared function checks installed metadata, not merely the
+        # presence of an import or a version declaration.
+        dependencies = workflow.split("\n  dependencies:\n", 1)[1].split(
+            "\n  compatibility-310:\n", 1)[0]
+        compatibility = workflow.split("\n  compatibility-310:\n", 1)[1]
+        for job, pin in ((dependencies, "2026.11.23"),
+                         (compatibility, "2026.10.21")):
+            with self.subTest(pin=pin):
+                self.assertIn("python -m pip install -r requirements.txt", job)
+                self.assertIn("python -m pip check", job)
+                self.assertIn(f'assert downloader_qualification() == ("match", "{pin}")', job)
 
     def test_real_builder_constructs_ptb_application_offline(self):
         # Construction must not call Telegram; close both HTTP clients.
