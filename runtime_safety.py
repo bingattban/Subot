@@ -249,9 +249,9 @@ def report_polling_error(update, error, logger):
 # A dedicated structured event buffer, not a logging handler. Never retain raw
 # LogRecords, exceptions, requests, filenames, titles, transcript text or IDs.
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis",
-                            "tmdb","omdb","video","telegram"))
+                            "tmdb","omdb","video","telegram","subtitle"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
-                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search"))
+                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked"))
 _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
@@ -274,7 +274,10 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "audio_media_multiple_tracks", "audio_media_unknown",
     "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
     "gpu_ticket_failed", "gpu_client_init_failed", "gpu_request_failed",
-    "gpu_request_ok", "gpu_result_rejected", "gpu_cooldown_skip"))
+    "gpu_request_ok", "gpu_result_rejected", "gpu_cooldown_skip",
+    "cue_order_overlap", "cue_order_span", "cue_order_neighbor",
+    "cue_order_budget", "cue_order_remaining", "cue_interval_invalid",
+    "cue_text_empty", "cue_order_repaired"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
