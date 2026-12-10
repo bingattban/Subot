@@ -2112,13 +2112,22 @@ class SubtitleService:
             logger.info("Audio inventory: unknown")
         else:
             logger.info("Audio inventory: independent=%d combined=%d unknown=%d", *counts)
-        if not smart_audio_enabled() or opts.get("format") != LEGACY_FORMAT:
-            return opts
-        selector = smart_audio_format(info)
-        if selector == LEGACY_FORMAT:
-            return opts
-        logger.info("Audio selection: opt-in exact-size independent audio")
-        return dict(opts, format=selector)
+        selected = opts
+        if not smart_audio_enabled():
+            decision = "audio_selector_disabled"
+        elif opts.get("format") != LEGACY_FORMAT:
+            decision = "audio_selector_unchanged"
+        else:
+            selector = smart_audio_format(info)
+            if selector == LEGACY_FORMAT:
+                decision = "audio_selector_legacy"
+            else:
+                decision = "audio_selector_smart"
+                logger.info("Audio selection: opt-in exact-size independent audio")
+                selected = dict(opts, format=selector)
+        runtime_events.record("video", "metadata", "ok" if counts is not None else "partial",
+                              detail=decision, audio_inventory=counts)
+        return selected
 
     def _download_using_job_metadata(self, url, opts, folder):
         """Reuse in-memory metadata only within the current job.

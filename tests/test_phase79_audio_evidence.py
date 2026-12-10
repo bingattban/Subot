@@ -111,6 +111,23 @@ class AudioEvidenceTests(TestCase):
         events.record("video","download","ok",detail="private_media_filename")
         self.assertNotIn("private_media_filename",events.report())
 
+    def test_structured_inventory_has_strict_bounds_and_scope(self):
+        events = RuntimeEvents()
+        events.record("video", "metadata", "ok", detail="audio_selector_smart",
+                      audio_inventory=(512, 0, 0))
+        self.assertIn("independent=512 combined=0 unknown=0", events.report())
+        for invalid in ((True, 0, 0), (1, 2, -1), (512, 1, 0),
+                        ("private", 0, 0), (1, 2), [1, 2, 3]):
+            events.record("video", "metadata", "partial", detail="audio_selector_legacy",
+                          audio_inventory=invalid)
+        events.record("video", "download", "ok", detail="audio_selector_smart",
+                      audio_inventory=(1, 2, 3))
+        events.record("tmdb", "metadata", "ok", detail="audio_selector_smart",
+                      audio_inventory=(1, 2, 3))
+        report = events.report()
+        self.assertEqual(report.count("independent="), 1)
+        self.assertNotIn("private", report)
+
     def test_actual_download_records_transfer_and_media_without_rejecting_unknown(self):
         import shutil
         tree=ast.parse((ROOT/"subtitle_service.py").read_text(encoding="utf-8"))
