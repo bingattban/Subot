@@ -159,7 +159,7 @@ def inspect_local_audio(path):
             return "audio_media_unknown"
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
-             "-f", demuxer, "-show_entries", "stream=codec_type", "-of", "json",
+             "-f", demuxer, "-show_entries", "stream=codec_type:stream_disposition=attached_pic", "-of", "json",
              str(source.resolve())], check=True, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=10)
         if len(result.stdout) > 65536:
@@ -172,11 +172,20 @@ def inspect_local_audio(path):
                        for x in streams)):
             return "audio_media_unknown"
         audio = sum(x["codec_type"] == "audio" for x in streams)
-        video = sum(x["codec_type"] == "video" for x in streams)
         if audio > 1:
             return "audio_media_multiple_tracks"
         if audio == 1:
-            return "audio_media_combined" if video else "audio_media_independent"
+            video_flags = []
+            for stream in streams:
+                if stream["codec_type"] != "video":
+                    continue
+                disposition = stream.get("disposition")
+                flag = disposition.get("attached_pic") if isinstance(disposition, dict) else None
+                if type(flag) is not int or flag not in (0, 1):
+                    return "audio_media_unknown"
+                video_flags.append(flag)
+            # Attached cover art is not a moving video stream.
+            return "audio_media_combined" if 0 in video_flags else "audio_media_independent"
     except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
         pass
     return "audio_media_unknown"
