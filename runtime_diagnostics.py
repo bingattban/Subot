@@ -13,7 +13,7 @@ from runtime_safety import python_runtime, source_fingerprint
 from cloudflare_core import RelaySettings
 from browser_client import BrowserSettings
 from smart_audio import smart_audio_enabled
-from subtitle_providers import subtis_configured
+from subtitle_providers import subtis_configured, subtis_configuration_state
 
 
 def result(name, status, detail=''):
@@ -110,13 +110,21 @@ def movie_search_configuration(env=None):
 
 
 def render_movie_search_configuration(env=None):
+    env = os.environ if env is None else env
     state = movie_search_configuration(env)
     lines = ["البحث باسم الفيلم: " + ("مفعّل" if state["enabled"] else "غير مفعّل")]
     for label, key in (("TMDB", "metadata"), ("OMDb", "omdb"), ("Subdl", "subdl"),
                        ("SubSource", "subsource"), ("Wyzie", "wyzie"), ("OpenSubtitles API", "opensubtitles")):
         lines.append(label + ": " + ("مفتاح مهيأ" if state[key] else "غير مهيأ"))
     lines.append("Podnapisi: " + ("مفعّل (دون مفتاح)" if state["podnapisi"] else "غير مفعّل"))
-    lines.append("Subtis (Subliminal): " + ("مهيأ محلياً؛ الاتصال غير مختبر" if state["subtis"] else "غير مفعّل"))
+    subtis_labels = {
+        "movie_disabled": "غير مفعّل؛ البحث باسم الفيلم معطل",
+        "disabled": "غير مفعّل",
+        "duplicate_sources": "غير مفعّل؛ منع تكرار مصادر Wyzie",
+        "storage_unconfirmed": "غير مفعّل؛ إعداد مضيف التخزين غير صالح أو غائب",
+        "configured": "مهيأ محلياً؛ الاتصال غير مختبر",
+    }
+    lines.append("Subtis (Subliminal): " + subtis_labels[subtis_configuration_state(env)])
     lines.append("Wyzie — جميع المصادر: " + ("مفعّل" if state["wyzie_all"] else "غير مفعّل"))
     if state["enabled"] and not ((state["metadata"] or state["omdb"]) and any(state[k] for k in ("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis"))):
         lines.append("إعدادات البحث غير مكتملة.")
