@@ -271,7 +271,8 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
     "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
-    "audio_media_multiple_tracks", "audio_media_unknown"))
+    "audio_media_multiple_tracks", "audio_media_unknown",
+    "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
@@ -284,7 +285,7 @@ class RuntimeEvents:
         self._lock = Lock()
         self._total = 0
 
-    def record(self, source, stage, state, *, detail="", elapsed=None, count=None, byte_count=None, audio_seconds=None):
+    def record(self, source, stage, state, *, detail="", elapsed=None, count=None, byte_count=None, audio_seconds=None, audio_inventory=None):
         if not all(type(x) is str for x in (source, stage, state)):
             return
         if source not in _EVENT_SOURCES or stage not in _EVENT_STAGES or state not in _EVENT_STATES:
@@ -305,6 +306,14 @@ class RuntimeEvents:
             row += f" | bytes={byte_count}"
         if type(audio_seconds) in (int,float) and 0 < audio_seconds <= 86400 and math.isfinite(audio_seconds):
             row += f" | audio_seconds={audio_seconds:.3f}"
+        if (source == "video" and stage == "metadata"
+                and code in ("audio_selector_disabled", "audio_selector_unchanged",
+                             "audio_selector_legacy", "audio_selector_smart")
+                and type(audio_inventory) is tuple and len(audio_inventory) == 3
+                and all(type(n) is int and 0 <= n <= 512 for n in audio_inventory)
+                and sum(audio_inventory) <= 512):
+            independent, combined, unknown = audio_inventory
+            row += f" | independent={independent} combined={combined} unknown={unknown}"
         if type(elapsed) in (int,float) and 0 <= elapsed <= 86400 and math.isfinite(elapsed):
             row += f" | elapsed={elapsed:.2f}s"
         with self._lock:
