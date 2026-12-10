@@ -203,6 +203,11 @@ MAX_REPAIR_PAIRS = 12
 MAX_REPAIR_SPAN_MS = 30000
 
 
+def _reject_cue_order(detail):
+    runtime_events.record("subtitle", "cue_validation", "failed", detail=detail)
+    raise ProviderError("Invalid subtitle cue order or duration")
+
+
 def _repair_cue_order(cues):
     """Keep original blocks, repair only isolated disjoint adjacent inversions.
 
@@ -219,16 +224,20 @@ def _repair_cue_order(cues):
             continue
         # Intersecting intervals, distant sections, or chained inversions
         # do not establish a safe local swap.
-        if (right[1] > left[0] or left[1] - right[0] > MAX_REPAIR_SPAN_MS
-                or (index >= 2 and fixed[index-2][1] > right[0])
-                or (index+1 < len(fixed) and fixed[index+1][0] < left[1])
-                or swaps >= MAX_REPAIR_PAIRS):
-            raise ProviderError("Invalid subtitle cue order or duration")
+        if right[1] > left[0]:
+            _reject_cue_order("cue_order_overlap")
+        if left[1] - right[0] > MAX_REPAIR_SPAN_MS:
+            _reject_cue_order("cue_order_span")
+        if ((index >= 2 and fixed[index-2][1] > right[0])
+                or (index+1 < len(fixed) and fixed[index+1][0] < left[1])):
+            _reject_cue_order("cue_order_neighbor")
+        if swaps >= MAX_REPAIR_PAIRS:
+            _reject_cue_order("cue_order_budget")
         fixed[index-1], fixed[index] = right, left
         swaps += 1
         index += 2
     if any(b[0] < a[0] for a,b in zip(fixed,fixed[1:])):
-        raise ProviderError("Invalid subtitle cue order or duration")
+        _reject_cue_order("cue_order_remaining")
     return fixed, swaps
 
 
@@ -254,8 +263,10 @@ def validate_srt(data, language):
         if not timing:
             raise ProviderError("Invalid subtitle timing")
         start,end = _ms(timing.groups()[:4]),_ms(timing.groups()[4:])
-        if end <= start or not any(line.strip() for line in lines[2:]):
-            raise ProviderError("Invalid subtitle cue order or duration")
+        if end <= start:
+            _reject_cue_order("cue_interval_invalid")
+        if not any(line.strip() for line in lines[2:]):
+            _reject_cue_order("cue_text_empty")
         cues.append((start,end,lines))
     fixed, swaps = _repair_cue_order(cues)
     if swaps:
@@ -267,6 +278,9 @@ def validate_srt(data, language):
     output = (text + "\n").encode("utf-8")
     if len(output) > MAX_SRT:
         raise ProviderError("Decoded subtitle too large")
+    if swaps:
+        runtime_events.record("subtitle", "cue_validation", "ok",
+                              detail="cue_order_repaired", count=swaps)
     return output
 
 
