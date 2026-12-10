@@ -45,6 +45,41 @@ class AudioEvidenceTests(TestCase):
             self.assertEqual(inspect_local_audio(combined),"audio_media_combined")
             self.assertEqual(inspect_local_audio(multi),"audio_media_multiple_tracks")
 
+    def test_real_embedded_cover_is_not_moving_video(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio = root / "audio.m4a"
+            cover = root / "cover.png"
+            covered = root / "covered.m4a"
+            def run(*args):
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *map(str,args)],
+                               check=True, capture_output=True, timeout=30)
+            run("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+                "-t", "1", "-c:a", "aac", audio)
+            run("-f", "lavfi", "-i", "color=c=black:s=64x64",
+                "-frames:v", "1", "-threads", "1", cover)
+            run("-i", audio, "-i", cover, "-map", "0:a", "-map", "1:v",
+                "-c", "copy", "-disposition:v:0", "attached_pic", covered)
+            self.assertEqual(inspect_local_audio(covered), "audio_media_independent")
+
+    def test_video_disposition_requires_unambiguous_integer_flag(self):
+        import json
+        with TemporaryDirectory() as temp:
+            media = Path(temp) / "sample.mp4"
+            media.write_bytes(b"synthetic")
+            with patch("smart_audio.subprocess.run") as run:
+                for disposition in (None, {}, {"attached_pic": True},
+                                    {"attached_pic": "1"}, {"attached_pic": 2}):
+                    data = {"streams": [{"codec_type": "audio"},
+                                       {"codec_type": "video", "disposition": disposition}]}
+                    run.return_value = NS(stdout=json.dumps(data).encode())
+                    self.assertEqual(inspect_local_audio(media), "audio_media_unknown")
+                data = {"streams": [{"codec_type": "audio"},
+                                   {"codec_type": "video", "disposition": {"attached_pic": 1}},
+                                   {"codec_type": "video", "disposition": {"attached_pic": 0}}]}
+                run.return_value = NS(stdout=json.dumps(data).encode())
+                self.assertEqual(inspect_local_audio(media), "audio_media_combined")
+
     def test_unknown_and_failed_probe_are_nonfatal(self):
         with TemporaryDirectory() as temp:
             root=Path(temp)
