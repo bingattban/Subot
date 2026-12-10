@@ -48,11 +48,14 @@ class _RecoverableMetadataTransport(ProviderError):
 
 def request_json(host, path, params, headers):
     started = monotonic()
+    is_podnapisi = (host, path) == ("www.podnapisi.net", "/subtitles/search/advanced")
     try:
-        return _request_json(host, path, params, headers)
+        result = _request_json(host, path, params, headers)
     except _RecoverableMetadataTransport as direct_error:
-        if (host, path) != ("www.podnapisi.net", "/subtitles/search/advanced"):
+        if not is_podnapisi:
             raise
+        runtime_events.record("podnapisi", "direct_search", "failed",
+                              detail=direct_error.code, elapsed=monotonic()-started)
         settings = RelaySettings.from_env()
         if not settings.usable():
             runtime_events.record("podnapisi", "relay", "blocked", detail="relay_disabled" if settings.state == "disabled" else "relay_invalid")
@@ -79,6 +82,17 @@ def request_json(host, path, params, headers):
             return result
         # Preserve the original provider failure, not relay credentials or body.
         raise direct_error from None
+    except ProviderError as error:
+        if is_podnapisi:
+            runtime_events.record("podnapisi", "direct_search", "failed",
+                                  detail=safe_failure_detail(error), elapsed=monotonic()-started)
+        raise
+    else:
+        if is_podnapisi:
+            # Transport/JSON success only, not validation of film identity.
+            runtime_events.record("podnapisi", "direct_search", "ok",
+                                  elapsed=monotonic()-started)
+        return result
 
 
 def _request_json(host, path, params, headers, *, secure_dh_retry=False):
