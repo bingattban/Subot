@@ -13,6 +13,7 @@ from time import monotonic
 import wave
 from pathlib import Path
 from types import SimpleNamespace
+from runtime_safety import runtime_events
 
 log = logging.getLogger(__name__)
 MODEL = 'openai/whisper-small'
@@ -179,6 +180,7 @@ class ZeroGPUClient:
     def transcribe(self, path, **options):
         started = self._clock()
         if started < self._retry_after:
+            runtime_events.record("video", "transcribe", "fallback", detail="gpu_cooldown_skip")
             raise GPUCooldownActive('ZeroGPU recovery cooldown active')
         language = options.get('language') or ''
         if language and not LANG.fullmatch(language):
@@ -194,6 +196,7 @@ class ZeroGPUClient:
             duration = frames/16000
         ticket = secrets.token_hex(32)
         dest = self.root / (ticket + '.wav')
+        phase = "gpu_ticket_failed"
         try:
             # Private directory, no Gradio file-upload or user-controlled path.
             # Rebuild just the validated PCM frames. Do not copy arbitrary
@@ -204,12 +207,14 @@ class ZeroGPUClient:
                 wav.setframerate(16000)
                 wav.writeframes(pcm)
             if self._client is None:
+                phase = "gpu_client_init_failed"
                 factory = self._factory
                 if factory is None:
                     from gradio_client import Client
                     factory = Client
                 self._client = factory(self.space_id, token=self._token, verbose=False,
                                        download_files=False, analytics_enabled=False)
+            phase = "gpu_request_failed"
             response = self._client.predict(ticket,language,int(options.get('beam_size',5)),
                                             api_name='/subot_asr')
             if isinstance(response, dict) and response == {"error": "invalid_result"}:
@@ -219,11 +224,15 @@ class ZeroGPUClient:
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise GPUChunkRejected("Invalid GPU chunk result") from None
             self.state = 'success'
+            runtime_events.record("video", "transcribe", "ok", detail="gpu_request_ok",
+                                  audio_seconds=duration)
             self._retry_after = 0.0
             self._invalid_results = 0
             log.info('ZeroGPU request succeeded: audio=%.2fs elapsed=%.2fs', duration, self._clock()-started)
             return result
         except GPUChunkRejected:
+            runtime_events.record("video", "transcribe", "fallback", detail="gpu_result_rejected",
+                                  audio_seconds=duration)
             # A malformed transcript does not by itself indicate an unavailable
             # GPU. Recover this interval on CPU and give the next one a chance.
             # A repeated rejection still opens a short circuit to avoid thrashing.
@@ -238,6 +247,8 @@ class ZeroGPUClient:
                         self._clock()-started, cooldown)
             raise
         except Exception as exc:
+            runtime_events.record("video", "transcribe", "fallback", detail=phase,
+                                  audio_seconds=duration)
             self.state = 'fallback'
             self._client = None
             self._invalid_results = 0
