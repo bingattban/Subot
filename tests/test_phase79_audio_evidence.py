@@ -102,5 +102,5 @@ class AudioEvidenceTests(TestCase):
             self.assertEqual(result,str(path))
             probe.assert_called_once_with(path)
             self.assertIn("audio_transfer | bytes=6 | elapsed=2.00s",events.report())
-            self.assertIn("audio_media_unknown | bytes=6",events.report())
+            self.assertIn("media_inspect | partial | audio_media_unknown",events.report())
             self.assertTrue(path.exists())
