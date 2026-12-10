@@ -251,7 +251,7 @@ def report_polling_error(update, error, logger):
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis",
                             "tmdb","omdb","video","telegram"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
-                           "translate","delivery","polling","processing","relay","relay_worker","job_timing"))
+                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked"))
 _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
@@ -270,7 +270,8 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "worker_schema","worker_size","worker_response",
     "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
-    "audio_decode_pipeline"))
+    "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
+    "audio_media_multiple_tracks", "audio_media_unknown"))
 _EVENT_DETAIL_RE = re.compile(r"([a-z_]+)(?: HTTP ([1-5][0-9]{2}))?")
 
 
