@@ -1099,12 +1099,23 @@ def _subtis_api_path(path):
             and bool(_SUBTIS_SLUG.fullmatch(path[len(prefix):])))
 
 
-def subtis_configured(env=None):
+def subtis_configuration_state(env=None):
+    """Local readiness only; never return the configured storage hostname."""
     env = os.environ if env is None else env
-    return (env.get("MOVIE_SEARCH_ENABLED", "0") == "1"
-            and env.get("SUBTIS_ENABLED", "0") == "1"
-            and env.get("WYZIE_ALL_SOURCES", "0") != "1"
-            and bool(_SUBTIS_STORAGE.fullmatch(env.get("SUBTIS_STORAGE_HOST", ""))))
+    if env.get("MOVIE_SEARCH_ENABLED", "0") != "1":
+        return "movie_disabled"
+    if env.get("SUBTIS_ENABLED", "0") != "1":
+        return "disabled"
+    if env.get("WYZIE_ALL_SOURCES", "0") == "1":
+        return "duplicate_sources"
+    host = env.get("SUBTIS_STORAGE_HOST", "")
+    if not isinstance(host, str) or not _SUBTIS_STORAGE.fullmatch(host):
+        return "storage_unconfirmed"
+    return "configured"
+
+
+def subtis_configured(env=None):
+    return subtis_configuration_state(env) == "configured"
 
 
 def _subtis_storage_target(location, host):
@@ -1164,6 +1175,12 @@ def _subtis_download(subtitle_id, storage_host):
             if not data or len(data)>MAX_DOWNLOAD or (length is not None and len(data)!=int(length)):
                 raise ProviderError("Download size invalid")
             return data
+        except ssl.SSLError:
+            raise ProviderError("Download TLS failure") from None
+        except socket.gaierror:
+            raise ProviderError("Download DNS failure") from None
+        except TimeoutError:
+            raise ProviderError("Download timeout") from None
         except (OSError, http.client.HTTPException, ValueError):
             raise ProviderError("Download transport failure") from None
         finally:
