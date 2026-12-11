@@ -283,7 +283,7 @@ class ProviderRegistry:
                 detail += " | relay: " + relay
                 worker = getattr(exc, "relay_worker_detail", None)
                 if isinstance(worker, str) and re.fullmatch(
-                        r"worker_(?:route|method|auth|content_type|request|operation|upstream|timeout|transport|schema|size|response) HTTP [1-5][0-9]{2}", worker):
+                        r"worker_(?:route|method|auth|content_type|request|operation|upstream|upstream_redirect|upstream_server|upstream_other|timeout|transport|schema|size|response) HTTP [1-5][0-9]{2}", worker):
                     detail += " | " + worker
             return [], (provider.key, exc.reason), True, detail
         except Exception as exc:
