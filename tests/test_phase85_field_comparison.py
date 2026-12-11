@@ -92,3 +92,39 @@ class FieldComparisonTests(TestCase):
         self.assertEqual(result.stderr,"")
         self.assertEqual(json.loads(result.stdout)["conditions"]["cold"]["unavailable_reduction_percent"],
                          {"elapsed":"nonfinite"})
+
+    def test_download_and_queue_metrics_use_same_successful_attempt(self):
+        rows = [run(100, download=90, bytes=90*2**20, queued=30),
+                run(50, download=10, bytes=20*2**20, queued=0),
+                run(10, download=20, queued=None),
+                run(100, outcome="failed", download=99, queued=100)]
+        result = compare({"comparable":True,"baseline":rows,"candidate":rows})
+        metrics = result["conditions"]["cold"]["baseline"]["metrics"]
+        self.assertEqual(metrics["queued"], {"n":2,"median":15,"min":0,"max":30})
+        self.assertEqual(metrics["download_share_percent"], {"n":2,"median":55,"min":20,"max":90})
+        self.assertEqual(metrics["completed_file_mib_per_second"], {"n":2,"median":1.5,"min":1,"max":2})
+        self.assertNotIn("completed_file_mib_per_second",result["conditions"]["cold"]["median_reduction_percent"])
+
+    def test_download_metrics_preserve_missing_and_cache_conditions(self):
+        rows = [run(0, download=0, bytes=100),
+                run(1, download=5e-324, bytes=2**40),
+                run(1, download=None, bytes=10),
+                run(20, "warm", download=10, bytes=2**20),
+                run(20, "unknown", download=10, bytes=2**20)]
+        result = compare({"comparable":True,"baseline":rows,"candidate":rows})
+        for condition in ("cold","warm","unknown"):
+            metrics = result["conditions"][condition]["baseline"]["metrics"]
+            self.assertEqual(metrics["completed_file_mib_per_second"], {"n":0})
+        self.assertEqual(result["conditions"]["warm"]["baseline"]["metrics"]["download_share_percent"]["median"],50)
+        self.assertEqual(result["conditions"]["unknown"]["median_reduction_percent"],{})
+        json.dumps(result,allow_nan=False)
+
+    def test_queue_validation_and_reduction(self):
+        baseline = [run(100, queued=20)]*3
+        candidate = [run(100, queued=10)]*3
+        result = compare({"comparable":True,"baseline":baseline,"candidate":candidate})
+        self.assertEqual(result["conditions"]["cold"]["median_reduction_percent"]["queued"],50)
+        self.assertEqual(result["conditions"]["cold"]["median_reduction_percent"]["elapsed"],0)
+        for invalid in (-1, True, float("inf"), 86401):
+            with self.assertRaises(ValueError):
+                compare({"comparable":True,"baseline":[run(1,queued=invalid)],"candidate":candidate})
