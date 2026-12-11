@@ -40,7 +40,7 @@ def context_groups(blocks: Iterable, enabled=True, protected=None):
             prev_timing, prev_text, prev_start, prev_end, count, prev_boundary = current
             continuation = (enabled and not boundary and not prev_boundary and count < 3 and 0 <= start-prev_end <= 350
                 and end-prev_start <= 6500 and len(prev_text)+len(text) <= 150
-                and not re.search(r'[.!?؟…:]["\'”’»)}\]]*
+                and not prev_text.rstrip("\"'”’»)}]").endswith((".", "!", "?", "؟", "…", ":"))
                 and not re.search(r'\n|<[^>]+>', prev_text+' '+text)
                 and bool(re.match(r'^[a-z]', text)))
             if continuation:
@@ -61,55 +61,6 @@ def context_groups(blocks: Iterable, enabled=True, protected=None):
 
 # Invalidate older translated outputs and batch checkpoints, not raw ASR.
 TRANSLATION_VALIDATION_REVISION = "arabic-output-guard-v2-context-glossary"
-
-
-def usable_translation(source_text, translated, source_lang):
-    """Reject empty/invalid output and unmistakable long non-Arabic echoes.
-
-    This is a fallback gate, not language identification or linguistic editing.
-    Keep names, acronyms, numbers, short interjections, and mixed Arabic text.
-    Approved user glossaries remain authoritative in the caller.
-    """
-    if not isinstance(translated, str) or not translated.strip():
-        return False
-    if not isinstance(source_text, str) or not source_text.strip() or source_lang == "ar":
-        return True
-    if any(unicodedata.category(c) in {"Cc", "Cs"} and c not in "\t\r\n" for c in translated):
-        return False
-    def words(value):
-        # Ignore cosmetic punctuation/case/spacing, but retain word boundaries.
-        value = unicodedata.normalize("NFKC", value).casefold()
-        return "".join(c if c.isalnum() else " " for c in value).split()
-    original = words(source_text)
-    target = words(translated)
-    if not target:
-        # Punctuation-only cues are legitimate when the input is also nonverbal.
-        return not original
-    if original != target:
-        return True
-    letters = [c for word in target for c in word if c.isalpha()]
-    if any("ARABIC" in unicodedata.name(c, "") for c in letters):
-        return True
-    cjk = sum(any(script in unicodedata.name(c, "") for script in
-                  ("CJK", "HIRAGANA", "KATAKANA", "HANGUL")) for c in letters)
-    if cjk >= 8 or (len(target) >= 4 and len(letters) >= 16):
-        return False
-    return True
-, prev_text)
-                and not re.search(r'\n|<[^>]+>', prev_text+' '+text)
-                and bool(re.match(r'^[a-z]', text)))
-            if continuation:
-                current = (prev_timing.split('-->')[0].strip()+' --> '+timing.split('-->')[1].strip(),
-                           prev_text+' '+text, prev_start, end, count+1, False)
-                continue
-            yield prev_timing, prev_text, count
-        current = (timing, text, start, end, 1, boundary)
-    if current:
-        yield current[0], current[1], current[4]
-
-
-# Invalidate older translated outputs and batch checkpoints, not raw ASR.
-TRANSLATION_VALIDATION_REVISION = "arabic-output-guard-v1"
 
 
 def usable_translation(source_text, translated, source_lang):
