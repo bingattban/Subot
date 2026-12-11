@@ -297,3 +297,62 @@ class ContextBoundaryTests(TestCase):
             groups=list(context_groups(cues,protected=lambda value:value==text))
             self.assertEqual([g[0] for g in groups],[c[0] for c in cues])
             self.assertEqual([g[2] for g in groups],[1,1])
+
+    def test_combined_approved_phrase_is_not_absorbed_into_third_cue(self):
+        from subtitle_quality import context_groups
+        cues=[("00:00:01,000 --> 00:00:02,000",["I have"]),
+              ("00:00:02,100 --> 00:00:03,000",["your back"]),
+              ("00:00:03,100 --> 00:00:04,000",["and we should go."])]
+        self.assertEqual(list(context_groups(cues,protected=lambda t:t=="I have your back")),[
+            ("00:00:01,000 --> 00:00:03,000","I have your back",2),
+            (cues[2][0],"and we should go.",1)])
+        # Ordinary unfinished phrases still use the existing context limits.
+        self.assertEqual(list(context_groups(cues)),[
+            ("00:00:01,000 --> 00:00:04,000","I have your back and we should go.",3)])
+
+    def test_terminal_punctuation_with_nested_closing_marks(self):
+        from subtitle_quality import context_groups
+        for first in ('He said ("go!")','We left.))','I know.”]','He replied?\u2019'):
+            with self.subTest(first=first):
+                cues=[("00:00:01,000 --> 00:00:02,000",[first]),
+                      ("00:00:02,100 --> 00:00:03,000",["and we should go."])]
+                self.assertEqual(list(context_groups(cues)),
+                                 [(timing,lines[0],1) for timing,lines in cues])
+
+    def test_combined_protected_phrase_respects_disabled_and_overlap_boundaries(self):
+        from subtitle_quality import context_groups
+        cues=[("00:00:01,000 --> 00:00:02,000",["I have"]),
+              ("00:00:01,900 --> 00:00:03,000",["your back"])]
+        protected=Mock(side_effect=lambda t:t=="I have your back")
+        for enabled in (True,False):
+            self.assertEqual(list(context_groups(cues,enabled=enabled,protected=protected)),
+                             [(timing,lines[0],1) for timing,lines in cues])
+        self.assertNotIn("I have your back",[call.args[0] for call in protected.call_args_list])
+
+
+class CombinedGlossaryIntegrationTests(TestCase):
+    setUp = UnifiedTranslationBatchTests.setUp
+    subtitle_runner = UnifiedTranslationBatchTests.subtitle_runner
+
+    def test_combined_glossary_phrase_and_resume_keep_original_coverage(self):
+        run=self.subtitle_runner()
+        self.s.context_translation=True
+        self.s.opus_batch_size=16
+        self.s.use_glossary=True
+        self.s._cache_key.return_value="combined-context-fixture"
+        first, second, third = "I have", "your back", "and we should go."
+        approved, arabic = "أنا إلى جانبك", "وعلينا أن نذهب."
+        timings=["00:00:01,000 --> 00:00:02,000",
+                 "00:00:02,100 --> 00:00:03,000",
+                 "00:00:03,100 --> 00:00:04,000"]
+        self.s._parse_srt_blocks.return_value=list(zip(timings,[[first],[second],[third]]))
+        self.s.personal_glossary.lookup.side_effect=lambda t,l: approved if t==first+" "+second else None
+        self.s.translation_memory.lookup_glossary.return_value=None
+        self.s.resume_store.read_batch.return_value=["ترجمة قديمة",arabic]
+        self.s._translate_batch_fast.return_value=[approved,arabic]
+        output=run(self.s,"fixture","en")
+        self.s._translate_batch_fast.assert_called_once_with([first+" "+second,third],"en")
+        self.assertEqual(output.count("-->"),2)
+        self.assertIn("00:00:01,000 --> 00:00:03,000\n"+approved,output)
+        self.assertIn(timings[2]+"\n"+arabic,output)
+        self.s.resume_store.save_batch.assert_called_once()
