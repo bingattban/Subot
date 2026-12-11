@@ -128,3 +128,11 @@ class FieldComparisonTests(TestCase):
         for invalid in (-1, True, float("inf"), 86401):
             with self.assertRaises(ValueError):
                 compare({"comparable":True,"baseline":[run(1,queued=invalid)],"candidate":candidate})
+
+    def test_even_median_of_extreme_finite_rates_stays_finite(self):
+        rows = [run(1, download=1e-308, bytes=2**20)]*2
+        result = compare({"comparable":True,"baseline":rows,"candidate":rows})
+        rate = result["conditions"]["cold"]["baseline"]["metrics"]["completed_file_mib_per_second"]
+        self.assertEqual(rate["n"],2)
+        self.assertEqual(rate["median"],rate["min"])
+        json.dumps(result,allow_nan=False)
