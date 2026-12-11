@@ -950,6 +950,7 @@ class OpenSubtitlesProvider(SubtitleProvider):
         else:
             base["tmdb_id"] = movie.tmdb_id
         found, partial = {}, False
+        detail = ""
         for language in ("ar", None):
             for page in range(1, 4):
                 params = dict(base, page=page)
@@ -961,22 +962,31 @@ class OpenSubtitlesProvider(SubtitleProvider):
                 except ProviderError:
                     if not found:
                         raise
-                    return ProviderBatch(tuple(found.values()), True)
+                    return ProviderBatch(tuple(found.values()), True, detail)
                 for row in rows:
                     for item in self._candidate(movie, row):
                         if item.subtitle_id in found and found[item.subtitle_id].language != item.language:
                             raise ProviderError("Conflicting subtitle identity")
                         found.setdefault(item.subtitle_id, item)
-                total = _number(data.get("total_pages"))
+                meta = data if isinstance(data, dict) else {}
+                total = _number(meta.get("total_pages"))
+                if ("page" in meta and _number(meta["page"]) != page
+                        or total is not None and (total < page and (rows or page > 1)
+                                                  or not rows and page < total)):
+                    partial = True
+                    detail = detail or "pagination_inconsistent"
+                    break
                 if total is None:
                     partial = True
+                    detail = detail or "pagination_unknown"
                     break
                 if page >= total:
                     break
-                if not rows or page == 3:
+                if page == 3:
                     partial = True
+                    detail = detail or "page_limit"
                     break
-        return ProviderBatch(tuple(found.values()), partial)
+        return ProviderBatch(tuple(found.values()), partial, detail)
 
     def download(self, candidate):
         if not isinstance(candidate, SubtitleCandidate) or not _number(candidate.subtitle_id):
