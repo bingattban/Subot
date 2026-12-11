@@ -21,8 +21,15 @@ def _number(value, limit):
 
 
 def _summary(values):
-    return {"n": len(values), "median": statistics.median(values),
-            "min": min(values), "max": max(values)} if values else {"n": 0}
+    if not values:
+        return {"n": 0}
+    median = statistics.median(values)
+    if not math.isfinite(median):
+        # The mean of two individually finite nonnegative values may overflow.
+        low, high = statistics.median_low(values), statistics.median_high(values)
+        median = low + (high - low) / 2
+    return {"n": len(values), "median": median,
+            "min": min(values), "max": max(values)}
 
 
 def _validate_run(run):
