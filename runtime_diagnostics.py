@@ -91,8 +91,25 @@ def import_probes(*, gradio=True, zero_gpu=False):
     return checks
 
 
-# Keep these two qualified pins in sync with requirements.txt.
-DOWNLOADER_PINS = {(3, 10): "2026.10.21", (3, 11): "2026.11.23"}
+# Keep these CI-checked pins in sync with requirements.txt. The 3.12 lane
+# qualifies a migration candidate, not a production runtime change.
+DOWNLOADER_PINS = {(3, 10): "2026.10.21", (3, 11): "2026.11.23", (3, 12): "2026.11.23"}
+
+# Documented ZeroGPU Python versions as checked on 2026-12-11:
+# https://huggingface.co/docs/hub/spaces-zerogpu#supported-versions
+# Platform compatibility is not the same as project CI or live GPU success.
+ZEROGPU_DOCUMENTED_PYTHON = frozenset(((3, 10, 13), (3, 12, 12)))
+
+
+def zerogpu_python_documented(version_info=None):
+    version_info = sys.version_info if version_info is None else version_info
+    return tuple(version_info[:3]) in ZEROGPU_DOCUMENTED_PYTHON
+
+
+def render_zerogpu_python():
+    label = ("ضمن الإصدارات الموثقة لـ ZeroGPU" if zerogpu_python_documented()
+             else "غير مدرج ضمن إصدارات ZeroGPU الموثقة")
+    return "توافق Python مع ZeroGPU: " + label + " (فحص الإصدار فقط؛ ليس اختبار GPU)"
 
 
 def downloader_qualification(version_info=None):
@@ -207,6 +224,7 @@ def render_diagnostics(service, checks):
              f'Python: {version} — ' + ('مطابق للهدف 3.11' if expected else 'مختلف عن الهدف 3.11')]
     lines.append('بصمة المصدر v1: ' + source_fingerprint())
     lines.append(render_downloader_qualification())
+    lines.append(render_zerogpu_python())
     labels = {'SQLite WAL roundtrip': 'اختبار SQLite', 'FFmpeg/FFprobe roundtrip': 'اختبار الصوت FFmpeg'}
     for item in checks:
         if item['check'] in labels:
