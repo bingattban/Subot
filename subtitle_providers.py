@@ -1229,13 +1229,20 @@ class SubtisProvider(SubtitleProvider):
         if not self.configured():
             raise ProviderConfigError("Provider not configured")
         if not movie.imdb_id or movie.year is None:
-            return ProviderBatch((),True)
+            return ProviderBatch((),True,"subtis_identity_missing")
         data = self._request("/v1/titles/search/"+quote(movie.title,safe=""))
         if not isinstance(data,dict) or not isinstance(data.get("results"),list) or len(data["results"])>1000:
             raise ProviderError("Unexpected provider response")
+        # A unique match in a truncated title result does not establish that
+        # it is the only matching slug. Do not request the subtitle list.
+        if (_number(data.get("total")) != len(data["results"])
+                or any(not isinstance(row,dict) for row in data["results"])):
+            return ProviderBatch((),True,"subtis_titles_incomplete")
         slugs = {slug for row in data["results"] if (slug:=self._match_title(row,movie))}
+        if not slugs:
+            return ProviderBatch((),True,"subtis_title_unmatched")
         if len(slugs)!=1:
-            return ProviderBatch((),True)
+            return ProviderBatch((),True,"subtis_title_ambiguous")
         slug = next(iter(slugs))
         data = self._request("/v1/subtitles/movie/"+slug)
         if not isinstance(data,dict) or self._match_title(data.get("title"),movie)!=slug:
@@ -1274,7 +1281,8 @@ class SubtisProvider(SubtitleProvider):
             candidate = SubtitleCandidate(movie,"es",sid," ".join(filename.split())[:300],
                                           upstream_source="subdivx")
             found.setdefault(sid,candidate)
-        return ProviderBatch(tuple(found.values()),partial)
+        return ProviderBatch(tuple(found.values()),partial,
+                             "subtis_listing_partial" if partial else "")
 
     def download(self, candidate):
         if (not self.configured() or not isinstance(candidate,SubtitleCandidate)
