@@ -49,10 +49,14 @@ def _group(runs, condition):
     metrics = {k: _summary([r[k] for r in successful if r.get(k) is not None])
                for k in METRICS}
     # RTF only for verified cold samples with a measured transcription interval.
-    metrics["rtf"] = _summary([r["transcribe"] / r["audio_seconds"] for r in successful
-                               if condition == "cold" and r.get("transcribe") is not None
-                               and r.get("audio_seconds") is not None
-                               and r["transcribe"] / r["audio_seconds"] <= 86400])
+    ratios = []
+    if condition == "cold":
+        for run in successful:
+            if run.get("transcribe") is not None and run.get("audio_seconds") is not None:
+                ratio = run["transcribe"] / run["audio_seconds"]
+                if math.isfinite(ratio) and ratio <= 86400:
+                    ratios.append(ratio)
+    metrics["rtf"] = _summary(ratios)
     reviews = {k: {state: sum(r.get("review", {}).get(k, "unknown") == state
                              for r in successful)
                    for state in ("pass", "fail", "unknown")} for k in REVIEWS}
@@ -81,16 +85,32 @@ def compare(data):
     for condition in CONDITIONS:
         before, after = (_group(data[side], condition) for side in ("baseline", "candidate"))
         changes = {}
+        unavailable = {}
         if condition != "unknown":
             for metric in (*METRICS, "rtf"):
                 a, b = before["metrics"][metric], after["metrics"][metric]
                 # Never substitute missing metrics with zero; require three
                 # measured successful runs on each side and a positive baseline.
                 if a["n"] >= 3 and b["n"] >= 3 and a["median"] > 0:
-                    changes[metric] = round(100 * (a["median"] - b["median"]) / a["median"], 3)
+                    reduction = 100 * (a["median"] - b["median"]) / a["median"]
+                    if math.isfinite(reduction):
+                        changes[metric] = round(reduction, 3)
+                    else:
+                        unavailable[metric] = "nonfinite"
         result[condition] = {"baseline": before, "candidate": after,
-                             "median_reduction_percent": changes}
+                             "median_reduction_percent": changes,
+                             "unavailable_reduction_percent": unavailable}
     return {"conditions": result, "automatic_acceptance": False}
+
+
+def _unique_object(pairs):
+    """Reject ambiguous duplicate JSON keys rather than silently taking the last."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate measurement key")
+        result[key] = value
+    return result
 
 
 def main():
@@ -98,11 +118,12 @@ def main():
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             raise ValueError("Input too large")
-        result = compare(json.loads(raw))
+        result = compare(json.loads(raw, object_pairs_hook=_unique_object))
+        rendered = json.dumps(result, ensure_ascii=True, allow_nan=False, indent=2)
     except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
         print("Invalid or non-comparable measurement input.", file=sys.stderr)
         return 2
-    print(json.dumps(result, ensure_ascii=True, allow_nan=False, indent=2))
+    print(rendered)
     return 0
 
 
