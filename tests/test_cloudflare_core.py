@@ -78,6 +78,9 @@ class CloudflareCoreTests(unittest.TestCase):
             (b'{"error":"transport"}', "worker_transport HTTP 502"),
             (b'{"error":"response"}', "worker_response HTTP 502"),
             (b'{"error":"upstream"}', "worker_upstream HTTP 502"),
+            (b'{"error":"upstream_redirect"}', "worker_upstream_redirect HTTP 502"),
+            (b'{"error":"upstream_server"}', "worker_upstream_server HTTP 502"),
+            (b'{"error":"upstream_other"}', "worker_upstream_other HTTP 502"),
             (b'{"error":"schema"}', "worker_schema HTTP 502"),
             (b'{"error":"size"}', "worker_size HTTP 502"),
             (b'{"error":"private credential"}', None),
@@ -263,6 +266,27 @@ class RelayRuntimeDiagnosticTests(unittest.TestCase):
         self.assertIn("podnapisi | relay | failed | http HTTP 502",events.report())
         self.assertIn("podnapisi | relay_worker | failed | worker_transport HTTP 502",events.report())
         self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"],events.report())
+
+    def test_upstream_categories_survive_registry_and_report(self):
+        from subtitle_providers import PodnapisiProvider, _RecoverableMetadataTransport
+        from providers import ProviderRegistry, MovieIdentity
+        from runtime_safety import RuntimeEvents
+        for code in ("upstream_redirect", "upstream_server", "upstream_other"):
+            with self.subTest(code=code):
+                events = RuntimeEvents()
+                with patch.dict("os.environ", ENV, clear=True), \
+                     patch("subtitle_providers._request_json", side_effect=_RecoverableMetadataTransport("Provider DNS failure","dns")), \
+                     patch("subtitle_providers.podnapisi_search", side_effect=RelayFailure("http",502,code)) as relay, \
+                     patch("subtitle_providers.runtime_events",events):
+                    result = ProviderRegistry([PodnapisiProvider(enabled=True)]).search(
+                        MovieIdentity("Example",2010,1,"tt1234567"))
+                relay.assert_called_once()
+                self.assertEqual(dict(result.details)["podnapisi"],
+                                 f"dns | relay: http HTTP 502 | worker_{code} HTTP 502")
+                self.assertIn(f"podnapisi | relay_worker | failed | worker_{code} HTTP 502",
+                              events.report())
+                self.assertNotIn(ENV["SUBOT_CLOUDFLARE_TOKEN"], events.report())
+                self.assertIsNone(RelayFailure("auth",403,code).worker_detail)
 
     def test_disabled_and_successful_fallback_report_separately(self):
         from subtitle_providers import request_json, _RecoverableMetadataTransport

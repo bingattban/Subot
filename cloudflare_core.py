@@ -22,6 +22,7 @@ _WORKER_ERRORS = {
     "route": (404,), "method": (405,), "auth": (401,),
     "content_type": (415,), "request": (400, 413), "operation": (400,),
     "upstream": (400, 401, 402, 403, 404, 429, 502),
+    "upstream_redirect": (502,), "upstream_server": (502,), "upstream_other": (502,),
     "timeout": (504,), "transport": (502,), "schema": (502,),
     "size": (502,), "response": (502,),
 }

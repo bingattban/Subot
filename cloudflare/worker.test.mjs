@@ -78,18 +78,21 @@ test("unknown fields and alternate operations never fetch", async () => {
 
 test("no redirects or upstream error payloads or headers", async () => {
   let calls = 0;
-  for (const status of [302, 400, 401, 403, 429, 500]) {
+  for (const status of [302, 304, 400, 401, 403, 429, 500, 503, 418, 204]) {
     globalThis.fetch = async () => {
       calls++;
-      return new Response("secret-body", {status, headers: {Location: "https://localhost", "Set-Cookie": "private"}});
+      return new Response([204, 304].includes(status) ? null : "secret-body", {status, headers: {Location: "https://localhost", "Set-Cookie": "private"}});
     };
     const result = await worker.fetch(request(), env);
     assert.equal(result.status, [400, 401, 403, 429].includes(status) ? status : 502);
     assert.equal(result.headers.get("Location"), null);
     assert.equal(result.headers.get("Set-Cookie"), null);
-    assert.equal((await result.text()).includes("secret-body"), false);
+    const code = [400,401,403,429].includes(status) ? "upstream"
+      : status >= 300 && status < 400 ? "upstream_redirect"
+      : status >= 500 ? "upstream_server" : "upstream_other";
+    assert.deepEqual(await result.json(), {error: code});
   }
-  assert.equal(calls, 6);
+  assert.equal(calls, 10);
 });
 
 test("invalid and oversized responses fail closed", async () => {

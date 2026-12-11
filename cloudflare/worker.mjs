@@ -105,7 +105,12 @@ async function relay(request, env, signal) {
     if (upstream.body) void upstream.body.cancel().catch(() => {});
     const status = upstream.status;
     // Never forward Location, cookies, response body or authorization headers.
-    return reply([400, 401, 402, 403, 404, 429].includes(status) ? status : 502, "upstream");
+    if ([400, 401, 402, 403, 404, 429].includes(status)) return reply(status, "upstream");
+    // Preserve the existing outward 502, but distinguish bounded categories.
+    // Redirects remain blocked; do not forward the Location or raw body.
+    const code = status >= 300 && status < 400 ? "upstream_redirect"
+      : status >= 500 && status < 600 ? "upstream_server" : "upstream_other";
+    return reply(502, code);
   }
   let bytes;
   try {
