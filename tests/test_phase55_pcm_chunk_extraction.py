@@ -1,5 +1,6 @@
 """Exact PCM extraction, real FFmpeg equivalence and bounded reads."""
 import struct
+import subprocess
 import tempfile
 import wave
 from pathlib import Path
@@ -79,3 +80,13 @@ class PCMChunkTests(TestCase):
             self.assertEqual(extract_chunk(source,self.target,0,1000),1000)
             pcm.assert_called_once()
         self.assertEqual(len(self.read(self.target)),32000)
+
+    def test_ffmpeg_timeout_never_accepts_partial_chunk(self):
+        with patch("long_audio._extract_pcm_chunk",return_value=False), \
+             patch("long_audio.subprocess.run",side_effect=subprocess.TimeoutExpired("private",900)) as ff:
+            self.target.write_bytes(b"partial")
+            with self.assertLogs("long_audio",level="WARNING") as logs:
+                with self.assertRaisesRegex(RuntimeError,"انتهت مهلة تجهيز الجزء الصوتي"):
+                    extract_chunk(self.source,self.target,0,1000)
+            self.assertEqual(ff.call_args.kwargs["timeout"],900)
+            self.assertNotIn("private"," ".join(logs.output))
