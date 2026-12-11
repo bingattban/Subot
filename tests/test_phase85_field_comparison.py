@@ -1,4 +1,8 @@
 """Field comparison uses measurements, not invented baseline or quality."""
+import json
+from pathlib import Path
+import subprocess
+import sys
 from unittest import TestCase
 
 from tools.compare_field_runs import compare
@@ -51,3 +55,40 @@ class FieldComparisonTests(TestCase):
                 compare({"comparable":True,"baseline":rows,"candidate":[run(2)]})
         with self.assertRaises(ValueError):
             compare({"comparable":False,"baseline":[run(1)],"candidate":[run(2)]})
+
+    def test_nonfinite_reduction_is_explicitly_unavailable(self):
+        baseline = [run(5e-324, audio_seconds=5e-324, transcribe=1)]*3
+        candidate = [run(86400, audio_seconds=120, transcribe=30)]*3
+        result = compare({"comparable":True,"baseline":baseline,"candidate":candidate})
+        cold = result["conditions"]["cold"]
+        self.assertEqual(cold["baseline"]["metrics"]["elapsed"]["n"],3)
+        self.assertNotIn("elapsed",cold["median_reduction_percent"])
+        self.assertEqual(cold["unavailable_reduction_percent"],{"elapsed":"nonfinite"})
+        self.assertEqual(cold["baseline"]["metrics"]["rtf"],{"n":0})
+        self.assertEqual(cold["candidate"]["metrics"]["rtf"]["median"],0.25)
+        json.dumps(result,allow_nan=False)
+
+    def test_cli_rejects_duplicate_keys_without_private_input(self):
+        script = Path(__file__).resolve().parents[1]/"tools"/"compare_field_runs.py"
+        for raw in (
+            '{"comparable":false,"comparable":true,"baseline":[{"condition":"cold","outcome":"ok"}],"candidate":[{"condition":"cold","outcome":"ok"}]}',
+            '{"comparable":true,"baseline":[{"condition":"cold","outcome":"ok","elapsed":"private","elapsed":1}],"candidate":[{"condition":"cold","outcome":"ok"}]}',
+            '{"comparable":true,"baseline":[{"condition":"cold","outcome":"ok","review":{"meaning":"fail","meaning":"pass"}}],"candidate":[{"condition":"cold","outcome":"ok"}]}',
+        ):
+            with self.subTest(raw=raw):
+                result = subprocess.run([sys.executable,str(script)],input=raw,
+                                        capture_output=True,text=True,timeout=15)
+                self.assertEqual(result.returncode,2)
+                self.assertEqual(result.stdout,"")
+                self.assertEqual(result.stderr.strip(),"Invalid or non-comparable measurement input.")
+
+    def test_cli_emits_strict_json_for_extreme_valid_measurements(self):
+        script = Path(__file__).resolve().parents[1]/"tools"/"compare_field_runs.py"
+        data = {"comparable":True,"baseline":[run(5e-324)]*3,
+                "candidate":[run(100)]*3}
+        result = subprocess.run([sys.executable,str(script)],input=json.dumps(data),
+                                capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(result.stderr,"")
+        self.assertEqual(json.loads(result.stdout)["conditions"]["cold"]["unavailable_reduction_percent"],
+                         {"elapsed":"nonfinite"})
