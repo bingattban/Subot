@@ -125,12 +125,18 @@ def extract_chunk(source, target, start_ms, length_ms):
     started = time.monotonic()
     direct = _extract_pcm_chunk(source, target, start_ms, length_ms)
     if not direct:
-        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss',
-                        f'{start_ms / 1000:.3f}', '-i', str(source), '-t',
-                        f'{length_ms / 1000:.3f}', '-map', '0:a:0', '-vn', '-sn',
-                        '-dn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
-                        str(target)], check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE)
+        try:
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss',
+                            f'{start_ms / 1000:.3f}', '-i', str(source), '-t',
+                            f'{length_ms / 1000:.3f}', '-map', '0:a:0', '-vn', '-sn',
+                            '-dn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+                            str(target)], check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=900)
+        except subprocess.TimeoutExpired:
+            # A timeout is not evidence of a seek/sample mismatch. Do not
+            # trigger the whole-file normalization retry or accept partial WAV.
+            log.warning('Audio chunk extraction timed out')
+            raise RuntimeError('انتهت مهلة تجهيز الجزء الصوتي؛ يمكن استئناف المهمة.') from None
     # Verify actual samples without loading them into memory.
     with wave.open(str(target), 'rb') as wav:
         actual_ms = wav.getnframes() * 1000 / wav.getframerate()
