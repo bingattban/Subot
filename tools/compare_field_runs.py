@@ -10,7 +10,7 @@ import sys
 
 MAX_INPUT = 256 * 1024
 MAX_RUNS = 100
-METRICS = ("elapsed", "download", "transcribe", "translate", "send", "bytes")
+METRICS = ("elapsed", "download", "transcribe", "translate", "send", "bytes", "queued")
 REVIEWS = ("meaning", "timing", "coverage")
 CONDITIONS = ("cold", "warm", "unknown")
 OUTCOMES = ("ok", "failed", "partial")
@@ -57,6 +57,19 @@ def _group(runs, condition):
                 if math.isfinite(ratio) and ratio <= 86400:
                     ratios.append(ratio)
     metrics["rtf"] = _summary(ratios)
+    # Use paired measurements from the same successful attempt; queue time is
+    # excluded from active elapsed. File size is not network traffic.
+    shares, rates = [], []
+    for run in successful:
+        elapsed, download, size = (run.get(k) for k in ("elapsed", "download", "bytes"))
+        if elapsed is not None and elapsed > 0 and download is not None and download <= elapsed:
+            shares.append(100 * (download / elapsed))
+        if condition == "cold" and download is not None and download > 0 and size is not None and size > 0:
+            rate = (size / 2**20) / download
+            if math.isfinite(rate):
+                rates.append(rate)
+    metrics["download_share_percent"] = _summary(shares)
+    metrics["completed_file_mib_per_second"] = _summary(rates)
     reviews = {k: {state: sum(r.get("review", {}).get(k, "unknown") == state
                              for r in successful)
                    for state in ("pass", "fail", "unknown")} for k in REVIEWS}
