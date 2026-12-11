@@ -77,13 +77,26 @@ def _group(runs, condition):
                 rates.append(rate)
     metrics["download_share_percent"] = _summary(shares)
     metrics["completed_file_mib_per_second"] = _summary(rates)
+    # Only sum waiting and active time from the same measured attempt.
+    metrics["total_job_seconds"] = _summary([
+        r["queued"] + r["elapsed"] for r in successful
+        if r.get("queued") is not None and r.get("elapsed") is not None
+    ])
+    # Separate complete human review from isolated per-criterion counts.
+    reviewed = {"all_pass": 0, "any_fail": 0, "incomplete": 0}
+    for run in successful:
+        states = [run.get("review", {}).get(k, "unknown") for k in REVIEWS]
+        key = ("any_fail" if "fail" in states else
+               "all_pass" if all(v == "pass" for v in states) else "incomplete")
+        reviewed[key] += 1
     reviews = {k: {state: sum(r.get("review", {}).get(k, "unknown") == state
                              for r in successful)
                    for state in ("pass", "fail", "unknown")} for k in REVIEWS}
     return {"attempts": len(selected), "ok": len(successful),
             "failed": sum(r["outcome"] == "failed" for r in selected),
             "partial": sum(r["outcome"] == "partial" for r in selected),
-            "metrics": metrics, "human_review": reviews}
+            "metrics": metrics, "human_review": reviews,
+            "combined_human_review": reviewed}
 
 
 def compare(data):
@@ -107,7 +120,7 @@ def compare(data):
         changes = {}
         unavailable = {}
         if condition != "unknown":
-            for metric in (*METRICS, "rtf"):
+            for metric in (*METRICS, "rtf", "total_job_seconds"):
                 a, b = before["metrics"][metric], after["metrics"][metric]
                 # Never substitute missing metrics with zero; require three
                 # measured successful runs on each side and a positive baseline.
