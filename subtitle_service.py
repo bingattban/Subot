@@ -1160,6 +1160,12 @@ class SubtitleService:
         return candidates[0] if candidates else None
 
     @staticmethod
+    def _qualified_caption_languages(languages):
+        return [lang for lang in languages if isinstance(lang, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", lang)
+                and lang.lower() != "all"]
+
+    @staticmethod
     def _qualified_caption_info(info, languages, include_manual, include_auto):
         """Limit the downloader's actual inventory, not just its preference.
 
@@ -1172,9 +1178,7 @@ class SubtitleService:
             return None
         selected = deepcopy(info)
         formats = {"srt", "vtt", "ass", "ssa", "ttml"}
-        keys = {lang for lang in languages if isinstance(lang, str)
-                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", lang)
-                and lang.lower() != "all"}
+        keys = set(SubtitleService._qualified_caption_languages(languages))
         for field, enabled in (("subtitles", include_manual),
                                ("automatic_captions", include_auto)):
             inventory = selected.get(field)
@@ -1205,6 +1209,12 @@ class SubtitleService:
         folder = None
 
         try:
+            # Reject impossible candidates before another metadata request.
+            languages = self._qualified_caption_languages(languages)
+            if not languages or not (include_manual or include_auto):
+                runtime_events.record("video", "download", "blocked",
+                                      detail="caption_format_unqualified")
+                return None
             # Refresh through the original extractor; download only from the
             # filtered result, not a second extraction with unrestricted tracks.
             fresh = self._extract_video_metadata(url)
@@ -1285,6 +1295,7 @@ class SubtitleService:
             subprocess.run(
                 [
                     "ffmpeg",
+                    "-nostdin",
                     "-y",
                     "-loglevel",
                     "error",
@@ -1295,6 +1306,7 @@ class SubtitleService:
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                timeout=120,
             )
 
             return (
@@ -1303,6 +1315,9 @@ class SubtitleService:
                 else None
             )
 
+        except subprocess.TimeoutExpired:
+            logger.warning("Subtitle conversion timed out")
+            return None
         except Exception as e:
             logger.error(
                 f"فشل تحويل {source.suffix} إلى SRT: {e}"
