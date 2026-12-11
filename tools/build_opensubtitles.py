@@ -100,7 +100,7 @@ def target_vote_key(target):
     return ' '.join(unicodedata.normalize('NFC', target).split())
 
 
-def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1, progress=None, expanded=False):
+def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, guard=None, min_agreement=100, min_indexed=1, progress=None, expanded=False, phase=None):
     if max_rows < 0 or max_entries < 1 or min_films < 2 or not 80 <= min_agreement <= 100 or min_indexed < 1:
         raise ValueError('Invalid import limits')
     if not inputs or len({lang for lang, _ in inputs}) != len(inputs):
@@ -108,6 +108,9 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     stats = {}
+    def stage(name):
+        if phase is not None:
+            phase(name)
     # Build in sibling directory and publish atomically only on success.
     with tempfile.TemporaryDirectory(dir=output.parent, prefix='.corpus-') as tmp:
         staging, result = Path(tmp)/'votes.sqlite3', Path(tmp)/'index.sqlite3'
@@ -118,6 +121,7 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
             out.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             for lang, archive in inputs:
                 pair_name(lang)
+                stage('scan')
                 scanned = eligible = 0
                 batch = []
                 if progress:
@@ -193,9 +197,12 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                     db.set_progress_handler(check_query, 250000)
                 try:
                     db.execute('DROP TABLE IF EXISTS temp.consensus')
+                    stage('consensus')
                     db.execute(query,(min_films,min_films,min_films,min_films,min_agreement,min_agreement))
+                    stage('count')
                     counts = dict(db.execute('SELECT decision,COUNT(*) FROM consensus GROUP BY decision'))
                     ambiguous = db.execute('SELECT COUNT(*) FROM consensus WHERE ambiguous>0').fetchone()[0]
+                    stage('select')
                     with out:
                         out.executemany('INSERT INTO phrases VALUES (?,?,?,?)',
                                         ((lang,*r) for r in db.execute(selected,(max_entries,))))
@@ -217,6 +224,7 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                           'ambiguous_sources':ambiguous}
                 stats[lang] = {'scanned':scanned,'eligible':eligible,'indexed':count,
                                'voting':voting,'source':BASE+pair_name(lang)+'.txt.zip'}
+            stage('verify')
             total = sum(v['indexed'] for v in stats.values())
             if total < min_indexed:
                 raise ValueError('Insufficient supported pairs; existing index was not replaced')
@@ -226,6 +234,7 @@ def build(inputs, output, max_rows=1_000_000, max_entries=100_000, min_films=3, 
                 raise ValueError('Index integrity check failed')
         if guard:
             guard()
+        stage('publish')
         os.replace(result, output)
     return stats
 
