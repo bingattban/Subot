@@ -5,6 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from threading import Event, Lock, Thread
+from time import monotonic
 
 from opensubtitles_memory import SubtitleCorpus
 from tools.build_opensubtitles import build, download
@@ -47,6 +48,8 @@ class CorpusSetup:
         self.upgrade_below = min(upgrade_below, max_entries)
         self._lock, self._stop = Lock(), Event()
         self._thread = None
+        self._stage_started = None
+        self._last_guard = None
         self._status = {'state': 'disabled' if not enabled else 'waiting', 'attempt': 0,
                         'max_rows': max_rows, 'max_entries': max_entries}
 
@@ -56,7 +59,20 @@ class CorpusSetup:
 
     def status(self):
         with self._lock:
-            return dict(self._status)
+            result = dict(self._status)
+            if result.get('state') in ('downloading', 'indexing'):
+                now = monotonic()
+                if self._stage_started is not None:
+                    result['stage_seconds'] = max(0, int(now - self._stage_started))
+                if self._last_guard is not None:
+                    result['guard_seconds_ago'] = max(0, int(now - self._last_guard))
+            return result
+
+    def _stage(self, name):
+        with self._lock:
+            self._status['stage'] = name
+            self._stage_started = monotonic()
+            self._last_guard = None
 
     def _existing(self):
         corpus = SubtitleCorpus(self.path)
@@ -87,6 +103,8 @@ class CorpusSetup:
             raise InterruptedError('Corpus preparation stopped')
         if shutil.disk_usage(self.path.parent).free < self.reserve_bytes:
             raise OSError('Insufficient free disk space for corpus preparation')
+        with self._lock:
+            self._last_guard = monotonic()
 
     def _progress(self, lang, scanned, eligible):
         self._update(scanned=scanned, eligible=eligible)
@@ -104,6 +122,7 @@ class CorpusSetup:
         for attempt in range(1, self.max_attempts + 1):
             if self._stop.is_set():
                 break
+            self._stage('download')
             self._update(state='downloading', attempt=attempt, scanned=0, eligible=0)
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +134,7 @@ class CorpusSetup:
                     stats = build([('en', archive)], self.path, max_rows=self.max_rows,
                                   max_entries=self.max_entries, guard=self._guard,
                                   min_films=3, min_agreement=80, min_indexed=max(1, existing+1),
-                                  progress=self._progress, expanded=True)
+                                  progress=self._progress, expanded=True, phase=self._stage)
                 revision, count, scanned, eligible, voting = self._existing_details()
                 if revision == 'off' or count != stats['en']['indexed']:
                     raise ValueError('Published index count mismatch')
