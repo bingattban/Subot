@@ -275,6 +275,7 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
     "gpu_ticket_failed", "gpu_client_init_failed", "gpu_request_failed",
     "gpu_request_ok", "gpu_result_rejected", "gpu_cooldown_skip",
+    "gpu_worker_unavailable", "gpu_worker_audio_failed", "gpu_worker_inference_failed",
     "cue_order_overlap", "cue_order_span", "cue_order_neighbor",
     "cue_order_budget", "cue_order_remaining", "cue_interval_invalid",
     "cue_text_empty", "cue_order_repaired",
