@@ -255,6 +255,11 @@ class ProviderRegistry:
                 # Only locally defined, numeric aggregate summaries are exposed.
                 if isinstance(found.detail, str) and re.fullmatch(r"(?:rows=[0-9]{1,7} accepted=[0-9]{1,7} rejected_path=[0-9]{1,7} rejected_episode=[0-9]{1,7} rejected_language=[0-9]{1,7}|pagination_unknown|pagination_inconsistent|page_limit)", found.detail):
                     detail = found.detail
+                elif (provider.key == "subtis" and isinstance(found.detail, str)
+                      and found.detail in {"subtis_identity_missing", "subtis_titles_incomplete",
+                                           "subtis_title_unmatched", "subtis_title_ambiguous",
+                                           "subtis_listing_partial"}):
+                    detail = found.detail
                 found = found.candidates
             seen = set()
             for item in found:
