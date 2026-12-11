@@ -15,6 +15,9 @@ import logging
 import os
 import re
 import sys
+import socket
+import ssl
+from urllib.error import HTTPError as UrllibHTTPError
 from urllib.parse import urlsplit, quote, quote_plus
 
 _TOKEN = re.compile(r'(?<!\d)\d{5,16}:[A-Za-z0-9_-]{20,}')
@@ -254,6 +257,82 @@ _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe
                            "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation","job_stage_timing"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked"))
+def metadata_failure_detail(error):
+    """Bounded, fixed evidence for the report; never changes access policy.
+
+    Inspect known exception types and their bounded wrapper chain. Recognize
+    only the two specific extractor messages observed in field evidence;
+    never echo messages, URLs, or arbitrary exception attributes.
+    """
+    http_types = (UrllibHTTPError,)
+    extractor_types = ()
+    download_types = ()
+    try:
+        from yt_dlp.networking.exceptions import HTTPError
+        from yt_dlp.utils import ExtractorError, DownloadError
+        http_types += (HTTPError,)
+        extractor_types = (ExtractorError,)
+        download_types = (DownloadError,)
+    except ImportError:
+        # Core diagnostics and lightweight offline tests need not import yt-dlp.
+        pass
+
+    def status_detail(status):
+        if type(status) is not int or not 400 <= status <= 599:
+            return None
+        code = ("metadata_access_denied" if status in (401, 403)
+                else "metadata_not_found" if status in (404, 410)
+                else "metadata_rate_limited" if status == 429
+                else "metadata_server" if status >= 500 else "metadata_http")
+        return f"{code} HTTP {status}"
+
+    pending = [error]
+    seen = set()
+    reported = None
+    for _ in range(8):
+        if not pending:
+            break
+        current = pending.pop(0)
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, http_types):
+            status = current.code if isinstance(current, UrllibHTTPError) else current.status
+            detail = status_detail(status)
+            if detail:
+                return detail
+        if isinstance(current, ssl.SSLError):
+            return "metadata_tls"
+        if isinstance(current, socket.gaierror):
+            return "metadata_dns"
+        if isinstance(current, TimeoutError):
+            return "metadata_timeout"
+        if isinstance(current, extractor_types + download_types):
+            # Only match the known, fixed source message, not arbitrary words
+            # such as "deleted" in a URL or in an unrelated exception.
+            message = getattr(current, "msg", None)
+            if not isinstance(message, str) and current.args:
+                message = current.args[0]
+            if isinstance(message, str):
+                if message in ("This video has been deleted and is no longer available.",
+                               "[vk] This video has been deleted and is no longer available.",
+                               "ERROR: [vk] This video has been deleted and is no longer available."):
+                    reported = "metadata_reported_removed"
+                if message.startswith(("Got HTTP Error 403 caused by Cloudflare anti-bot challenge;",
+                                       "[generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge;",
+                                       "ERROR: [generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge;")):
+                    reported = "metadata_access_denied HTTP 403"
+        if isinstance(current, extractor_types):
+            pending.append(getattr(current, "cause", None))
+        if isinstance(current, download_types):
+            info = getattr(current, "exc_info", None)
+            if isinstance(info, tuple) and len(info) == 3:
+                pending.append(info[1])
+        pending.extend((current.__cause__, current.__context__))
+        pending = [item for item in pending if isinstance(item, BaseException)]
+    return reported or "metadata_unavailable"
+
+
 _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_json",
     "transport_or_json","transport","schema","size","auth","quota","rejected_link",
     "candidate","candidate_changed","wrong_movie","wrong_subtitle","wrong_language",
@@ -264,6 +343,8 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "duration_policy","duration_unknown","duration_over_limit","duration_playlist",
     "duration_live","duration_probe_timeout","duration_probe_failed",
     "duration_size_exceeded","duration_incomplete_file","metadata_unavailable","cpu_fallback",
+    "metadata_access_denied","metadata_not_found","metadata_rate_limited","metadata_server",
+    "metadata_http","metadata_tls","metadata_dns","metadata_timeout","metadata_reported_removed",
     "relay_disabled","relay_invalid","disabled","invalid_request",
     "worker_route","worker_method","worker_auth","worker_content_type","worker_request",
     "worker_operation","worker_upstream","worker_timeout","worker_transport",

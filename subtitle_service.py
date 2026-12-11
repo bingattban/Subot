@@ -964,9 +964,11 @@ class SubtitleService:
             runtime_events.record("video", "duration", "blocked", detail=exc.reason)
             logger.warning("Video duration verification blocked: reason=%s", exc.reason)
             raise
-        except Exception:
-            runtime_events.record("video", "metadata", "failed", detail="metadata_unavailable")
-            logger.warning("Video metadata unavailable")
+        except Exception as exc:
+            from runtime_safety import metadata_failure_detail
+            detail = metadata_failure_detail(exc)
+            runtime_events.record("video", "metadata", "failed", detail=detail)
+            logger.warning("Video metadata unavailable: reason=%s", detail)
             return None
 
     # ------------------------- Ready subtitles -------------------------
