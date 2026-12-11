@@ -33,6 +33,8 @@ class RuntimeStabilityTests(TestCase):
         compatibility = workflow.split("\n  compatibility-310:\n", 1)[1].split(
             "\n  qualification-312:\n", 1)[0]
         candidate = workflow.split("\n  qualification-312:\n", 1)[1]
+        self.assertIn("runs-on: ubuntu-24.04", candidate)
+        self.assertNotIn("runs-on: ubuntu-latest", candidate)
         self.assertIn("python-version: '3.12.12'", candidate)
         self.assertIn("sys.version_info[:3] == (3, 12, 12)", candidate)
         self.assertIn("Offline regression and privacy checks", candidate)
