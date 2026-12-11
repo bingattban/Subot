@@ -228,6 +228,38 @@ def render_corpus_counts(service, status):
     return lines
 
 
+def render_gpu_recovery(gpu):
+    """Read only fixed local diagnostics; never expose raw remote errors."""
+    getter = getattr(gpu, 'recovery_status', None)
+    if not callable(getter):
+        return []
+    try:
+        status = getter()
+    except Exception:
+        return []
+    if not isinstance(status, dict):
+        return []
+    labels = {
+        'not_attempted': 'لم تتم محاولة بعد',
+        'gpu_request_ok': 'نجح الطلب',
+        'gpu_result_rejected': 'رُفضت نتيجة غير صالحة',
+        'gpu_ticket_failed': 'تعذر تجهيز الطلب المحلي',
+        'gpu_client_init_failed': 'تعذر تهيئة العميل',
+        'gpu_request_failed': 'فشل الطلب البعيد؛ السبب التفصيلي غير متاح',
+        'gpu_worker_unavailable': 'العامل غير جاهز',
+        'gpu_worker_audio_failed': 'تعذر تجهيز الصوت داخل العامل',
+        'gpu_worker_inference_failed': 'تعذر الاستدلال داخل العامل',
+    }
+    outcome = status.get('last_outcome')
+    seconds = status.get('cooldown_seconds')
+    lines = []
+    if isinstance(outcome, str) and outcome in labels:
+        lines.append("آخر نتيجة فعلية لـ ZeroGPU: " + labels[outcome])
+    if type(seconds) is int and 0 <= seconds <= 120:
+        lines.append(f"مدة تهدئة ZeroGPU المتبقية (ثانية): {seconds}")
+    return lines
+
+
 def render_diagnostics(service, checks):
     """Expose fixed labels only; never URLs, filesystem paths, or raw errors."""
     states = {'ready': 'جاهز محليا', 'active': 'مهيأ للاستخدام', 'disabled': 'غير مفعل',
@@ -257,6 +289,7 @@ def render_diagnostics(service, checks):
     gpu = getattr(service, 'zero_gpu', None)
     gpu_state = {'ready': 'مهيأ تجريبيا', 'success': 'نجح آخر طلب', 'fallback': 'CPU بديل'}
     lines.append('ZeroGPU: ' + (gpu_state.get(getattr(gpu, 'state', None), 'غير معروف') if gpu is not None else 'غير مفعل أو غير متاح'))
+    lines.extend(render_gpu_recovery(gpu))
     modes = {"standard": "الاعتيادي", "fast": "السريع (تجريبي)", "quality": "الجودة (تجريبي)"}
     mode = getattr(service, "processing_mode", None)
     beam = getattr(service, "whisper_beam", None)
