@@ -271,6 +271,7 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "worker_schema","worker_size","worker_response",
     "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
+    "caption_format_unqualified",
     "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
     "audio_media_multiple_tracks", "audio_media_unknown",
     "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
