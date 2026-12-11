@@ -267,6 +267,7 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "relay_disabled","relay_invalid","disabled","invalid_request",
     "worker_route","worker_method","worker_auth","worker_content_type","worker_request",
     "worker_operation","worker_upstream","worker_timeout","worker_transport",
+    "worker_upstream_redirect","worker_upstream_server","worker_upstream_other",
     "worker_schema","worker_size","worker_response",
     "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
