@@ -23,6 +23,12 @@ LEASE_SECONDS = 60
 GPU_RETRY_COOLDOWN = 120
 GPU_INVALID_RESULT_COOLDOWN = 30
 GPU_INVALID_RESULT_LIMIT = 2
+# Only fixed protocol markers, never exception text or ticket identifiers.
+WORKER_FAILURES = {
+    "worker_unavailable": "gpu_worker_unavailable",
+    "worker_audio_failed": "gpu_worker_audio_failed",
+    "worker_inference_failed": "gpu_worker_inference_failed",
+}
 PROFILE = f'zerogpu-transformers-v2:{MODEL}:{REVISION}:{CHUNK_SECONDS}'
 TICKET = re.compile(r'[a-f0-9]{64}')
 LANG = re.compile(r'[a-z]{2,3}')
@@ -219,6 +225,11 @@ class ZeroGPUClient:
                                             api_name='/subot_asr')
             if isinstance(response, dict) and response == {"error": "invalid_result"}:
                 raise GPUChunkRejected("GPU worker rejected chunk result")
+            if isinstance(response, dict) and set(response) == {"error"}:
+                marker = response["error"]
+                if type(marker) is str and marker in WORKER_FAILURES:
+                    phase = WORKER_FAILURES[marker]
+                    raise RuntimeError("GPU worker execution failed")
             try:
                 result = validated_result(response,duration,language or None)
             except (ValueError, TypeError, KeyError, AttributeError):
@@ -248,7 +259,7 @@ class ZeroGPUClient:
             raise
         except Exception as exc:
             runtime_events.record("video", "transcribe", "fallback", detail=phase,
-                                  audio_seconds=duration)
+                                  audio_seconds=duration, elapsed=self._clock()-started)
             self.state = 'fallback'
             self._client = None
             self._invalid_results = 0
@@ -258,6 +269,37 @@ class ZeroGPUClient:
             raise
         finally:
             dest.unlink(missing_ok=True)
+
+
+def _worker_failure(marker):
+    # No raw exception payload crosses the API or enters the logs.
+    log.warning("ZeroGPU worker failure: %s", WORKER_FAILURES[marker])
+    return {"error": marker}
+
+
+def _run_worker_chunk(pipe, language_map, root, ticket, language, beam):
+    """Classify failures after entry into the decorated GPU function.
+
+    Lease/queue/platform failures before entry remain opaque remote errors.
+    Preserve one-use tickets and all existing transcript validation.
+    """
+    if pipe is None:
+        return _worker_failure("worker_unavailable")
+    try:
+        import numpy as np
+        pcm = read_ticket(root,ticket)
+        samples = np.frombuffer(pcm,dtype='<i2').astype(np.float32)/32768
+    except Exception:
+        return _worker_failure("worker_audio_failed")
+    kwargs = {'task':'transcribe','num_beams':int(beam)}
+    if language:
+        kwargs['language'] = language
+    try:
+        result = pipe({'raw':samples,'sampling_rate':16000},return_timestamps=True,
+                      return_language=True,generate_kwargs=kwargs)
+    except Exception:
+        return _worker_failure("worker_inference_failed")
+    return worker_result(result, language_map, len(samples)/16000, language)
 
 
 def build_worker(spaces, enabled, root):
@@ -284,20 +326,10 @@ def build_worker(spaces, enabled, root):
 
     @spaces.GPU(duration=LEASE_SECONDS)
     def gpu_event(ticket, language, beam):
-        if pipe is None:
-            raise RuntimeError('GPU backend disabled or unavailable')
         if not isinstance(language,str) or (language and not LANG.fullmatch(language)):
             raise ValueError('Invalid source language')
         if type(beam) not in (int,float) or not 1 <= beam <= 10 or int(beam)!=beam:
             raise ValueError('Invalid beam size')
-        import numpy as np
-        pcm = read_ticket(root,ticket)
-        samples = np.frombuffer(pcm,dtype='<i2').astype(np.float32)/32768
-        kwargs = {'task':'transcribe','num_beams':int(beam)}
-        if language:
-            kwargs['language'] = language
-        result = pipe({'raw':samples,'sampling_rate':16000},return_timestamps=True,
-                      return_language=True,generate_kwargs=kwargs)
-        return worker_result(result, language_map, len(samples)/16000, language)
+        return _run_worker_chunk(pipe, language_map, root, ticket, language, beam)
 
     return gpu_event, pipe is not None
