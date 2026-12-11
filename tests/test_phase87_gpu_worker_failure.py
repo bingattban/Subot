@@ -31,7 +31,7 @@ class WorkerPhaseTests(TestCase):
                 return [0.0] * 16000
         np = SimpleNamespace(frombuffer=Mock(return_value=Array()), float32=object())
         pipe = Mock(side_effect=RuntimeError("private inference detail"))
-        with patch.dict("sys.modules", {"numpy": np}), patch("zero_gpu.read_ticket", return_value=b"\x00\x00"):
+        with patch.dict("sys.modules", {"numpy": np}), patch("zero_gpu.read_ticket", return_value=b"\x00\x00"*16000):
             with self.assertLogs("zero_gpu", level="WARNING") as logs:
                 result = _run_worker_chunk(pipe, {}, ".", "private", "en", 5)
             self.assertEqual(result, {"error": "worker_inference_failed"})
@@ -39,6 +39,12 @@ class WorkerPhaseTests(TestCase):
             pipe.side_effect = None
             pipe.return_value = {"chunks":[{"text":"Test","timestamp":(0.0,0.5),"language":"en"}]}
             self.assertEqual(_run_worker_chunk(pipe, {}, ".", "private", "en", 5),
+                             {"segments":[[0.0,0.5,"Test"]],"language":"en"})
+            pipe.assert_called_with({"raw":[0.0]*16000,"sampling_rate":16000},
+                                    return_timestamps=True,return_language=True,
+                                    generate_kwargs={"task":"transcribe","num_beams":5,"language":"en"})
+            # Automatic language detection must not send a forced language.
+            self.assertEqual(_run_worker_chunk(pipe, {}, ".", "private", "", 5),
                              {"segments":[[0.0,0.5,"Test"]],"language":"en"})
             pipe.assert_called_with({"raw":[0.0]*16000,"sampling_rate":16000},
                                     return_timestamps=True,return_language=True,
