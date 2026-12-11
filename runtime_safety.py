@@ -338,6 +338,8 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "candidate","candidate_changed","wrong_movie","wrong_subtitle","wrong_language",
     "ambiguous_link","ambiguous_movie","search_rejected","http_encoding","subtitle_encoding",
     "language","content","cue","timing","cue_order","cue_limit","archive_limit","unsafe_archive",
+    "subtis_identity_missing","subtis_titles_incomplete","subtis_title_unmatched",
+    "subtis_title_ambiguous","subtis_listing_partial",
     "ambiguous_archive","no_valid_srt","invalid_archive","pagination_unknown",
     "pagination_inconsistent","page_limit","internal","unspecified","missing_credential",
     "duration_policy","duration_unknown","duration_over_limit","duration_playlist",
