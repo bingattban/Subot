@@ -56,6 +56,8 @@ class JobStatus:
         logger.info("Video job %s stage=queued", self.trace)
 
     def activate(self):
+        if self._closed or self.started is not None:
+            return
         self.started = self.clock()
         self.note('validate')
 
@@ -111,11 +113,17 @@ class JobStatus:
         self.note(payload.get('stage'), payload.get('percent'), payload.get('engines') or ())
     def elapsed(self):
         return self.clock() - (self.started if self.started is not None else self.created)
+    def queued_elapsed(self):
+        end = self.started if self.started is not None else self.clock()
+        return max(0, end - self.created)
+
     def render(self):
         lines = [f'الحالة: {STAGES[self.stage]}']
         if self.percent is not None:
             lines.append(f'تقدم المرحلة: {self.percent}%')
         lines.append(('وقت الانتظار: ' if self.started is None else 'وقت المعالجة المنقضي: ') + duration(self.elapsed()))
+        if self.started is not None:
+            lines.append('وقت الانتظار قبل المعالجة: ' + duration(self.queued_elapsed()))
         if self.engines:
             lines.append('المسارات المستخدمة: ' + '، '.join(sorted(self.engines)))
         return '\n'.join(lines)
@@ -133,8 +141,8 @@ class JobRegistry:
     def render(self, owner):
         jobs = [j for j in self.jobs if owner is not None and j.owner == owner]
         active = next((j for j in jobs if j.started is not None), None)
-        waiting = sum(j.started is None for j in jobs)
-        lines = ['📊 حالة طلباتك', active.render() if active else 'لا توجد مهمة قيد المعالجة تخصك.', f'طلباتك المنتظرة: {waiting}']
-        if not active and waiting:
-            lines.append('أقدم طلب: ' + duration(jobs[0].elapsed()) + ' في الانتظار')
+        waiting = [j for j in jobs if j.started is None]
+        lines = ['📊 حالة طلباتك', active.render() if active else 'لا توجد مهمة قيد المعالجة تخصك.', f'طلباتك المنتظرة: {len(waiting)}']
+        if waiting:
+            lines.append('أقدم طلب: ' + duration(max(j.queued_elapsed() for j in waiting)) + ' في الانتظار')
         return '\n'.join(lines)
