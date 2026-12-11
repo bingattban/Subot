@@ -53,8 +53,10 @@ class SubtisTests(TestCase):
             self.assertFalse(self.provider.search(MOVIE).candidates)
             self.transport.assert_called_once()
         self.titles["results"]=[TITLE,dict(TITLE,slug="other")]
-        self.assertFalse(self.provider.search(MOVIE).candidates)
+        self.titles["total"]=2
+        self.assertEqual(self.provider.search(MOVIE).detail,"subtis_title_ambiguous")
         self.titles["results"]=[TITLE]
+        self.titles["total"]=1
         self.listing["title"]=dict(TITLE,imdb_id="tt9999999")
         with self.assertRaises(ProviderError):
             self.provider.search(MOVIE)
@@ -117,3 +119,49 @@ class SubtisTests(TestCase):
         with self.assertRaises(ProviderError):
             _subtis_download("42",HOST)
         connection.assert_called_once()
+
+    def test_incomplete_titles_never_request_listing(self):
+        for total in (None, 0, 2, True, "invalid"):
+            with self.subTest(total=total):
+                self.titles["total"] = total
+                self.transport.reset_mock()
+                batch = self.provider.search(MOVIE)
+                self.assertEqual(batch.detail, "subtis_titles_incomplete")
+                self.assertTrue(batch.incomplete)
+                self.assertFalse(batch.candidates)
+                self.transport.assert_called_once()
+        self.titles["total"] = 2
+        self.titles["results"] = [TITLE, None]
+        self.transport.reset_mock()
+        self.assertEqual(self.provider.search(MOVIE).detail,"subtis_titles_incomplete")
+        self.transport.assert_called_once()
+
+    def test_missing_and_unmatched_identity_are_distinct(self):
+        self.assertEqual(self.provider.search(MovieIdentity("Fixture Movie",2010,123,None)).detail,
+                         "subtis_identity_missing")
+        self.transport.assert_not_called()
+        self.titles["results"]=[dict(TITLE,imdb_id="tt9999999")]
+        self.assertEqual(self.provider.search(MOVIE).detail,"subtis_title_unmatched")
+        self.transport.assert_called_once()
+
+    def test_listing_partial_retains_verified_candidates_and_safe_detail(self):
+        from runtime_safety import RuntimeEvents
+        events = RuntimeEvents()
+        self.listing["total"]=2
+        with patch("providers.runtime_events",events):
+            result=ProviderRegistry([self.provider]).search(MOVIE)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(len(result.candidates),1)
+        self.assertEqual(dict(result.details)["subtis"],"subtis_listing_partial")
+        self.assertIn("subtis_listing_partial",events.report())
+        self.assertNotIn(HOST,events.report())
+        self.assertNotIn(MOVIE.title,events.report())
+
+    def test_download_refuses_incomplete_identity_on_revalidation(self):
+        candidate=self.provider.search(MOVIE).candidates[0]
+        self.titles["total"]=2
+        self.transport.reset_mock()
+        with self.assertRaises(ProviderError):
+            self.provider.download(candidate)
+        self.transport.assert_called_once()
+        self.transfer.assert_not_called()
