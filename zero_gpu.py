@@ -182,6 +182,12 @@ class ZeroGPUClient:
         self._clock = clock
         self._retry_after = 0.0
         self._invalid_results = 0
+        self._last_outcome = 'not_attempted'
+
+    def recovery_status(self):
+        """Process-local fixed outcome and remaining cooldown; no remote probe."""
+        remaining = max(0, math.ceil(self._retry_after - self._clock()))
+        return {'last_outcome': self._last_outcome, 'cooldown_seconds': remaining}
 
     def transcribe(self, path, **options):
         started = self._clock()
@@ -235,6 +241,7 @@ class ZeroGPUClient:
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise GPUChunkRejected("Invalid GPU chunk result") from None
             self.state = 'success'
+            self._last_outcome = 'gpu_request_ok'
             runtime_events.record("video", "transcribe", "ok", detail="gpu_request_ok",
                                   audio_seconds=duration)
             self._retry_after = 0.0
@@ -248,6 +255,7 @@ class ZeroGPUClient:
             # GPU. Recover this interval on CPU and give the next one a chance.
             # A repeated rejection still opens a short circuit to avoid thrashing.
             self.state = 'fallback'
+            self._last_outcome = 'gpu_result_rejected'
             self._invalid_results += 1
             cooldown = 0
             if self._invalid_results >= GPU_INVALID_RESULT_LIMIT:
@@ -261,6 +269,7 @@ class ZeroGPUClient:
             runtime_events.record("video", "transcribe", "fallback", detail=phase,
                                   audio_seconds=duration, elapsed=self._clock()-started)
             self.state = 'fallback'
+            self._last_outcome = phase
             self._client = None
             self._invalid_results = 0
             self._retry_after = self._clock() + GPU_RETRY_COOLDOWN
