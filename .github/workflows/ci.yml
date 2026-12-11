@@ -130,3 +130,45 @@ jobs:
         run: python -m compileall -q .
       - name: Offline regression and privacy checks
         run: python -m unittest discover -s tests -v
+
+  qualification-312:
+    # Isolated migration candidate: documented ZeroGPU version, not a
+    # production SDK or hardware change. No network inference.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - name: Verify compatibility runtime
+        run: python -c "import sys; assert sys.version_info[:3] == (3, 12, 12)"
+      - name: Ensure FFmpeg for regression fixtures
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Install declared dependencies for Python 3.12
+        run: python -m pip install -r requirements.txt 'gradio==6.26.0'
+      - name: Qualify subtitle libraries in isolated Python 3.12 environment
+        run: |
+          python -m venv "$RUNNER_TEMP/subtitle-qualification"
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" -m pip install -r tools/requirements-subtitle-qualification.txt
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" -m pip check
+          "$RUNNER_TEMP/subtitle-qualification/bin/python" tools/qualify_subtitle_libraries.py
+      - name: Verify compatible downloader and dependencies
+        run: |
+          python -m pip check
+          python - <<'PY'
+          from tempfile import TemporaryDirectory
+          from runtime_diagnostics import local_probes, import_probes, downloader_qualification
+          assert downloader_qualification() == ("match", "2026.11.23"), "Unexpected Python 3.12 downloader version"
+          with TemporaryDirectory() as root:
+              checks = local_probes(root) + import_probes(gradio=True, zero_gpu=True)
+          for item in checks:
+              print(item['check'], item['status'])
+          if not checks or any(item['status'] != 'pass' for item in checks):
+              raise SystemExit(1)
+          PY
+      - name: Compile Python
+        run: python -m compileall -q .
+      - name: Offline regression and privacy checks
+        run: python -m unittest discover -s tests -v
