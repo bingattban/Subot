@@ -30,9 +30,15 @@ class RuntimeStabilityTests(TestCase):
         # presence of an import or a version declaration.
         dependencies = workflow.split("\n  dependencies:\n", 1)[1].split(
             "\n  compatibility-310:\n", 1)[0]
-        compatibility = workflow.split("\n  compatibility-310:\n", 1)[1]
+        compatibility = workflow.split("\n  compatibility-310:\n", 1)[1].split(
+            "\n  qualification-312:\n", 1)[0]
+        candidate = workflow.split("\n  qualification-312:\n", 1)[1]
+        self.assertIn("python-version: '3.12.12'", candidate)
+        self.assertIn("sys.version_info[:3] == (3, 12, 12)", candidate)
+        self.assertIn("Offline regression and privacy checks", candidate)
         for job, pin in ((dependencies, "2026.11.23"),
-                         (compatibility, "2026.10.21")):
+                         (compatibility, "2026.10.21"),
+                         (candidate, "2026.11.23")):
             with self.subTest(pin=pin):
                 self.assertIn("python -m pip install -r requirements.txt", job)
                 self.assertIn("python -m pip check", job)
