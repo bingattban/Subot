@@ -40,12 +40,18 @@ def context_groups(blocks: Iterable, enabled=True, protected=None):
             prev_timing, prev_text, prev_start, prev_end, count, prev_boundary = current
             continuation = (enabled and not boundary and not prev_boundary and count < 3 and 0 <= start-prev_end <= 350
                 and end-prev_start <= 6500 and len(prev_text)+len(text) <= 150
-                and not re.search(r'[.!?؟…:]["\'”»)]?$', prev_text)
+                and not prev_text.rstrip("\"'”’»)}]").endswith((".", "!", "?", "؟", "…", ":"))
                 and not re.search(r'\n|<[^>]+>', prev_text+' '+text)
                 and bool(re.match(r'^[a-z]', text)))
             if continuation:
+                combined = prev_text+' '+text
+                # A phrase can become an exact glossary entry only after two
+                # unfinished cues have joined. Freeze it before another cue
+                # can erase that exact match. Individual protected cues still
+                # retain their original timings.
+                combined_boundary = protected is not None and bool(protected(combined))
                 current = (prev_timing.split('-->')[0].strip()+' --> '+timing.split('-->')[1].strip(),
-                           prev_text+' '+text, prev_start, end, count+1, False)
+                           combined, prev_start, end, count+1, combined_boundary)
                 continue
             yield prev_timing, prev_text, count
         current = (timing, text, start, end, 1, boundary)
@@ -54,7 +60,7 @@ def context_groups(blocks: Iterable, enabled=True, protected=None):
 
 
 # Invalidate older translated outputs and batch checkpoints, not raw ASR.
-TRANSLATION_VALIDATION_REVISION = "arabic-output-guard-v1"
+TRANSLATION_VALIDATION_REVISION = "arabic-output-guard-v2-context-glossary"
 
 
 def usable_translation(source_text, translated, source_lang):
