@@ -189,6 +189,21 @@ def render_corpus_counts(service, status):
     lines = ["العبارات في الفهرس النشط فعلياً: " + number(active),
              "العبارات في آخر فهرس محلي: " + number(status.get('entries')),
              "الحد المستهدف للفهرس (ليس عدداً فعلياً): " + number(status.get('max_entries'))]
+    if status.get('state') in ('downloading', 'indexing'):
+        stages = {'download': 'تنزيل قاعدة البيانات', 'scan': 'قراءة الصفوف',
+                  'consensus': 'حساب توافق الأصوات', 'count': 'حساب الإحصاءات',
+                  'select': 'إنشاء الفهرس', 'verify': 'فحص سلامة الفهرس',
+                  'publish': 'اعتماد الفهرس المحلي'}
+        stage = status.get('stage')
+        if isinstance(stage, str) and stage in stages:
+            lines.append("مرحلة الفهرسة الحالية: " + stages[stage])
+            age = status.get('stage_seconds')
+            guard_age = status.get('guard_seconds_ago')
+            if type(age) is int and age >= 0:
+                lines.append("الزمن في المرحلة الحالية (ثانية): " + number(age))
+            if type(guard_age) is int and guard_age >= 0:
+                lines.append("آخر تحقق ناجح من الموارد منذ (ثانية): " + number(guard_age))
+            lines.append("هذه المؤشرات ليست نسبة إنجاز أو دليلاً على توقف الفهرسة.")
     if status.get('state') in ('indexing', 'ready'):
         lines.append("الصفوف المقروءة: " + number(status.get('scanned')))
         lines.append("الصفوف المقبولة مبدئياً قبل التصويت: " + number(status.get('eligible')))
