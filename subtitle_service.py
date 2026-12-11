@@ -1157,6 +1157,42 @@ class SubtitleService:
         )
         return candidates[0] if candidates else None
 
+    @staticmethod
+    def _qualified_caption_info(info, languages, include_manual, include_auto):
+        """Limit the downloader's actual inventory, not just its preference.
+
+        yt-dlp can fall back to the last format even without a 'best' selector.
+        Keep only exact requested tracks and known text extensions. Never
+        rename an unsafe language key or pretend an unknown extension is SRT.
+        """
+        require_video_info(info)
+        if info.get("_type", "video") != "video":
+            return None
+        selected = deepcopy(info)
+        formats = {"srt", "vtt", "ass", "ssa", "ttml"}
+        keys = {lang for lang in languages if isinstance(lang, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", lang)
+                and lang.lower() != "all"}
+        for field, enabled in (("subtitles", include_manual),
+                               ("automatic_captions", include_auto)):
+            inventory = selected.get(field)
+            filtered = {}
+            if enabled and isinstance(inventory, dict):
+                for lang, tracks in inventory.items():
+                    if lang not in keys or not isinstance(tracks, list):
+                        continue
+                    safe = [track for track in tracks if isinstance(track, dict)
+                            and type(track.get("ext")) is str
+                            and track["ext"] in formats]
+                    if safe:
+                        filtered[lang] = safe
+            selected[field] = filtered
+        for field in ("requested_subtitles", "requested_formats", "requested_downloads"):
+            selected.pop(field, None)
+        if not selected["subtitles"] and not selected["automatic_captions"]:
+            return None
+        return selected
+
     def _download_subtitles(
         self,
         url: str,
@@ -1167,6 +1203,14 @@ class SubtitleService:
         folder = None
 
         try:
+            # Refresh through the original extractor; download only from the
+            # filtered result, not a second extraction with unrestricted tracks.
+            fresh = self._extract_video_metadata(url)
+            selected = self._qualified_caption_info(fresh, languages, include_manual, include_auto)
+            if selected is None:
+                runtime_events.record("video", "download", "blocked",
+                                      detail="caption_format_unqualified")
+                return None
             folder = self._new_temp_dir("subtitles")
 
             opts = {
@@ -1176,8 +1220,9 @@ class SubtitleService:
                 "noplaylist": True,
                 "writesubtitles": include_manual,
                 "writeautomaticsub": include_auto,
-                "subtitleslangs": languages,
-                "subtitlesformat": "srt/best",
+                "subtitleslangs": [re.escape(lang) for lang in
+                                   dict.fromkeys((*selected["subtitles"], *selected["automatic_captions"]))],
+                "subtitlesformat": "srt/vtt/ass/ssa/ttml",
                 "convertsubtitles": "srt",
                 "skip_download": True,
                 "outtmpl": str(
@@ -1187,7 +1232,7 @@ class SubtitleService:
             }
 
             with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+                ydl.process_ie_result(selected, download=True)
 
             srt_files = list(folder.glob("*.srt"))
 
