@@ -134,7 +134,8 @@ jobs:
   qualification-312:
     # Isolated migration candidate: documented ZeroGPU version, not a
     # production SDK or hardware change. No network inference.
-    runs-on: ubuntu-latest
+    # Exact 3.12.12 x64 build exists for 24.04, not 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
