@@ -70,7 +70,7 @@ class MovieSearchService:
                 result = self.registry.search(movie)
             except ProviderConfigError:
                 runtime_events.record("movie", "search", "blocked",
-                                      detail="missing_credential", elapsed=monotonic()-started)
+                                      detail="no_provider_configured", elapsed=monotonic()-started)
                 raise
             except ProviderError as exc:
                 runtime_events.record("movie", "search", exc.reason,
