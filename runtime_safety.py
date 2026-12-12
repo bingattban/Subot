@@ -261,12 +261,13 @@ def metadata_failure_detail(error):
     """Bounded, fixed evidence for the report; never changes access policy.
 
     Inspect known exception types and their bounded wrapper chain. Recognize
-    only the two specific extractor messages observed in field evidence;
+    typed unsupported-extractor errors and two fixed observed source messages;
     never echo messages, URLs, or arbitrary exception attributes.
     """
     http_types = (UrllibHTTPError,)
     extractor_types = ()
     download_types = ()
+    unsupported_types = ()
     try:
         from yt_dlp.networking.exceptions import HTTPError
         from yt_dlp.utils import ExtractorError, DownloadError
@@ -275,6 +276,12 @@ def metadata_failure_detail(error):
         download_types = (DownloadError,)
     except ImportError:
         # Core diagnostics and lightweight offline tests need not import yt-dlp.
+        pass
+
+    try:
+        from yt_dlp.utils import UnsupportedError
+        unsupported_types = (UnsupportedError,)
+    except ImportError:
         pass
 
     def status_detail(status):
@@ -307,6 +314,10 @@ def metadata_failure_detail(error):
             return "metadata_dns"
         if isinstance(current, TimeoutError):
             return "metadata_timeout"
+        if isinstance(current, unsupported_types):
+            # Keep looking for stronger typed transport/access evidence in wrappers.
+            if reported is None:
+                reported = "metadata_unsupported_extractor"
         if isinstance(current, extractor_types + download_types):
             # Only match the known, fixed source message, not arbitrary words
             # such as "deleted" in a URL or in an unrelated exception.
@@ -370,7 +381,8 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "audio_cache_failed", "audio_acquisition_failed", "audio_duration_failed",
     "audio_decode_failed", "audio_translation_failed", "audio_output_failed",
     "audio_cache_write_failed", "long_output_invalid", "long_outbox_failed",
-    "metadata_identity_mismatch", "metadata_no_media",
+    "metadata_identity_mismatch", "metadata_no_media", "metadata_unsupported_extractor",
+    "caption_inventory_empty", "caption_candidates_exhausted", "caption_search_failed",
     "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
     "audio_media_multiple_tracks", "audio_media_unknown",
     "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
