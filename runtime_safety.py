@@ -441,16 +441,37 @@ class RuntimeEvents:
         with self._lock:
             self._purge_locked(monotonic())
 
+    @staticmethod
+    def _summarize_rows(rows):
+        # Count retained diagnostic events, not requests, candidates or jobs.
+        # Read only the validated state column; never aggregate detail text.
+        counts = {state: 0 for state in sorted(_EVENT_STATES)}
+        for row in rows:
+            fields = row.split(" | ", 4)
+            if len(fields) >= 4 and fields[3] in counts:
+                counts[fields[3]] += 1
+        return counts
+
+    def outcome_counts(self):
+        """Fresh, bounded snapshot of retained events, without user data."""
+        with self._lock:
+            self._purge_locked(monotonic())
+            rows = tuple(row for _, row in self._events)
+        return self._summarize_rows(rows)
+
     def report(self):
         with self._lock:
             self._purge_locked(monotonic())
             rows, total = tuple(row for _, row in self._events), self._total
+        counts = self._summarize_rows(rows)
+        summary = ", ".join(f"{state}={count}" for state, count in counts.items())
         version, expected = python_runtime()
         header = ("Subot structured runtime report (UTC)\n"
                   "Process-local only; last 6 hours; not the full server log. No user content or credentials.\n"
                   f"Python: {version}; target 3.11; match={expected}\n"
                   f"Public source fingerprint v1: {source_fingerprint()}\n"
                   f"Events retained: {len(rows)}; total since process start: {total}\n"
+                  "Retained event outcomes (not jobs; multiple events per request): " + summary + "\n"
                   "source | stage | outcome | optional fixed code and metrics\n")
         return header + "\n".join(rows) + "\n"
 
