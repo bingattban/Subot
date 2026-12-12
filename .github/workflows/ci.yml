@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# Only superseded PR runs may be cancelled. Main, manual and reusable
+# publishing checks retain unique groups and are never cancelled here.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('subot-ci-pr-{0}', github.event.pull_request.number) || format('subot-ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   core:
     # Playwright 1.58.2 Chromium binaries support Ubuntu 24.04, not 26.04.
