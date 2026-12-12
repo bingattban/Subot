@@ -1247,10 +1247,12 @@ class SubtitleService:
                 ydl.process_ie_result(selected, download=True)
 
             srt_files = list(folder.glob("*.srt"))
+            saw_file = bool(srt_files)
 
             for candidate in srt_files:
                 try:
                     if any(lines for _, lines in self._parse_srt_blocks(candidate.read_text(encoding="utf-8-sig"))):
+                        runtime_events.record("video", "cue_validation", "ok", detail="caption_validated")
                         return str(candidate)
                 except (ValueError, UnicodeError, OSError):
                     logger.warning("Invalid downloaded SRT")
@@ -1264,21 +1266,26 @@ class SubtitleService:
                 files = list(folder.glob(ext))
 
                 if files:
+                    saw_file = True
                     converted = self._convert_subtitle_to_srt(
                         files[0]
                     )
                     if converted:
                         try:
                             if any(lines for _, lines in self._parse_srt_blocks(Path(converted).read_text(encoding="utf-8-sig"))):
+                                runtime_events.record("video", "cue_validation", "ok", detail="caption_validated")
                                 return converted
                         except (ValueError, UnicodeError, OSError):
                             logger.warning("Invalid converted SRT")
 
+            runtime_events.record("video", "cue_validation" if saw_file else "download", "failed",
+                                  detail="caption_no_valid_output" if saw_file else "caption_no_file")
             shutil.rmtree(folder, ignore_errors=True)
             return None
 
-        except Exception as e:
-            logger.error(f"فشل تحميل الترجمات: {e}")
+        except Exception:
+            runtime_events.record("video", "download", "failed", detail="caption_download_failed")
+            logger.error("فشل تحميل الترجمات")
 
             if folder:
                 shutil.rmtree(folder, ignore_errors=True)
@@ -1309,19 +1316,18 @@ class SubtitleService:
                 timeout=120,
             )
 
-            return (
-                str(target)
-                if target.exists()
-                else None
-            )
+            if target.exists():
+                return str(target)
+            runtime_events.record("video", "cue_validation", "failed", detail="caption_conversion_failed")
+            return None
 
         except subprocess.TimeoutExpired:
+            runtime_events.record("video", "cue_validation", "failed", detail="caption_conversion_timeout")
             logger.warning("Subtitle conversion timed out")
             return None
-        except Exception as e:
-            logger.error(
-                f"فشل تحويل {source.suffix} إلى SRT: {e}"
-            )
+        except Exception:
+            runtime_events.record("video", "cue_validation", "failed", detail="caption_conversion_failed")
+            logger.error("فشل تحويل الترجمة إلى SRT")
             return None
 
     # ------------------------- SRT parsing -------------------------
