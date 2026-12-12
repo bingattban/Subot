@@ -707,8 +707,12 @@ async def _run_confirmed_long(update, *, key=None, url=None, candidate=None):
     if not owner or (key is None and (candidate is None or
             not valid_consent(candidate.identity,candidate.seconds))):
         return
+    from asyncio import CancelledError
+    from runtime_safety import runtime_events as events
     record = job_registry.add(owner)
     status = None
+    delivery_phase = None
+    sent_count = 0
     try:
         status = await update.message.reply_text("⏳ تم اختيار معالجة الفيديو الطويل؛ جاري الانتظار والتحقق.")
         async with job_semaphore:
@@ -736,21 +740,27 @@ async def _run_confirmed_long(update, *, key=None, url=None, candidate=None):
                     finally:
                         await reporter.stop()
                         reporter = None
+                    delivery_phase = ("output_validation", "long_output_invalid")
                     parts = await _run_service(build_parts,outputs["srt"])
+                    delivery_phase = ("delivery", "long_outbox_failed")
                     if not await _run_service(store.save_long_parts,key,owner,parts):
                         raise RuntimeError("Long outbox could not be saved")
                     total = len(parts)//3
                     del parts
                 # Validate every payload and acknowledgement before sending
                 # any new files, including on explicit /resume.
+                delivery_phase = ("output_validation", "long_output_invalid")
                 for part in range(1,total+1):
                     for kind in KINDS:
                         if await _run_service(store.long_part,key,owner,part,kind) is None:
                             raise RuntimeError("Long outbox incomplete")
+                events.record("video", "output_validation", "ok", detail="output_files_ready")
+                delivery_phase = ("delivery", "long_outbox_failed")
                 record.note("send")
                 await _safe_edit(status,"📤 جاري إرسال ملفات الفيديو الطويل...")
                 for part in range(1,total+1):
                     for kind in KINDS:
+                        delivery_phase = ("delivery", "long_outbox_failed")
                         item = await _run_service(store.long_part,key,owner,part,kind)
                         if item is None:
                             raise RuntimeError("Long outbox unavailable")
@@ -759,13 +769,19 @@ async def _run_confirmed_long(update, *, key=None, url=None, candidate=None):
                             continue
                         suffix = f"_part{part:02d}" if total>1 else ""
                         with io.BytesIO(data) as stream:
+                            delivery_phase = ("delivery", "delivery_failed")
                             await update.message.reply_document(
                                 document=stream,filename=f"{filename}{suffix}.{kind}",
                                 caption=f"الترجمة العربية — الجزء {part}/{total} ({kind.upper()})")
+                        sent_count += 1
+                        delivery_phase = ("delivery", "delivery_ack_failed")
                         if not await _run_service(store.mark_long_sent,key,owner,part,kind):
                             raise RuntimeError("Long delivery acknowledgement unavailable")
+                delivery_phase = ("delivery", "delivery_finalize_failed")
                 if not await _run_service(store.finish_long,key,owner):
                     raise RuntimeError("Long delivery finalization unavailable")
+                events.record("video", "delivery", "ok", count=sent_count)
+                delivery_phase = None
                 record.note("done")
                 await _safe_edit(status,"✅ اكتمل إرسال ترجمة الفيديو الطويل.")
             finally:
@@ -775,7 +791,14 @@ async def _run_confirmed_long(update, *, key=None, url=None, candidate=None):
                     await _run_service(subtitle_service.cleanup)
                 finally:
                     subtitle_service.end_job(job_token)
+    except CancelledError:
+        if delivery_phase is not None:
+            events.record("video", "delivery", "cancelled", detail="delivery_cancelled", count=sent_count)
+        raise
     except Exception as exc:
+        if delivery_phase is not None:
+            stage, detail = delivery_phase
+            events.record("video", stage, "failed", detail=detail, count=sent_count)
         record.note("failed")
         logger.warning("Confirmed long processing stopped (%s)",type(exc).__name__)
         if status is not None:
