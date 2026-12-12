@@ -26,7 +26,7 @@ jobs:
       - name: Install lightweight search test dependency
         run: python -m pip install 'pycountry==24.6.1' 'python-telegram-bot==22.8' 'pysubs2==1.8.1' 'guessit==4.5.2' 'babelfish==0.6.1'
       - name: Ensure FFmpeg for real audio regression fixtures
-        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Compile Python
         run: python -m compileall -q .
       - name: Record public source fingerprint
@@ -68,10 +68,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          # Cache public pip downloads only; always resolve and install afresh.
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            tools/requirements-subtitle-qualification.txt
+            .github/workflows/ci.yml
       - name: Verify runtime target
         run: python -c "from runtime_safety import python_runtime; assert python_runtime()[1], 'Expected Python 3.11'"
       - name: Install media utilities
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Install declared dependencies
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
       - name: Validate dependencies and local media tools
@@ -100,10 +106,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          # Cache public pip downloads only; always resolve and install afresh.
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            tools/requirements-subtitle-qualification.txt
+            .github/workflows/ci.yml
       - name: Verify compatibility runtime
         run: python -c "import sys; assert sys.version_info[:2] == (3, 10)"
       - name: Ensure FFmpeg for regression fixtures
-        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Install declared dependencies for Python 3.10
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
       - name: Qualify subtitle libraries in isolated Python 3.10 environment
@@ -143,10 +155,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.12'
+          # Cache public pip downloads only; always resolve and install afresh.
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            tools/requirements-subtitle-qualification.txt
+            .github/workflows/ci.yml
       - name: Verify compatibility runtime
         run: python -c "import sys; assert sys.version_info[:3] == (3, 12, 12)"
       - name: Ensure FFmpeg for regression fixtures
-        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - name: Install declared dependencies for Python 3.12
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
       - name: Qualify subtitle libraries in isolated Python 3.12 environment
