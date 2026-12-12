@@ -260,6 +260,18 @@ def render_gpu_recovery(gpu):
     return lines
 
 
+def render_runtime_outcomes():
+    """Compact local summary of retained events, not independent jobs."""
+    from runtime_safety import runtime_events
+    counts = runtime_events.outcome_counts()
+    failed = sum(counts[state] for state in ("failed", "auth_error", "rate_limited",
+                                             "provider_error", "internal_error"))
+    return ("أحداث التشخيص المحفوظة (حتى 6 ساعات، لا تمثل عدد المهام): "
+            f"{sum(counts.values())}؛ ناجحة {counts['ok']}؛ جزئية {counts['partial']}؛ "
+            f"بلا نتائج {counts['no_valid_results']}؛ أخطاء {failed}؛ "
+            f"محجوبة {counts['blocked']}؛ بديلة {counts['fallback']}؛ ملغاة {counts['cancelled']}")
+
+
 def render_diagnostics(service, checks):
     """Expose fixed labels only; never URLs, filesystem paths, or raw errors."""
     states = {'ready': 'جاهز محليا', 'active': 'مهيأ للاستخدام', 'disabled': 'غير مفعل',
