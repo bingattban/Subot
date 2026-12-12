@@ -12,6 +12,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from providers import parse_movie_query, ProviderError, ProviderConfigError, ProviderAuthError, ProviderRateLimitError
 from movie_search_cache import SearchBusy
 from movie_search_service import MovieSearchService
+from runtime_safety import runtime_events
 
 logger = logging.getLogger(__name__)
 CALLBACK_PATTERN = r"^ms:"
@@ -243,10 +244,16 @@ class MovieTelegram:
             with io.BytesIO(result.data) as data:
                 await message.reply_document(document=data,
                     filename=_filename(movie,selected.language),caption=caption,parse_mode=None)
-        except BaseException:
+        except BaseException as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            runtime_events.record("movie", "delivery", "cancelled" if cancelled else "failed",
+                                  detail="delivery_cancelled" if cancelled else "delivery_failed",
+                                  elapsed=max(0,self._clock()-started))
             logger.info("Movie request stage=delivery outcome=failed_or_cancelled elapsed=%.2fs",
                         max(0,self._clock()-started))
             raise
+        runtime_events.record("movie", "delivery", "ok", byte_count=len(result.data),
+                              elapsed=max(0,self._clock()-started))
         logger.info("Movie request stage=delivery outcome=ok bytes=%d incomplete=%s elapsed=%.2fs",
                     len(result.data),result.incomplete,max(0,self._clock()-started))
         return True

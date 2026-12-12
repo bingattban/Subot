@@ -252,11 +252,11 @@ def report_polling_error(update, error, logger):
 # A dedicated structured event buffer, not a logging handler. Never retain raw
 # LogRecords, exceptions, requests, filenames, titles, transcript text or IDs.
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis",
-                            "tmdb","omdb","video","telegram","subtitle"))
+                            "tmdb","omdb","video","telegram","subtitle","movie"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
                            "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation","job_stage_timing"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
-                           "provider_error","internal_error","failed","fallback","blocked"))
+                           "provider_error","internal_error","failed","fallback","blocked","cancelled"))
 def metadata_failure_detail(error):
     """Bounded, fixed evidence for the report; never changes access policy.
 
@@ -355,6 +355,9 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "ready_arabic","foreign_caption","audio_pipeline","resumed_delivery",
     "audio_transfer","audio_output_cache","audio_transcript_cache","audio_cpu_cache",
     "caption_format_unqualified",
+    "discovery_incomplete", "candidate_missing", "candidate_available", "no_provider_configured",
+    "candidate_download_failed", "candidate_download_partial", "delivery_failed",
+    "delivery_cancelled",
     "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
     "audio_media_multiple_tracks", "audio_media_unknown",
     "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
