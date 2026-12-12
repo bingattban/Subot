@@ -350,9 +350,18 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def diagnostics_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message:
-        checks = await _run_service(local_probes, TEMP_DIRECTORY)
-        await update.message.reply_text(render_diagnostics(subtitle_service, checks))
+    # Match /report and /testproviders even when called outside the router.
+    from runtime_safety import owner_id
+    try:
+        owner = owner_id(os.getenv("BOT_OWNER_ID"))
+    except ValueError:
+        return
+    if (owner is None or getattr(getattr(update, "effective_user", None), "id", None) != owner
+            or getattr(getattr(update, "effective_chat", None), "type", None) != "private"
+            or not getattr(update, "message", None)):
+        return
+    checks = await _run_service(local_probes, TEMP_DIRECTORY)
+    await update.message.reply_text(render_diagnostics(subtitle_service, checks))
 
 
 relay_check_lock = asyncio.Lock()
