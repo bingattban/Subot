@@ -678,5 +678,10 @@ def download_best(outcome, max_attempts=12):
         if failed >= max_attempts:
             break
 
+    # Distinguish the numeric cap from early exhaustion or skipped candidates.
+    # Reaching the cap does not prove that another eligible candidate exists.
+    detail = ("attempt_limit_reached" if failed >= max_attempts else
+              "candidate_attempts_skipped" if skipped else "candidate_attempts_exhausted")
+    runtime_events.record("subtitle", "download", "failed", detail=detail, count=failed)
     logger.warning("Subtitle download exhausted: attempts=%d limit=%d", failed, max_attempts)
     raise ProviderError("No validated subtitle downloaded within attempt limit")
