@@ -1022,18 +1022,26 @@ class SubtitleService:
             manual_ar = self._find_lang_key(manual, "ar")
             auto_ar = self._find_lang_key(automatic, "ar")
 
+            from runtime_safety import runtime_events as events
+            count = int(bool(manual_ar)) + int(bool(auto_ar))
+            events.record("video", "search", "ok" if count else "no_valid_results",
+                          detail="candidate_available" if count else "caption_inventory_empty",
+                          count=count)
             # Fall back to automatic Arabic when a manual track cannot be downloaded.
             for lang, is_manual in ((manual_ar, True), (auto_ar, False)):
                 if lang:
                     path = self._download_subtitles(url, [lang], is_manual, not is_manual)
                     if path:
                         return self._store_cached_file(key, path)
+            if count:
+                events.record("video", "search", "failed", detail="caption_candidates_exhausted",
+                              count=count)
             return None
 
-        except Exception as e:
-            logger.error(
-                f"خطأ في التحقق من الترجمات العربية: {e}"
-            )
+        except Exception:
+            from runtime_safety import runtime_events as events
+            events.record("video", "search", "failed", detail="caption_search_failed")
+            logger.error("خطأ في التحقق من الترجمات العربية")
             return None
 
     def check_and_download_other_subtitles(
@@ -1067,6 +1075,11 @@ class SubtitleService:
                 automatic,
             )
 
+            from runtime_safety import runtime_events as events
+            count = len(candidates)
+            events.record("video", "search", "ok" if count else "no_valid_results",
+                          detail="candidate_available" if count else "caption_inventory_empty",
+                          count=count)
             for lang, source_type in candidates:
                 normalized_lang = self._normalize_lang(lang)
 
@@ -1083,11 +1096,7 @@ class SubtitleService:
                 )
 
                 if not path:
-                    logger.warning(
-                        "تعذر تنزيل ترجمة اللغة %s، "
-                        "سيتم تجربة المرشح التالي",
-                        lang,
-                    )
+                    logger.warning("تعذر تنزيل المرشح؛ سيتم تجربة المرشح التالي")
                     continue
 
                 language_file = self._new_temp_dir("language") / "language.txt"
@@ -1095,12 +1104,15 @@ class SubtitleService:
                 self._publish_cache(key, {"subtitle.srt": path, "language.txt": str(language_file)})
                 return path, normalized_lang
 
+            if count:
+                events.record("video", "search", "failed", detail="caption_candidates_exhausted",
+                              count=count)
             return None
 
-        except Exception as e:
-            logger.error(
-                f"خطأ في التحقق من الترجمات الأخرى: {e}"
-            )
+        except Exception:
+            from runtime_safety import runtime_events as events
+            events.record("video", "search", "failed", detail="caption_search_failed")
+            logger.error("خطأ في التحقق من الترجمات الأخرى")
             return None
 
     def _find_lang_key(

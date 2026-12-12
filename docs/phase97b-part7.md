@@ -1,0 +1,19 @@
+# Phase 97B — discovery evidence, part 7
+
+Date: 2026-12-13. Bounded increment; no full phase or production acceptance.
+
+## Prerequisites and continuous CI measurement
+PR #127 exact head `982a3b2a5c9fd61dadf898f9220e260b9476bafb` passed all four lanes in [CI 49025579881](https://github.com/bingattban/Subot/actions/runs/49025579881): 748 Python tests in each regression lane, 12 Node/Chromium in Core; no failures or skips reported. Core fingerprint `c17c83fa8c0a8e94917c0583a312f2151b6f196861c7b746fa9ec9219f5b3ab9`. Squash merge `dc37b7fcf126d86b98dcff0bce4ca855217233a6` is exact base. Main after #126 passed CI 49025243314 and verify-only publishing 49025243274. Current main CI 49028081928 and verify-only publishing 49028081955 require success before this increment merges.
+
+Per CI-PERFORMANCE-POLICY.md, #127 run elapsed 566 seconds (20:59:44–21:09:10 UTC); #126 elapsed 383 seconds. Job execution seconds (start delay seconds): Core 94 (235), Dependencies 196 (30), Compatibility-310 195 (371), Qualification-312 217 (12). Longest active job 217 versus 205 seconds; critical completion was 3.10 due to delayed runner allocation. Full dependency installs 136–164 seconds; regression steps 9–15 seconds. Added tests do not explain the queue delay. No test or workflow changes for speed in this increment; measure again on exact head, do not trade coverage for queue reduction.
+
+## Changes
+- runtime_safety.py: recognize typed yt-dlp UnsupportedError, including bounded wrapped exceptions, without inferring from arbitrary text. Existing HTTP, TLS, DNS and timeout evidence takes precedence. Optional import preserves lightweight tests and older environments; fallback remains metadata_unavailable. No changes to extraction eligibility, source access, existing exceptions or retry policy.
+- subtitle_service.py: record observed local candidate inventory counts for Arabic and foreign caption lookup after the existing metadata/cache checks; distinguish no locally visible candidate from candidates exhausted by route preparation or download. Existing ranking, manual/automatic order, cache, selected track, resource and return contracts unchanged. A local empty inventory does not prove upstream absence or discovery completeness. Candidate count represents observed candidates, not download attempts. Existing exceptions inside the candidate search block retain None return, with fixed log text and diagnostic code; metadata/cache failures outside that block retain their prior handling. Remove raw language and exception text from changed log statements. Cached hits do not invent discovery evidence.
+- Existing /report and /diagnostics aggregate these events. No new dependencies, persistent data, flags, permissions, network calls, or access bypass. Retention/capacity unchanged; added rows may displace older events sooner.
+
+## Tests
+Eight new synthetic cases in tests/test_phase97b_discovery_evidence.py: typed unsupported and transport precedence, empty inventory, manual-to-auto fallback, failed download, unavailable routes with legacy order, exception redaction, cache hit. Targeted command: `python -m unittest discover -s tests -p test_phase97b_discovery_evidence.py -v`; unchanged full CI gates. Mocked exception type tests do not independently prove actual installed extractor behavior; no live source, model or local suite run. Expected 756 Python tests per regression lane, candidate actual results and fingerprint PENDING. Rollback by revert, no migration, NOT RUN.
+
+## Remaining acceptance
+Review remaining 97B traceability against master plan, including real typed extractor qualification, provider rejection/release evidence, final translation and output outcomes, legacy flags, reporting and privacy. Do not advance to 98A until required coverage and evidence are complete. No claim of improved availability or processing speed; no production deployment.
