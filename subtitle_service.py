@@ -664,13 +664,17 @@ class SubtitleService:
                                 events.record("video", "translate", "failed", detail="translation_first_leg_invalid")
                                 raise RuntimeError("تعذر إنشاء ترجمة وسيطة صالحة")
                             intermediate = intermediate.strip()
-                            if service.opus.supports("en"):
-                                values = service.opus.translate_batch([intermediate])
-                                if len(values) == 1 and usable_translation(intermediate, values[0], "en"):
-                                    if usable_translation(text, values[0], source):
-                                        _used_source("OPUS-MT")
-                                        return values[0].strip()
-                                events.record("video", "translate", "fallback", detail="translation_neural_leg_rejected")
+                            try:
+                                if service.opus.supports("en"):
+                                    values = service.opus.translate_batch([intermediate])
+                                    if len(values) == 1 and usable_translation(intermediate, values[0], "en"):
+                                        if usable_translation(text, values[0], source):
+                                            _used_source("OPUS-MT")
+                                            return values[0].strip()
+                                    events.record("video", "translate", "fallback", detail="translation_neural_leg_rejected")
+                            except Exception:
+                                events.record("video", "translate", "failed", detail="translation_second_leg_failed")
+                                raise
                             # The neural leg may be unavailable or fail at
                             # runtime. Install/resolve just the second leg.
                             # Keep the mixed/fallback result out of the primary
