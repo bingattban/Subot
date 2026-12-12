@@ -586,6 +586,8 @@ class SubtitleService:
     def _ensure_translation_route_unlocked(self, source_lang: str):
         source = self._normalize_lang(source_lang)
         if not source:
+            from runtime_safety import runtime_events as events
+            events.record("video", "translate", "blocked", detail="translation_unknown_language")
             raise RuntimeError("تعذر تحديد لغة مصدر الترجمة")
         if source == "ar":
             return "identity"
@@ -650,10 +652,16 @@ class SubtitleService:
 
                     class EnglishPivot:
                         def translate(self, text):
-                            intermediate = first.translate(text)
+                            from runtime_safety import runtime_events as events
+                            try:
+                                intermediate = first.translate(text)
+                            except Exception:
+                                events.record("video", "translate", "failed", detail="translation_first_leg_failed")
+                                raise
                             # Use the existing conservative guard; it detects
                             # invalid output and obvious echoes, not semantics.
                             if not usable_translation(text, intermediate, source):
+                                events.record("video", "translate", "failed", detail="translation_first_leg_invalid")
                                 raise RuntimeError("تعذر إنشاء ترجمة وسيطة صالحة")
                             intermediate = intermediate.strip()
                             if service.opus.supports("en"):
@@ -662,20 +670,26 @@ class SubtitleService:
                                     if usable_translation(text, values[0], source):
                                         _used_source("OPUS-MT")
                                         return values[0].strip()
+                                events.record("video", "translate", "fallback", detail="translation_neural_leg_rejected")
                             # The neural leg may be unavailable or fail at
                             # runtime. Install/resolve just the second leg.
                             # Keep the mixed/fallback result out of the primary
                             # cache and resume store.
                             service._opus_fallback = True
-                            with service._argos_lock:
-                                if not (service._translation_available("en", "ar")
-                                        or service._install_argos_package("en", "ar")):
-                                    raise RuntimeError("تعذر تجهيز مسار الإنجليزية إلى العربية")
-                                second = service._argos_pair("en", "ar")
-                            if second is None:
-                                raise RuntimeError("Missing Arabic translation route")
-                            result = second.translate(intermediate)
+                            try:
+                                with service._argos_lock:
+                                    if not (service._translation_available("en", "ar")
+                                            or service._install_argos_package("en", "ar")):
+                                        raise RuntimeError("تعذر تجهيز مسار الإنجليزية إلى العربية")
+                                    second = service._argos_pair("en", "ar")
+                                if second is None:
+                                    raise RuntimeError("Missing Arabic translation route")
+                                result = second.translate(intermediate)
+                            except Exception:
+                                events.record("video", "translate", "failed", detail="translation_second_leg_failed")
+                                raise
                             if not usable_translation(intermediate, result, "en"):
+                                events.record("video", "translate", "failed", detail="translation_second_leg_invalid")
                                 raise RuntimeError("محرك الترجمة لم يُنتج تعريباً صالحاً للمقطع")
                             return result
 
@@ -736,10 +750,16 @@ class SubtitleService:
         return None
 
     def _translate_argos(self, clean_text, source):
-        translator = self._get_translation_object(source, "ar")
+        from runtime_safety import runtime_events as events
+        try:
+            translator = self._get_translation_object(source, "ar")
+        except Exception:
+            events.record("video", "translate", "failed", detail="translation_route_unavailable")
+            raise
 
         translated = translator.translate(clean_text)
         if not usable_translation(clean_text, translated, source):
+            events.record("video", "translate", "failed", detail="translation_arabic_invalid")
             raise RuntimeError("محرك الترجمة لم يُنتج تعريباً صالحاً للمقطع")
         return translated.strip()
 
@@ -806,12 +826,10 @@ class SubtitleService:
         try:
             self._ensure_translation_route(source_lang)
             return True
-        except Exception as e:
-            logger.warning(
-                "تم تجاوز لغة ترجمة غير قابلة للتعريب (%s): %s",
-                source_lang,
-                e,
-            )
+        except Exception:
+            from runtime_safety import runtime_events as events
+            events.record("video", "translate", "blocked", detail="translation_route_unavailable")
+            logger.warning("تم تجاوز مسار ترجمة غير متاح")
             return False
 
     # ------------------------- Video info -------------------------
@@ -939,6 +957,8 @@ class SubtitleService:
     def _check_selected_identity(info, url, expected_identity):
         candidate = candidate_from_info(info, url)
         if candidate is None or candidate.identity != expected_identity:
+            from runtime_safety import runtime_events as events
+            events.record("video", "metadata", "blocked", detail="metadata_identity_mismatch")
             raise VideoDurationError("تغيرت هوية الفيديو أو تعذر التحقق منها. أعد إرسال الرابط.")
 
     def get_video_info(self, url, expected_identity=None):
@@ -958,7 +978,7 @@ class SubtitleService:
                 options = self._browser_candidates(normalized)
                 if options:
                     return {"_subot_browser_options": options}
-            runtime_events.record("video", "metadata", "failed", detail="metadata_unavailable")
+            runtime_events.record("video", "metadata", "failed", detail="metadata_no_media")
             return None
         except VideoDurationError as exc:
             runtime_events.record("video", "duration", "blocked", detail=exc.reason)
