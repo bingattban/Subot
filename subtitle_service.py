@@ -2023,6 +2023,7 @@ class SubtitleService:
         # Keys remain decoder-specific, including model/revision/beam/hotwords.
         audio_path = None
         whisper_fallback = False
+        failure_stage = ("processing", "audio_cache_failed")
 
         try:
             cached = self._get_cached_outputs(key)
@@ -2051,12 +2052,15 @@ class SubtitleService:
                 self._emit_progress(progress_callback, "transcribe", 100,
                                     message="تم استرجاع التفريغ الصوتي السابق؛ لا حاجة لإعادة التحميل", engines=("تفريغ محفوظ",))
             else:
+                failure_stage = ("download", "audio_acquisition_failed")
                 self._emit_progress(progress_callback, "download", 0, message="جاري تحميل الصوت")
                 audio_path = metadata.get("_subot_local_media") or self._download_video_audio_only(url, progress_callback=progress_callback)
                 if not audio_path:
                     raise RuntimeError("فشل تحميل الصوت للتفريغ")
                 self._emit_progress(progress_callback, "download", 100, message="تم تحميل وتجهيز الصوت")
+                failure_stage = ("duration", "audio_duration_failed")
                 actual_duration = check_audio_duration(audio_path)
+                failure_stage = ("transcribe", "audio_decode_failed")
                 decode_started = time.monotonic()
                 gpu_done = False
                 cpu_cache_hit = False
@@ -2089,6 +2093,7 @@ class SubtitleService:
                         # Never store CPU output using a GPU key.
                         # Another request may have populated the CPU cache
                         # after the initial check. Reuse full outputs first.
+                        failure_stage = ("processing", "audio_cache_failed")
                         cpu_outputs = self._get_cached_outputs(key)
                         if cpu_outputs:
                             self._emit_progress(progress_callback, "cache", 100,
@@ -2104,6 +2109,7 @@ class SubtitleService:
                             gpu_done = True
                             self._emit_progress(progress_callback, "transcribe", 100, message="تم استرجاع تفريغ CPU السابق", engines=("تفريغ محفوظ",))
                 if not gpu_done:
+                    failure_stage = ("transcribe", "audio_decode_failed")
                     model = self._get_whisper_model(progress_callback=progress_callback)
                     self._emit_progress(progress_callback, "transcribe", 0, current=0, total=actual_duration,
                                         message="جاري تفريغ الصوت بالذكاء الاصطناعي")
@@ -2139,9 +2145,11 @@ class SubtitleService:
                     runtime_events.record("video", "transcribe", "ok", detail="audio_decode_pipeline",
                                           elapsed=time.monotonic()-decode_started, audio_seconds=actual_duration)
                 if not whisper_fallback:
+                    failure_stage = ("processing", "audio_cache_write_failed")
                     self._write_transcript(transcript_key, srt_content, language, measured)
 
             if language and language != "ar":
+                failure_stage = ("translate", "audio_translation_failed")
                 self._emit_progress(
                     progress_callback,
                     "prepare_translation",
@@ -2164,6 +2172,7 @@ class SubtitleService:
                     )
                 )
 
+            failure_stage = ("processing", "audio_output_failed")
             self._emit_progress(
                 progress_callback,
                 "output",
@@ -2173,6 +2182,7 @@ class SubtitleService:
 
             outputs = self._generate_output_formats(srt_content)
             if not whisper_fallback:
+                failure_stage = ("processing", "audio_cache_write_failed")
                 outputs = self._store_cached_outputs(key, outputs)
 
             self._emit_progress(
@@ -2186,7 +2196,8 @@ class SubtitleService:
 
         except Exception as e:
             # No URLs, subtitle text or signed credentials in failure logs.
-            runtime_events.record("video", "transcribe", "failed")
+            stage, detail = failure_stage
+            runtime_events.record("video", stage, "failed", detail=detail)
             logger.error("فشل توليد الترجمات الصوتية (%s)", type(e).__name__)
             raise
 
