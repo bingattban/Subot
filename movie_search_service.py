@@ -65,12 +65,47 @@ class MovieSearchService:
         def load():
             # Search every configured provider before attempting downloads.
             # Partial or failed results must not be represented as no matches.
-            result = self.registry.search(movie)
+            started = monotonic()
+            try:
+                result = self.registry.search(movie)
+            except ProviderConfigError:
+                runtime_events.record("movie", "search", "blocked",
+                                      detail="missing_credential", elapsed=monotonic()-started)
+                raise
+            except ProviderError as exc:
+                runtime_events.record("movie", "search", exc.reason,
+                                      detail=safe_failure_detail(exc), elapsed=monotonic()-started)
+                raise
+            except Exception:
+                runtime_events.record("movie", "search", "internal_error",
+                                      detail="internal", elapsed=monotonic()-started)
+                raise
+            count = len(result.candidates)
+            state = "partial" if result.incomplete else ("ok" if count else "no_valid_results")
+            detail = ("discovery_incomplete" if result.incomplete else
+                      "candidate_available" if count else "candidate_missing")
+            runtime_events.record("movie", "search", state, detail=detail,
+                                  count=count, elapsed=monotonic()-started)
             if not result.candidates:
                 if result.incomplete:
                     raise ProviderError("Incomplete subtitle search")
                 return None
-            return download_best(result)
+            started = monotonic()
+            try:
+                selected = download_best(result)
+            except ProviderError:
+                runtime_events.record("movie", "download", "failed",
+                                      detail="candidate_download_failed", elapsed=monotonic()-started)
+                raise
+            except Exception:
+                runtime_events.record("movie", "download", "internal_error",
+                                      detail="internal", elapsed=monotonic()-started)
+                raise
+            runtime_events.record("movie", "download", "partial" if selected.incomplete else "ok",
+                                  detail="candidate_download_partial" if selected.incomplete else "",
+                                  count=selected.failed, byte_count=len(selected.data),
+                                  elapsed=monotonic()-started)
+            return selected
         def policy(result):
             if result is None:
                 return EMPTY_TTL,1024
