@@ -49,6 +49,7 @@ class JobStatus:
     _logged_bucket: int = field(default=-1, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _stage_times: dict = field(default_factory=dict, init=False, repr=False)
+    _failed_from: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         self.created = self.clock()
@@ -77,6 +78,8 @@ class JobStatus:
         stage = stage if isinstance(stage, str) and stage in STAGES else 'validate'
         now = self.clock()
         if stage != self.stage:
+            if stage == "failed":
+                self._failed_from = self.stage if self.stage not in ("done", "failed") else None
             self._accumulate_stage(now)
             logger.info("Video job %s stage=%s ended elapsed=%.2fs next=%s",
                         self.trace, self.stage, max(0, now-self._stage_started), stage)
@@ -106,6 +109,11 @@ class JobStatus:
         for stage, elapsed in self._stage_times.items():
             runtime_events.record("video", "job_stage_timing", state,
                                   detail="job_stage_" + stage, elapsed=elapsed)
+        # Report the stage observed immediately before an incomplete job was
+        # marked failed. This is not a root cause or proof of an exception.
+        if outcome == "failed" and self._failed_from is not None:
+            runtime_events.record("video", "job_failure_stage", "failed",
+                                  detail="job_stage_" + self._failed_from)
         logger.info("Video job %s outcome=%s final_stage=%s elapsed=%.2fs stage_elapsed=%.2fs",
                     self.trace, outcome, self.stage, max(0,self.elapsed()),
                     max(0,self.clock()-self._stage_started))
