@@ -262,11 +262,24 @@ class ProviderRegistry:
                     detail = found.detail
                 found = found.candidates
             seen = set()
+            rejected = dict.fromkeys(("candidate_shape_invalid", "wrong_movie", "language",
+                                      "candidate_id_missing", "candidate_duplicate"), 0)
             for item in found:
-                if not isinstance(item, SubtitleCandidate) or not movie.matches(item.movie):
+                if not isinstance(item, SubtitleCandidate):
+                    rejected["candidate_shape_invalid"] += 1
+                    continue
+                if not movie.matches(item.movie):
+                    rejected["wrong_movie"] += 1
                     continue
                 lang = normalize_language(item.language)
-                if not lang or not item.subtitle_id or item.subtitle_id in seen:
+                if not lang:
+                    rejected["language"] += 1
+                    continue
+                if not item.subtitle_id:
+                    rejected["candidate_id_missing"] += 1
+                    continue
+                if item.subtitle_id in seen:
+                    rejected["candidate_duplicate"] += 1
                     continue
                 seen.add(item.subtitle_id)
                 downloads = item.downloads if type(item.downloads) is int else 0
@@ -274,6 +287,9 @@ class ProviderRegistry:
                 score = (lang.priority, not exact_year, bool(item.hearing_impaired),
                          -max(0, downloads), index)
                 ranked.append((score, RankedCandidate(provider, item, lang)))
+            for reason, count in rejected.items():
+                if count:
+                    runtime_events.record(provider.key, "search", "blocked", detail=reason, count=count)
         except ProviderError as exc:
             logging.getLogger(__name__).warning("Subtitle source %s search failed: %s (%.2fs)",
                 provider.key, type(exc).__name__, monotonic()-started)
