@@ -8,7 +8,7 @@
 
 | المرحلة | الهدف وفق الخطة | حالة التنفيذ | المنجز والدليل / المتبقي |
 |---|---|---|---|
-| 97A | تثبيت خط الأساس وحصر الانحدار | قيد الاختبار | تقرير خط الأساس في [PR #119](https://github.com/bingattban/Subot/pull/119)، [CI](https://github.com/bingattban/Subot/actions/runs/49013094606)؛ لم يدمج عند إنشاء السجل |
+| 97A | تثبيت خط الأساس وحصر الانحدار | مدمجة | [التقرير](phase97a-baseline.md)، [PR #119](https://github.com/bingattban/Subot/pull/119)، [CI](https://github.com/bingattban/Subot/actions/runs/49013094606): 4/4 ناجحة؛ فحص main معلق |
 | 97B | تصنيف الفشل والتشخيص | لم تبدأ | مشروطة بقبول 97A |
 | 98A | العقود المشتركة وسياسة اللغة وواجهة قدرات الترجمة | لم تبدأ | لا تفعيل قبل التأهيل |
 | 98B | حدود الأمان والموارد | لم تبدأ | بوابة إلزامية للمحولات الجديدة |
@@ -37,7 +37,7 @@
 - خط الأساس البرمجي 96A: [CI](https://github.com/bingattban/Subot/actions/runs/48898064959) ناجح في المسارات الأربعة؛ 694 اختبار Python في كل من 3.10 و3.11 و3.12، و12 اختبار Node/Chromium في Core.
 - [Trusted publishing](https://github.com/bingattban/Subot/actions/runs/48898065061) ناجح في وضع التحقق فقط.
 - بصمة المصدر المرجعية: `86ec224a07a1c8b4c8767c0e5385f028b915df5ecdb0e3b6c6afbafe5be05f32`.
-- 97A: [تقرير المرحلة على الفرع](https://github.com/bingattban/Subot/blob/phase97a-baseline-freeze/docs/phase97a-baseline.md). لا تغيير في منطق التشغيل. نتيجة قبول المرحلة غير مثبتة عند إنشاء السجل.
+- 97A (2026-12-12): [تقرير المرحلة](phase97a-baseline.md)، رأس PR `3f1a28efd525511a0ca9d99e2b80c7263dd16c9a`، دمج squash `1e235dafa425399a279ed5bd07f32a6ae38b2e2b`. [CI الطلب](https://github.com/bingattban/Subot/actions/runs/49013094606) ناجح في المسارات الأربعة، Core: 694 Python و12 Node/Chromium، صفر فشل أو تجاوز؛ بصمة المصدر مطابقة. لا تغيير في منطق التشغيل. [CI main](https://github.com/bingattban/Subot/actions/runs/49014749344) قيد التنفيذ عند هذا التحديث؛ قبول التشغيل الفعلي غير مثبت. 97B بعد اجتياز بوابة الدمج والتوثيق والتحقق.
 - القبول الميداني السابق لا يزال غير مكتمل: ZeroGPU والفهرسة وPodnapisi وتوافق التشغيل الفعلي واستمرارية التخزين بحاجة إلى دليل. لا بيانات خاصة أو سجلات خام في المستودع.
 
 ## قاعدة تحديث السجل بعد كل مرحلة
