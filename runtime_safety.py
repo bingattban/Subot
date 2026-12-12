@@ -254,7 +254,7 @@ def report_polling_error(update, error, logger):
 _EVENT_SOURCES = frozenset(("subdl","subsource","wyzie","opensubtitles","podnapisi","subtis",
                             "tmdb","omdb","video","telegram","subtitle","movie"))
 _EVENT_STAGES = frozenset(("search","download","metadata","duration","transcribe",
-                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation","job_stage_timing","job_failure_stage"))
+                           "translate","delivery","polling","processing","relay","relay_worker","job_timing","media_inspect","direct_search","cue_validation","job_stage_timing","job_failure_stage","output_validation"))
 _EVENT_STATES = frozenset(("ok","partial","no_valid_results","auth_error","rate_limited",
                            "provider_error","internal_error","failed","fallback","blocked","cancelled"))
 def metadata_failure_detail(error):
@@ -359,6 +359,10 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "candidate_download_failed", "candidate_download_partial", "delivery_failed",
     "delivery_cancelled", "attempt_limit_reached", "candidate_attempts_skipped",
     "candidate_attempts_exhausted",
+    "caption_validated", "caption_no_file", "caption_no_valid_output",
+    "caption_download_failed", "caption_conversion_timeout", "caption_conversion_failed",
+    "output_files_ready", "output_files_invalid", "delivery_outbox_failed",
+    "delivery_ack_failed", "delivery_finalize_failed",
     "audio_decode_pipeline", "audio_media_independent", "audio_media_combined",
     "audio_media_multiple_tracks", "audio_media_unknown",
     "audio_selector_disabled", "audio_selector_unchanged", "audio_selector_legacy", "audio_selector_smart",
