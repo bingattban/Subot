@@ -202,6 +202,7 @@ class WhisperCacheTests(TestCase):
             self.run_job()
         self.assertNotIn("private-secret",str(self.env["logger"].error.call_args))
         report=self.env["runtime_events"].report()
-        self.assertIn("| video | transcribe | failed",report)
+        self.assertIn("| video | download | failed | audio_acquisition_failed",report)
+        self.assertNotIn("| video | transcribe | failed",report)
         self.assertNotIn("private-secret",report)
         self.assertNotIn(URL,report)
