@@ -407,49 +407,94 @@ async def _send_outputs(
     resume_key=None,
 ):
     """إرسال ملفات SRT/VTT/TXT الناتجة مع التحقق من وجودها."""
+    from asyncio import CancelledError
+    from runtime_safety import runtime_events as events
+
     store = subtitle_service.resume_store
-    saved = await _run_service(store.save_outputs, resume_key, output_files, safe_filename, caption_prefix)
+    try:
+        saved = await _run_service(store.save_outputs, resume_key, output_files, safe_filename, caption_prefix)
+        if resume_key:
+            # Never bypass a durable outbox when persistence or verification fails.
+            if not saved:
+                raise RuntimeError("Could not persist delivery outbox")
+            snapshot = await _run_service(store.read_outputs, resume_key)
+            if snapshot is None:
+                raise RuntimeError("Could not verify delivery outbox")
+    except CancelledError:
+        events.record("video", "delivery", "cancelled", detail="delivery_cancelled")
+        raise
+    except Exception:
+        events.record("video", "delivery", "failed", detail="delivery_outbox_failed")
+        raise
     if resume_key:
-        # Once an outbox exists, do not bypass it on an I/O failure: doing
-        # so can resend already delivered files or lose delivery progress.
-        if not saved:
-            raise RuntimeError("Could not persist delivery outbox")
-        snapshot = await _run_service(store.read_outputs, resume_key)
-        if snapshot is None:
-            raise RuntimeError("Could not verify delivery outbox")
         await _send_saved_outputs(update, resume_key, snapshot)
         return
+
     # Validate every output before sending any file, even without a durable outbox.
-    for format_type in ("srt", "vtt", "txt"):
-        filepath = output_files.get(format_type)
-        if not filepath or not os.path.isfile(filepath) or os.path.getsize(filepath) == 0:
-            raise RuntimeError(f"Missing or empty output: {format_type}")
+    try:
+        for format_type in ("srt", "vtt", "txt"):
+            filepath = output_files.get(format_type)
+            if not filepath or not os.path.isfile(filepath) or os.path.getsize(filepath) == 0:
+                raise RuntimeError(f"Missing or empty output: {format_type}")
+    except Exception:
+        events.record("video", "output_validation", "failed", detail="output_files_invalid")
+        raise
+    events.record("video", "output_validation", "ok", detail="output_files_ready", count=3)
 
-    for format_type in ("srt", "vtt", "txt"):
-        with open(output_files[format_type], "rb") as file_obj:
-            await update.message.reply_document(
-                document=file_obj,
-                filename=f"{safe_filename}.{format_type}",
-                caption=f"{caption_prefix} ({format_type.upper()})",
-            )
-
-    await _run_service(store.finish, resume_key)
+    sent_count = 0
+    detail = "delivery_failed"
+    try:
+        for format_type in ("srt", "vtt", "txt"):
+            with open(output_files[format_type], "rb") as file_obj:
+                await update.message.reply_document(
+                    document=file_obj,
+                    filename=f"{safe_filename}.{format_type}",
+                    caption=f"{caption_prefix} ({format_type.upper()})",
+                )
+            sent_count += 1
+        detail = "delivery_finalize_failed"
+        await _run_service(store.finish, resume_key)
+    except CancelledError:
+        events.record("video", "delivery", "cancelled", detail="delivery_cancelled", count=sent_count)
+        raise
+    except Exception:
+        events.record("video", "delivery", "failed", detail=detail, count=sent_count)
+        raise
+    events.record("video", "delivery", "ok", count=sent_count)
 
 
 async def _send_saved_outputs(update, key, snapshot):
-    filename, caption, files, sent = snapshot
-    for index, kind in enumerate(("srt", "vtt", "txt")):
-        if sent & (1 << index):
-            continue
-        with io.BytesIO(files[kind]) as file_obj:
-            await update.message.reply_document(document=file_obj, filename=f"{filename}.{kind}",
-                                                caption=f"{caption} ({kind.upper()})")
-        if not await _run_service(subtitle_service.resume_store.mark_sent, key, kind):
-            # Telegram may have received this document, but the local
-            # acknowledgement failed. Stop rather than send more untracked files.
-            raise RuntimeError("Delivery acknowledgement unavailable")
-    if not await _run_service(subtitle_service.resume_store.finish_delivery, key):
-        raise RuntimeError("Could not finalize delivery outbox")
+    from asyncio import CancelledError
+    from runtime_safety import runtime_events as events
+
+    sent_count = 0
+    detail = "delivery_outbox_failed"
+    try:
+        filename, caption, files, sent = snapshot
+        for index, kind in enumerate(("srt", "vtt", "txt")):
+            detail = "delivery_outbox_failed"
+            if sent & (1 << index):
+                continue
+            with io.BytesIO(files[kind]) as file_obj:
+                detail = "delivery_failed"
+                await update.message.reply_document(document=file_obj, filename=f"{filename}.{kind}",
+                                                    caption=f"{caption} ({kind.upper()})")
+            sent_count += 1
+            detail = "delivery_ack_failed"
+            if not await _run_service(subtitle_service.resume_store.mark_sent, key, kind):
+                # Telegram may have received this document, but the local
+                # acknowledgement failed. Stop rather than send more untracked files.
+                raise RuntimeError("Delivery acknowledgement unavailable")
+        detail = "delivery_finalize_failed"
+        if not await _run_service(subtitle_service.resume_store.finish_delivery, key):
+            raise RuntimeError("Could not finalize delivery outbox")
+    except CancelledError:
+        events.record("video", "delivery", "cancelled", detail="delivery_cancelled", count=sent_count)
+        raise
+    except Exception:
+        events.record("video", "delivery", "failed", detail=detail, count=sent_count)
+        raise
+    events.record("video", "delivery", "ok", count=sent_count)
 
 
 def _resume_owner(update):
