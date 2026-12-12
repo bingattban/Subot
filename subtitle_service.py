@@ -1427,6 +1427,8 @@ class SubtitleService:
         source_lang: str = None,
         progress_callback: ProgressCallback = None,
     ) -> Dict[str, str]:
+        from runtime_safety import runtime_events as events
+        stage, detail = "processing", "translation_input_failed"
         try:
             with open(
                 subtitle_path,
@@ -1435,6 +1437,7 @@ class SubtitleService:
             ) as file_obj:
                 content = file_obj.read()
 
+            stage, detail = "translate", "translation_unknown_language"
             source = self._normalize_lang(
                 source_lang
             )
@@ -1445,6 +1448,7 @@ class SubtitleService:
                 )[:3000].strip()
 
                 if not sample:
+                    stage, detail = "cue_validation", "translation_input_invalid"
                     raise RuntimeError(
                         "ملف الترجمة لا يحتوي على نص"
                     )
@@ -1453,6 +1457,7 @@ class SubtitleService:
                     detect(sample)
                 )
 
+            stage, detail = "processing", "translation_cache_failed"
             content_hash = hashlib.sha256(
                 content.encode("utf-8")
             ).hexdigest()
@@ -1475,6 +1480,7 @@ class SubtitleService:
                 )
                 return cached
 
+            stage, detail = "translate", "translation_processing_failed"
             if source == "ar":
                 translated = self._normalize_srt(
                     content
@@ -1508,6 +1514,7 @@ class SubtitleService:
                     )
                 )
 
+            stage, detail = "processing", "translation_output_failed"
             self._emit_progress(
                 progress_callback,
                 "output",
@@ -1515,12 +1522,9 @@ class SubtitleService:
                 message="جاري إنشاء ملفات الترجمة",
             )
 
-            outputs = self._store_cached_outputs(
-                key,
-                self._generate_output_formats(
-                    translated
-                ),
-            )
+            outputs = self._generate_output_formats(translated)
+            stage, detail = "processing", "translation_cache_write_failed"
+            outputs = self._store_cached_outputs(key, outputs)
 
             self._emit_progress(
                 progress_callback,
@@ -1531,8 +1535,9 @@ class SubtitleService:
 
             return outputs
 
-        except Exception as e:
-            logger.error(f"فشلت الترجمة: {e}")
+        except Exception:
+            events.record("video", stage, "failed", detail=detail)
+            logger.error("فشلت الترجمة: reason=%s", detail)
             raise
 
     def _translate_subtitle_content(self, srt_content, source_lang, progress_callback=None):
@@ -1565,6 +1570,8 @@ class SubtitleService:
         total_blocks = sum(bool(lines) for _, lines in blocks)
 
         if total_blocks == 0:
+            from runtime_safety import runtime_events as events
+            events.record("video", "cue_validation", "failed", detail="translation_input_invalid")
             raise RuntimeError(
                 "تعذر قراءة مقاطع SRT من الملف"
             )
@@ -1627,6 +1634,8 @@ class SubtitleService:
                 # translations in one transaction instead of one per cue.
                 translations = self._translate_batch_fast([text for _, text, _ in batch], source)
                 if not valid_batch(translations, batch):
+                    from runtime_safety import runtime_events as events
+                    events.record("video", "translate", "failed", detail="translation_batch_invalid")
                     raise RuntimeError("Incomplete or invalid translation batch")
                 # A fallback must never be persisted as primary-model output.
                 if not self._opus_fallback:
@@ -1644,6 +1653,8 @@ class SubtitleService:
                                         message="جاري تعريب الترجمة", engines=_TRANSLATION_SOURCES.get() or ())
 
         if output_index == 1:
+            from runtime_safety import runtime_events as events
+            events.record("video", "cue_validation", "failed", detail="translation_output_empty")
             raise RuntimeError(
                 "ملف الترجمة لا يحتوي على نص قابل للترجمة"
             )
@@ -1678,6 +1689,8 @@ class SubtitleService:
 
         srt_content = self._normalize_srt(srt_content)
         if not any(lines for _, lines in self._parse_srt_blocks(srt_content)):
+            from runtime_safety import runtime_events as events
+            events.record("video", "output_validation", "failed", detail="translation_output_empty")
             raise ValueError("No valid subtitle text")
 
         srt_path = str(base) + ".srt"
@@ -1702,6 +1715,8 @@ class SubtitleService:
             encoding="utf-8",
         )
 
+        from runtime_safety import runtime_events as events
+        events.record("video", "output_validation", "ok", detail="translation_output_ready", count=3)
         return {
             "srt": srt_path,
             "vtt": vtt_path,
