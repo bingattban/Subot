@@ -1,0 +1,36 @@
+# Phase 97B — consolidated acceptance review, part 9
+
+Date: 2026-12-13. Review of the diagnostic phase against the immutable [master plan](MASTER-IMPROVEMENT-PLAN-97A-108B.txt). This is an acceptance candidate, not an accepted production release.
+
+## Verified baseline and CI performance
+PR #129 exact head `256c16ede454c39df77d44ea0fa9c7a5f70ba051` passed [CI 49029938945](https://github.com/bingattban/Subot/actions/runs/49029938945), four lanes. Each regression lane ran 765 Python cases; Core also passed 11 Worker cases and one actual Chromium case, with no reported failures or skips. Public fingerprint `1d390c6f7023c2c7da292434de9975492a8fa4bb1cf3b3b0568d57461a8d842c`. Exact squash-merged base `56e7d0597bc0b7464a665e6c948487cc09960500`. Previous main CI 49029615255 and trusted verification 49029615242 passed. New main CI 49117940370 and trusted verification 49117940338 must pass before merge.
+
+Per [continuous CI policy](CI-PERFORMANCE-POLICY.md), #129 wall time was 558 seconds (21:42:42–21:52:00 UTC, 2026-12-12). Job durations (start delays): Core 81 (464), Dependencies 172 (386), Compatibility-310 222 (239), Qualification-312 206 (34) seconds. #128 wall 201 seconds; longest active job 196 seconds. Longest active job increased 13.3%; recent comparable longest jobs #126–129 were 205, 217, 196, 222 seconds. Regression steps 8–14 seconds; full dependency installation 121–157 seconds. Critical completion delay was runner allocation, not test count. Keep parallel gates and current workflow; no new cache or runner change. The new qualification check runs within the existing downloader subprocess, without another network request, package installation or subprocess. Record actual timing after CI.
+
+## Changes in this increment
+- runtime_diagnostics.py: extend existing mandatory isolated downloader import probe with direct and wrapped actual yt-dlp UnsupportedError classification. The existing full dependency lanes exercise the declared downloader versions; Core retains lightweight mock-based regression. No live extraction or network. A missing or incompatible exception API now fails the full dependency probe rather than silently passing qualification.
+- runtime_safety.py and subtitle_service.py: add a fixed metadata fallback outcome and bounded count only when the existing empty-metadata branch returns alternative choices. This is not media availability, verified duration, successful processing or authorization to broaden the fallback. No new fallback path, candidate filter, retry, network call, flag or access-policy change.
+- tests/test_phase97b_route_identity.py: two new offline regression cases for the existing offered-alternative return and selected-request isolation. Keep original behavior and no raw URLs in new records.
+
+## Requirement-to-evidence matrix
+
+All referenced test modules existed at the verified merged base, except the two new cases and the extended dependency probe, whose exact-head CI remains pending. Evidence is synthetic/local unless stated otherwise.
+
+| 97B requirement | Evidence in existing code and regression suite | Review result |
+|---|---|---|
+| Discovery completeness vs absence vs conversion/delivery failure | movie_search_service, ProviderRegistry, subtitle_service; test_phase97b_movie_stage_diagnostics, test_phase97b_discovery_evidence | Existing-path evidence; local empty inventory never proves upstream absence |
+| Unsupported extractor; empty metadata and existing alternatives | metadata_failure_detail, get_video_info; test_phase89b_metadata_evidence, test_phase97b_discovery_evidence, test_phase97b_route_identity; actual installed type in downloader probe | New qualification pending |
+| Access/auth, DNS, TLS, timeout and duration policy | metadata_failure_detail, require_video_info; test_phase89b_metadata_evidence, test_phase45_duration_reasons, test_phase70_video_metadata | Existing fixed-code/guard tests |
+| Candidate absence, unqualified formats, download/parse and budgets | _qualified_caption_info, _download_subtitles, download_best; test_phase89_caption_qualification, test_phase97b_caption_delivery, test_phase97b_terminal_stage, test_parallel_provider_search | Existing tests; unchanged attempt limits |
+| Identity/release rejection | MovieIdentity.matches, selected identity guard, provider rejection and safe download codes; test_phase32_provider_compatibility, test_subtitle_providers, test_phase97b_rejection_output_evidence, test_phase97b_route_identity | Identity and existing rejection evidence; exact edition/timeline and separate release mismatch proof not established; plan 102B explicitly implements this gate |
+| Unknown language, unavailable route, existing first/second leg and rejected final output | test_phase97b_route_identity, test_arabic_translation_quality, test_explicit_argos_pivot, test_phase97b_rejection_output_evidence | Existing route diagnostics; not strict policy or actual model qualification |
+| Audio/cache/output operations, delivery and cancellation | test_phase97b_audio_long_delivery, test_phase97b_caption_delivery, test_phase97b_terminal_stage, test_phase97b_rejection_output_evidence | Existing failure injection; no proof of real Telegram receipt |
+| Owner-only reporting and retention | test_phase41_runtime_report, test_phase43_rolling_logs, test_phase97b_diagnostic_summary, test_provider_live_probe | Existing command guards, cooldown, bounded ring/expiry and redaction tests |
+| Concurrent isolation, partial and fallback | test_phase97b_movie_stage_diagnostics, test_phase97b_terminal_stage, test_phase97b_diagnostic_summary, test_parallel_provider_search | Existing isolated events and job-local evidence; aggregate rows are not unique job counts |
+| Legacy paths / flags off | test_movie_telegram (disabled by default/selection, original delivery), test_phase97b_audio_long_delivery (disabled long path), test_phase70_video_metadata (direct guard), test_phase36_final_integration | Existing regression cases; new strict-policy flags and end-to-end matrix belong to phases 98A/107A |
+
+## Acceptance boundaries
+- Reuse current public error signatures, bounded event capacity and retention, privacy rules, owner-only commands and existing source/refusal behavior. The added evidence is not a fix for upstream access, availability, ASR speed or output semantics.
+- Actual installed exception qualification is required in existing Dependencies, Compatibility-310 and Qualification-312 probes. Expected regression count 767 per regression lane and 12 Node/Chromium cases in Core. Run unchanged full CI; local run NOT RUN; candidate exit codes, fingerprint and counts PENDING.
+- The matrix records existing coverage, not proof of every possible failure. Detailed release/edition synchronization and new adapters are not yet implemented; do not declare those accepted under 97B. Explicit future gate 102B and full qualification 107A remain mandatory. The strict route policy is not yet enabled or implemented.
+- Final 97B acceptance review: PENDING exact-head CI and prior main checks, confirm remaining diagnostic scope before 98A. No deployment, no restart, no production flags changed. Revert this increment to roll back; no migration; rollback NOT RUN.
