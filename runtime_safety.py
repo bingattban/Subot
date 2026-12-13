@@ -383,6 +383,7 @@ _EVENT_DETAILS = frozenset(("http","redirect","tls","dns","timeout","invalid_jso
     "audio_cache_write_failed", "long_output_invalid", "long_outbox_failed",
     "metadata_identity_mismatch", "metadata_no_media", "metadata_unsupported_extractor",
     "caption_inventory_empty", "caption_candidates_exhausted", "caption_search_failed",
+    "metadata_alternative_offered",
     "candidate_shape_invalid", "candidate_id_missing", "candidate_duplicate",
     "translation_input_failed", "translation_input_invalid", "translation_cache_failed",
     "translation_processing_failed", "translation_output_failed", "translation_cache_write_failed",
