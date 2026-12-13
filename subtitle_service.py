@@ -1133,6 +1133,13 @@ class SubtitleService:
 
         return None
 
+    @staticmethod
+    def _rank_qualified_caption_tracks(manual, automatic):
+        """Explicit strict-policy adapter; not used by legacy routing."""
+        from language_policy import strict_track_order
+        from providers import normalize_language
+        return strict_track_order(manual, automatic, normalize_language)
+
     def _rank_foreign_subtitles(
         self,
         manual: Dict,

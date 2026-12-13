@@ -15,8 +15,9 @@ from time import monotonic
 from typing import Optional, Sequence
 import pycountry
 from runtime_safety import runtime_events
+from language_policy import LEGACY_PRIORITY, LEGACY_POLICY, STRICT_POLICY, legacy_rank, classify_language
 
-LANGUAGE_PRIORITY = ("ar", "en", "fr", "de", "es", "ru", "ja")
+LANGUAGE_PRIORITY = LEGACY_PRIORITY
 _ARABIC_NAMES = dict(zip(LANGUAGE_PRIORITY, (
     "العربية", "الإنجليزية", "الفرنسية", "الألمانية",
     "الإسبانية", "الروسية", "اليابانية",
@@ -68,7 +69,17 @@ class Language:
 
     @property
     def priority(self) -> int:
-        return LANGUAGE_PRIORITY.index(self.code) if self.code in LANGUAGE_PRIORITY else len(LANGUAGE_PRIORITY)
+        return legacy_rank(self.code)
+
+    def priority_for(self, policy=LEGACY_POLICY):
+        if policy == LEGACY_POLICY:
+            return self.priority
+        if policy != STRICT_POLICY:
+            raise ValueError("Unknown language policy")
+        evidence = classify_language(self.code, normalize_language)
+        if evidence is None:
+            raise ValueError("Unqualified language")
+        return evidence.rank
 
     @property
     def label(self) -> str:
@@ -121,6 +132,11 @@ def normalize_language(raw: str) -> Optional[Language]:
         return None
     code = getattr(item, "alpha_2", item.alpha_3)
     return Language(code, item.name, _ARABIC_NAMES.get(code, ""))
+
+
+def strict_language_evidence(raw):
+    """Preserve raw track language information for future qualified ranking."""
+    return classify_language(raw, normalize_language)
 
 
 @dataclass(frozen=True)
