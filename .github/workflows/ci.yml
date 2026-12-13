@@ -32,7 +32,18 @@ jobs:
       - name: Install lightweight search test dependency
         run: python -m pip install 'pycountry==24.6.1' 'python-telegram-bot==22.8' 'pysubs2==1.8.1' 'guessit==4.5.2' 'babelfish==0.6.1'
       - name: Ensure FFmpeg for real audio regression fixtures
-        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: |
+          # Hosted Ubuntu runners may have unrelated third-party APT sources.
+          # Use the runner's signed Ubuntu archive configuration only, also
+          # for the subsequent Playwright --with-deps installation.
+          test -r /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/99subot-ci-ubuntu-sources >/dev/null
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get -o APT::Update::Error-Mode=any update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Compile Python
         run: python -m compileall -q .
       - name: Record public source fingerprint
@@ -77,7 +88,18 @@ jobs:
       - name: Verify runtime target
         run: python -c "from runtime_safety import python_runtime; assert python_runtime()[1], 'Expected Python 3.11'"
       - name: Install media utilities
-        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: |
+          # Hosted Ubuntu runners may have unrelated third-party APT sources.
+          # Use the runner's signed Ubuntu archive configuration only, also
+          # for the subsequent Playwright --with-deps installation.
+          test -r /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/99subot-ci-ubuntu-sources >/dev/null
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get -o APT::Update::Error-Mode=any update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Install declared dependencies
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
       - name: Validate dependencies and local media tools
@@ -109,7 +131,18 @@ jobs:
       - name: Verify compatibility runtime
         run: python -c "import sys; assert sys.version_info[:2] == (3, 10)"
       - name: Ensure FFmpeg for regression fixtures
-        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: |
+          # Hosted Ubuntu runners may have unrelated third-party APT sources.
+          # Use the runner's signed Ubuntu archive configuration only, also
+          # for the subsequent Playwright --with-deps installation.
+          test -r /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/99subot-ci-ubuntu-sources >/dev/null
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get -o APT::Update::Error-Mode=any update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Install declared dependencies for Python 3.10
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
       - name: Qualify subtitle libraries in isolated Python 3.10 environment
@@ -152,7 +185,18 @@ jobs:
       - name: Verify compatibility runtime
         run: python -c "import sys; assert sys.version_info[:3] == (3, 12, 12)"
       - name: Ensure FFmpeg for regression fixtures
-        run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+        run: |
+          # Hosted Ubuntu runners may have unrelated third-party APT sources.
+          # Use the runner's signed Ubuntu archive configuration only, also
+          # for the subsequent Playwright --with-deps installation.
+          test -r /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/99subot-ci-ubuntu-sources >/dev/null
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get -o APT::Update::Error-Mode=any update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Install declared dependencies for Python 3.12
         run: python -m pip install -r requirements.txt 'gradio==6.26.0'
       - name: Qualify subtitle libraries in isolated Python 3.12 environment
