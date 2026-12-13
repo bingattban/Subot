@@ -91,6 +91,8 @@ class CaptionWorkflow:
                     or self.candidate.identity != self.identity
                     or self.candidate.policy != STRICT_POLICY
                     or self.candidate.source_status not in (SourceStatus.COMPLETE, SourceStatus.PARTIAL)
+                    or (self.candidate.source_status is SourceStatus.PARTIAL
+                        and self.discovery is Discovery.COMPLETE)
                     or self.candidate.release_status is EvidenceStatus.CONFLICT
                     or self.candidate.duration.status is EvidenceStatus.CONFLICT
                     or not self.attempts):
