@@ -1,0 +1,142 @@
+"""Offline workspace qualification using disposable local fixtures only."""
+import os
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from media_budget import BudgetFailure, BudgetLimits, BudgetReason, JobBudget
+from media_workspace import owned_workspace, WorkspaceFailure, WorkspaceReason
+from runtime_safety import FINGERPRINT_FILES
+from tools.publish_space import MANAGED
+
+
+class WorkspaceTests(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def budget(self, size=100):
+        return JobBudget(BudgetLimits(requests=0, input_bytes=0, decoded_bytes=0,
+                                      parser_units=0, attempts=0, temp_bytes=size,
+                                      concurrency=1, seconds=60))
+
+    def fails(self, reason, fn, *args):
+        with self.assertRaises(WorkspaceFailure) as caught:
+            fn(*args)
+        self.assertIs(caught.exception.reason, reason)
+        self.assertEqual(str(caught.exception), reason.value)
+
+    def test_private_regular_file_and_success_cleanup(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            path = work.write("caption.srt", b"abc")
+            self.assertEqual(path.read_bytes(), b"abc")
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertTrue(path.is_file())
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 3)
+        self.assertFalse(path.parent.exists())
+
+    def test_rejects_unsafe_names_without_charge(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            for name in ("../x.srt", "/x.srt", "a/b.srt", "a\\b.srt",
+                         "..", ".hidden", "a:b.srt", "a..srt",
+                         "a\n.srt", "a\x00.srt", "a"*65+".srt", None):
+                self.fails(WorkspaceReason.NAME, work.write, name, b"x")
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_rejects_mutable_data(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            self.fails(WorkspaceReason.INVALID, work.write, "a.srt", bytearray(b"x"))
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 0)
+
+    def test_duplicate_never_overwrites(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            path = work.write("a.srt", b"abc")
+            self.fails(WorkspaceReason.WRITE, work.write, "a.srt", b"xyz")
+            self.assertEqual(path.read_bytes(), b"abc")
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 6)
+
+    def test_symlink_and_hardlink_never_overwrite_external_file(self):
+        outside = self.root / "keep.txt"
+        outside.write_bytes(b"keep")
+        with owned_workspace(self.root, self.budget()) as work:
+            directory = work.write("a.srt", b"abc").parent
+            (directory / "link.srt").symlink_to(outside)
+            os.link(outside, directory / "hard.srt")
+            for name in ("link.srt", "hard.srt"):
+                self.fails(WorkspaceReason.WRITE, work.write, name, b"bad")
+            self.assertEqual(outside.read_bytes(), b"keep")
+        self.assertEqual(outside.read_bytes(), b"keep")
+        self.assertFalse(directory.exists())
+
+    def test_cumulative_limit_before_creation(self):
+        job = self.budget(5)
+        with owned_workspace(self.root, job) as work:
+            path = work.write("a.srt", b"abc")
+            with self.assertRaises(BudgetFailure) as caught:
+                work.write("b.srt", b"abc")
+            self.assertIs(caught.exception.reason, BudgetReason.LIMIT)
+            self.assertFalse((path.parent / "b.srt").exists())
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 3)
+
+    def test_cancelled_work_still_cleans_up(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            path = work.write("a.srt", b"abc")
+            job.cancel()
+            with self.assertRaises(BudgetFailure) as caught:
+                work.write("b.srt", b"abc")
+            self.assertIs(caught.exception.reason, BudgetReason.CANCELLED)
+        self.assertFalse(path.parent.exists())
+
+    def test_partial_write_failure_removes_partial_file(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            path = work.write("a.srt", b"abc")
+            original = os.write
+            def partial(fd, data):
+                if len(data) == 3:
+                    return original(fd, data[:1])
+                raise OSError("private-path-fixture")
+            with patch("media_workspace.os.write", side_effect=partial):
+                self.fails(WorkspaceReason.WRITE, work.write, "b.srt", b"xyz")
+            self.assertFalse((path.parent / "b.srt").exists())
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 6)
+
+    def test_exception_cleanup_and_closed_workspace(self):
+        with self.assertRaisesRegex(RuntimeError, "fixture"):
+            with owned_workspace(self.root, self.budget()) as work:
+                path = work.write("a.srt", b"abc")
+                raise RuntimeError("fixture")
+        self.assertFalse(path.parent.exists())
+        self.fails(WorkspaceReason.CLOSED, work.write, "b.srt", b"x")
+
+    def test_distinct_workspaces_and_cleanup_isolation(self):
+        with owned_workspace(self.root, self.budget()) as one:
+            a = one.write("a.srt", b"one")
+            with owned_workspace(self.root, self.budget()) as two:
+                b = two.write("a.srt", b"two")
+                self.assertNotEqual(a.parent, b.parent)
+            self.assertFalse(b.parent.exists())
+            self.assertEqual(a.read_bytes(), b"one")
+
+    def test_invalid_parent_and_unsupported_platform(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        for parent in (alias, Path("relative"), self.root / "missing"):
+            self.fails(WorkspaceReason.INVALID, lambda: owned_workspace(parent, self.budget()).__enter__())
+        with patch("media_workspace._supported", return_value=False):
+            self.fails(WorkspaceReason.INVALID,
+                       lambda: owned_workspace(self.root, self.budget()).__enter__())
+
+    def test_manifest(self):
+        self.assertIn("media_workspace.py", MANAGED)
+        self.assertIn("media_workspace.py", FINGERPRINT_FILES)
