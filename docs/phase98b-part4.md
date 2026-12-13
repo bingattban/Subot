@@ -1,0 +1,16 @@
+# Phase 98B — budgeted pinned HTTPS, part 4
+
+Date: 2026-12-13. Isolated qualification, no production activation.
+
+## Verified baseline and CI performance
+PR #138 exact head 53174165bbc677d44fae2bbe146913d9f6e87129 passed [CI 49132752653](https://github.com/bingattban/Subot/actions/runs/49132752653), all four lanes; checkout merge cd2cce919bc60547f214c078aa12136e4df5f0fb. Each Python regression lane ran 870 tests, all passed; 11 Worker plus one real Chromium case passed, no skips. Core fingerprint 0c3fb25a3620b092eb31aebcdd3ac61dd02fab60ad0dea7a863c8c67e42e0947. Prior main CI 49132493478 and trusted verification 49132493414 passed. Squash merge cbfccdb1e815a41479f1eaf8ed5c8f13384ca505; [main CI](https://github.com/bingattban/Subot/actions/runs/49133511231) and [trusted verification](https://github.com/bingattban/Subot/actions/runs/49133511143) pending, both mandatory before part 4 merge.
+
+Job log spans (first to last timestamp): Core 59 s, 3.10 200 s, Dependencies 204 s, 3.12 206 s. Longest active lane 206 vs 210 s (-1.9%). Earliest job start to latest finish 277 s vs 211 s; other lanes started approximately 58–71 s after Core. Heavy pip installs 141–157 s, regression 8.825–11.638 s. Staggered starts explain the increased observed span; exact queue time and recent comparable median not established. No causal speedup claimed; no coverage reduced.
+
+## Implementation
+- Require one explicit JobBudget for the inactive pinned HTTPS transport. Acquire one slot for the complete fetch, count each logical attempt and each admitted redirect hop before DNS/connection, cap every application-level read before I/O using atomic reserve_up_to, and reserve framed identity body bytes before assembling output. No refunds for short reads, failed work or EOF. Conservative reservations can exhaust capacity before actual byte volume does; report incomplete, not no-result. Existing per-fetch caps and TLS, pinned peer, source refusal, redirect and framing checks remain.
+- Use the lesser of per-fetch monotonic time and job-wide remaining time for socket and resolver operations. Recheck cancellation/deadline between operations; release sockets and slot on failures. No automatic retries, alternate access or production caller changes.
+- Budget covers application-level read allowances, not encrypted TLS wire traffic, DNS traffic, actual memory, hard OS resource limits or parser work; resolver must independently honor deadline. Decoded bytes cover declared identity body output only, not decompression. No default production budgets or increases. Future parser, archive, temp paths, subprocess and controlled egress enforcement remain required.
+
+## Tests and acceptance
+12 new mocked/offline tests (10 transport, 2 ledger) for required budget, attempt and redirect caps, bounded read, output cap, cumulative fetches, source refusal, cancellation, deadline, concurrency and reservation validation. Existing tests retain their assertions and use explicit synthetic budgets. Expected 882 Python tests per regression lane plus existing 12 Node/Chromium cases; actual counts and fingerprint PENDING. Local execution NOT RUN. No dependency, workflow or manifest changes. Rollback by revert, no migration; NOT RUN. No production deployment. 98B acceptance remains pending until all remaining boundaries and actual qualification pass.
