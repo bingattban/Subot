@@ -155,7 +155,7 @@ def polling_ready(application):
 FINGERPRINT_FILES = (
     ".dockerignore", ".gitattributes", "Dockerfile", "README.md",
     "app.py", "asr_metrics.py", "browser_client.py", "cloudflare_core.py",
-    "config.py", "corpus_setup.py", "handlers.py", "job_status.py",
+    "config.py", "corpus_setup.py", "handlers.py", "job_status.py", "language_policy.py",
     "long_audio.py", "long_video.py", "long_video_acquisition.py", "long_video_decode.py",
     "long_video_delivery.py", "movie_metadata.py", "movie_search_cache.py", "movie_search_service.py",
     "movie_telegram.py", "nllb_engine.py", "nllb_setup.py", "opensubtitles_memory.py",
