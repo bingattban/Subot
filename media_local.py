@@ -86,14 +86,17 @@ def qualify_local_pcm(workspace, name, *, budget):
                 _check_pcm(fd, size, budget)
                 executable = _trusted_ffmpeg()
                 timeout = min(MAX_LOCAL_SECONDS, budget.remaining_seconds())
+                # All argv elements are literal; only the trusted deployment
+                # executable is selected separately, never from job data.
                 result = subprocess.run(
-                    [executable, "-nostdin", "-v", "error", "-xerror",
+                    ["ffmpeg", "-nostdin", "-v", "error", "-xerror",
                      "-protocol_whitelist", "pipe", "-f", "wav",
                      "-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
                      "-c:a", "pcm_s16le", "-f", "null", "-"],
                     stdin=fd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     env={"PATH": os.defpath, "LC_ALL": "C"},
-                    shell=False, close_fds=True, check=False, timeout=timeout)
+                    executable=executable, shell=False, close_fds=True,
+                    check=False, timeout=timeout)
             except subprocess.TimeoutExpired:
                 raise LocalMediaFailure(LocalMediaReason.TIMEOUT) from None
             except OSError:
