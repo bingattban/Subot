@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ("personal_glossary.json", "translation_glossary.json")
 NEW_SEARCH_FILES = (
     "providers.py", "movie_metadata.py", "subtitle_providers.py", "subtitle_download.py",
-    "movie_search_cache.py", "movie_search_service.py", "movie_telegram.py", "language_policy.py", "media_contracts.py",
+    "movie_search_cache.py", "movie_search_service.py", "movie_telegram.py", "language_policy.py", "media_contracts.py", "translation_capability.py",
 )
 LEGACY_MANAGED = (
     ".dockerignore", ".gitattributes", "Dockerfile", "README.md", "app.py",
