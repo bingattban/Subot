@@ -20,6 +20,7 @@ class LocalMediaReason(str, Enum):
     SIZE = "local_media_size"
     TIMEOUT = "local_media_timeout"
     DECODE = "local_media_decode"
+    INPUT_IO = "local_media_input_io"
 
 
 class LocalMediaFailure(RuntimeError):
@@ -39,7 +40,10 @@ def _check_pcm(fd, size, budget):
     header = bytearray()
     while len(header) < _HEADER.size:
         budget.remaining_seconds()
-        chunk = os.read(fd, _HEADER.size - len(header))
+        try:
+            chunk = os.read(fd, _HEADER.size - len(header))
+        except OSError:
+            raise LocalMediaFailure(LocalMediaReason.INPUT_IO) from None
         _require(bool(chunk))
         header.extend(chunk)
     budget.remaining_seconds()
@@ -50,7 +54,10 @@ def _check_pcm(fd, size, budget):
              == (16, 1, 1, 16000, 32000, 2, 16)
              and riff_size == size - 8 and data_size == size - _HEADER.size
              and data_size % 2 == 0)
-    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        raise LocalMediaFailure(LocalMediaReason.INPUT_IO) from None
 
 
 def _trusted_ffmpeg():
@@ -73,8 +80,14 @@ def qualify_local_pcm(workspace, name, *, budget):
     Input is an already-open read-only descriptor, not a path or URL.
     No user arguments, inherited credentials, output files or captured logs.
     The executable, process PATH and runtime are trusted configuration.
-    This is not a process sandbox,
-    hard CPU/memory quota, arbitrary media parser or production activation.
+    This is not a process sandbox, hard CPU/memory quota, arbitrary media
+    parser or production activation. Do not call on untrusted media until
+    process isolation is qualified.
+
+    Raises LocalMediaFailure for format, input I/O, executable and decode
+    failures; media_workspace.WorkspaceFailure for ownership or cleanup;
+    media_budget.BudgetFailure for limits, deadline or cancellation. Catch
+    all three at the orchestration boundary; do not collapse their reasons.
     """
     _require(type(workspace) is OwnedWorkspace and type(budget) is JobBudget,
              LocalMediaReason.INVALID)
