@@ -1,7 +1,9 @@
 """Inactive job-owned workspace for bounded local artifacts.
 
 Only a trusted, stable parent directory and trusted in-process callers are
-supported. No extraction, subprocess access, OS quota or production callers.
+supported. Scoped read-only descriptor borrowing is available to the narrow
+local PCM qualifier; no general subprocess support, extraction, OS quota or
+production callers.
 """
 from contextlib import contextmanager
 from enum import Enum
