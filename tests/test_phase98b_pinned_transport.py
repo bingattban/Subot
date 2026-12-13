@@ -112,6 +112,34 @@ class TransportTests(TestCase):
                 self.refused(Reason.SOURCE_REFUSED)
                 self.resolve.assert_called_once()
 
+    def test_malformed_refusal_envelope_is_still_terminal(self):
+        self.wire(b"HTTP/1.1 403 Forbidden\r\ninvalid-header", chunk=2)
+        self.refused(Reason.SOURCE_REFUSED)
+        self.resolve.assert_called_once()
+        self.tls.close.assert_called_once()
+
+    def test_same_origin_redirect_success_and_fresh_peer(self):
+        # A new TLS socket is opened for each hop; simulate each response
+        # independently rather than assuming the first connection is reused.
+        raw2 = Mock()
+        raw2.getpeername.return_value = ("1.1.1.1", 443)
+        tls2 = Mock()
+        tls2.getpeername.return_value = ("1.1.1.1", 443)
+        tls2.recv.return_value = reply()
+        self.socket.side_effect = [self.raw, raw2]
+        self.context.wrap_socket.side_effect = [self.tls, tls2]
+        self.resolve.side_effect = [("8.8.8.8",), ("1.1.1.1",)]
+        self.wire(reply(302, b"Location: /next\r\n", b""))
+        result = self.fetch()
+        self.assertEqual(result.body, b"abc")
+        self.assertEqual(result.target.url, "https://media.example.com/next")
+        raw2.connect.assert_called_once_with(("1.1.1.1", 443))
+        self.assertIn(b"GET /next HTTP/1.1", tls2.sendall.call_args.args[0])
+        self.assertNotIn(b"private-fixture", tls2.sendall.call_args.args[0])
+        self.assertEqual(self.resolve.call_count, 2)
+        tls2.close.assert_called_once()
+        raw2.close.assert_called_once()
+
     def test_cross_origin_redirect_refused_without_second_request(self):
         self.wire(reply(302, b"Location: https://cdn.example.com/x\r\n", b""))
         self.refused(TransportReason.CROSS_ORIGIN)
