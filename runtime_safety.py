@@ -154,7 +154,7 @@ def polling_ready(application):
 # Mirror the full reviewed publishing manifest. CI checks equality with MANAGED.
 FINGERPRINT_FILES = (
     ".dockerignore", ".gitattributes", "Dockerfile", "README.md",
-    "app.py", "asr_metrics.py", "browser_client.py", "cloudflare_core.py",
+    "app.py", "asr_metrics.py", "browser_client.py", "caption_workflow.py", "cloudflare_core.py",
     "config.py", "corpus_setup.py", "handlers.py", "job_status.py", "language_policy.py",
     "long_audio.py", "long_video.py", "long_video_acquisition.py", "long_video_decode.py",
     "long_video_delivery.py", "media_contracts.py", "movie_metadata.py", "movie_search_cache.py", "movie_search_service.py",
