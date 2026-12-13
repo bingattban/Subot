@@ -111,6 +111,15 @@ class WorkflowTests(TestCase):
         self.assertIs(partial.finish_inventory().stage, Stage.INCOMPLETE)
         self.assertIs(partial.select(self.candidate()).reject_candidate().finish_inventory().stage, Stage.INCOMPLETE)
 
+    def test_partial_source_cannot_claim_complete_discovery(self):
+        candidate = self.candidate(source_status=SourceStatus.PARTIAL)
+        with self.assertRaises(ValueError):
+            self.initial.discovered(Discovery.COMPLETE).select(candidate)
+        state = self.final(candidate, Discovery.INCOMPLETE)
+        result = state.final_validated(self.artifact(candidate)).delivered()
+        self.assertIs(result.discovery, Discovery.INCOMPLETE)
+        self.assertIs(result.stage, Stage.SUCCESS)
+
     def test_budget_and_cancellation_are_terminal(self):
         state = self.initial.discovered(Discovery.COMPLETE).select(self.candidate())
         capped = state.budget_exhausted()
