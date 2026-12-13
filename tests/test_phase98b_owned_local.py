@@ -43,7 +43,17 @@ class LocalMediaTests(TestCase):
         job = self.budget()
         with owned_workspace(self.root, job) as work:
             path = work.write("fixture.wav", pcm())
-            qualify_local_pcm(work, "fixture.wav", budget=job)
+            real_run = subprocess.run
+            completed = []
+            def observed_run(*args, **kwargs):
+                result = real_run(*args, **kwargs)
+                completed.append(result)
+                return result
+            with patch("media_local.subprocess.run", side_effect=observed_run) as proc:
+                qualify_local_pcm(work, "fixture.wav", budget=job)
+                proc.assert_called_once()
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(completed[0].returncode, 0)
             self.assertEqual(job.snapshot()["used"]["parser_units"], len(pcm()))
             self.assertEqual(job.snapshot()["used"]["attempts"], 1)
             self.assertEqual(job.snapshot()["active"], 0)
@@ -220,6 +230,22 @@ class LocalMediaTests(TestCase):
                             qualify_local_pcm(work, "fixture.wav", budget=job)
                         self.assertIs(error.exception.reason, LocalMediaReason.DECODE)
                         proc.assert_not_called()
+
+    def test_header_io_failures_have_safe_reason(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            work.write("fixture.wav", pcm())
+            for operation in ("read", "lseek"):
+                with self.subTest(operation=operation):
+                    with patch("media_local.os." + operation,
+                               side_effect=OSError("private-fixture")):
+                        with patch("media_local.subprocess.run") as proc:
+                            with self.assertRaises(LocalMediaFailure) as error:
+                                qualify_local_pcm(work, "fixture.wav", budget=job)
+                            self.assertIs(error.exception.reason, LocalMediaReason.INPUT_IO)
+                            self.assertEqual(str(error.exception), "local_media_input_io")
+                            proc.assert_not_called()
+                    self.assertEqual(job.snapshot()["active"], 0)
 
     def test_manifest(self):
         self.assertIn("media_local.py", FINGERPRINT_FILES)
