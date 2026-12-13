@@ -157,7 +157,7 @@ FINGERPRINT_FILES = (
     "app.py", "asr_metrics.py", "browser_client.py", "caption_workflow.py", "cloudflare_core.py",
     "config.py", "corpus_setup.py", "handlers.py", "job_status.py", "language_policy.py",
     "long_audio.py", "long_video.py", "long_video_acquisition.py", "long_video_decode.py",
-    "long_video_delivery.py", "media_contracts.py", "movie_metadata.py", "movie_search_cache.py", "movie_search_service.py",
+    "long_video_delivery.py", "media_contracts.py", "media_security.py", "movie_metadata.py", "movie_search_cache.py", "movie_search_service.py",
     "movie_telegram.py", "nllb_engine.py", "nllb_setup.py", "opensubtitles_memory.py",
     "opus_engine.py", "opus_setup.py", "packages.txt", "persistent_memory.py",
     "personal_glossary.py", "providers.py", "requirements-opus.txt", "requirements.txt",
