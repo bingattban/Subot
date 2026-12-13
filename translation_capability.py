@@ -77,7 +77,7 @@ class CapabilityResult:
     def __post_init__(self):
         if not isinstance(self.status, CapabilityStatus):
             raise ValueError("Invalid capability status")
-        if self.engine not in ("", "opus"):
+        if self.engine not in ("", "opus", "argos"):
             raise ValueError("Invalid engine label")
         if not isinstance(self.revision, str) or (self.revision and not re.fullmatch(r"[0-9a-f]{64}", self.revision)):
             raise ValueError("Invalid model revision")
@@ -165,5 +165,97 @@ class OpusCapability:
             if not valid_batch(result):
                 return CapabilityResult(CapabilityStatus.INVALID_OUTPUT)
             return CapabilityResult(CapabilityStatus.OK, ready.engine, ready.revision, result)
+        except Exception:
+            return CapabilityResult(CapabilityStatus.ENGINE_FAILED)
+
+
+def _argos_package_type():
+    # Lazy import: no model loading or dependency import at module load.
+    from argostranslate.translate import PackageTranslation
+    return PackageTranslation
+
+
+class ArgosCapability:
+    """Qualification-only adapter for one direct, installed Argos package.
+
+    The trusted qualification caller supplies the actual PackageTranslation,
+    approved exact endpoint evidence, a verified package revision reader,
+    an output validator and the shared engine lock. The revision reader must
+    bind the installed artifacts and configuration to independent approval.
+    No package discovery/installation, automatic graph lookup or remote
+    engine calls. Composite, cached and remote wrappers are not accepted.
+    Local package/SBD readiness, licensing and isolated inference still
+    require separate evidence before activation.
+    """
+    def __init__(self, translator, *, approved_leg, approved_revision,
+                 revision_for_package, validate, lock):
+        self._translator = translator
+        self._leg = approved_leg
+        self._revision = approved_revision
+        self._revision_for_package = revision_for_package
+        self._validate = validate
+        self._lock = lock
+
+    def _prepare_locked(self, source, target):
+        try:
+            requested = LegRequest(source, target)
+        except ValueError:
+            return CapabilityResult(CapabilityStatus.INVALID_INPUT)
+        if not ((source.group not in ("ar", "en") and target == ENGLISH)
+                or (source.group == "en" and target == ARABIC)):
+            return CapabilityResult(CapabilityStatus.UNAVAILABLE)
+        if (requested != self._leg or not callable(self._validate)
+                or not callable(self._revision_for_package)
+                or not isinstance(self._revision, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", self._revision)):
+            return CapabilityResult(CapabilityStatus.UNQUALIFIED)
+        try:
+            translator = self._translator
+            # Exact local class, not graph endpoints alone (which can hide a
+            # composite or remote implementation).
+            if type(translator) is not _argos_package_type():
+                return CapabilityResult(CapabilityStatus.UNAVAILABLE)
+            package = translator.pkg
+            if (translator.from_lang.code != source.code
+                    or translator.to_lang.code != target.code
+                    or package.from_code != source.code
+                    or package.to_code != target.code):
+                return CapabilityResult(CapabilityStatus.UNQUALIFIED)
+            if self._revision_for_package(package) != self._revision:
+                return CapabilityResult(CapabilityStatus.UNQUALIFIED)
+            return CapabilityResult(CapabilityStatus.READY, "argos", self._revision)
+        except ImportError:
+            return CapabilityResult(CapabilityStatus.UNAVAILABLE)
+        except Exception:
+            return CapabilityResult(CapabilityStatus.ENGINE_FAILED)
+
+    def prepare(self, source, target):
+        try:
+            with self._lock:
+                return self._prepare_locked(source, target)
+        except Exception:
+            return CapabilityResult(CapabilityStatus.ENGINE_FAILED)
+
+    def translate_bounded_batch(self, source, target, cues):
+        if not valid_batch(cues):
+            return CapabilityResult(CapabilityStatus.INVALID_INPUT)
+        try:
+            with self._lock:
+                ready = self._prepare_locked(source, target)
+                if ready.status is not CapabilityStatus.READY:
+                    return ready
+                output = []
+                for cue in cues:
+                    text = self._translator.translate(cue.text)
+                    if (not isinstance(text, str) or not text.strip()
+                            or len(text) > MAX_BATCH_CHARS
+                            or self._validate(source, target, cue.text, text) is not True):
+                        return CapabilityResult(CapabilityStatus.INVALID_OUTPUT)
+                    output.append(Cue(cue.cue_id, cue.start_ms, cue.end_ms, text))
+                result = tuple(output)
+                if (not valid_batch(result)
+                        or self._prepare_locked(source, target) != ready):
+                    return CapabilityResult(CapabilityStatus.INVALID_OUTPUT)
+                return CapabilityResult(CapabilityStatus.OK, ready.engine, ready.revision, result)
         except Exception:
             return CapabilityResult(CapabilityStatus.ENGINE_FAILED)
