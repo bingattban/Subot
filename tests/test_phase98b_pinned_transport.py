@@ -79,7 +79,7 @@ class TransportTests(TestCase):
 
     def test_budget_request_cap_blocks_redirect_before_dns(self):
         job = self.budget(requests=1)
-        self.wire(reply(302, b"Location: /next\\r\\n", b""))
+        self.wire(reply(302, b"Location: /next\r\n", b""))
         self.budget_refused(job, BudgetReason.LIMIT, Resource.REQUESTS)
         self.resolve.assert_called_once()
         self.tls.sendall.assert_called_once()
