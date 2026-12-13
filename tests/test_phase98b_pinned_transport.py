@@ -5,6 +5,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from media_security import NetworkPolicy, SecurityFailure, Reason
+from media_budget import BudgetFailure, BudgetLimits, BudgetReason, JobBudget, Resource
 from media_transport import (fetch_public_metadata, TransportFailure, TransportReason,
                              MAX_HEADER_BYTES, MAX_BODY_BYTES)
 from runtime_safety import FINGERPRINT_FILES
@@ -45,8 +46,109 @@ class TransportTests(TestCase):
             return value
         self.tls.recv.side_effect = receive
 
+    def budget(self, **changes):
+        values = dict(requests=100, input_bytes=2**30, decoded_bytes=2**30,
+                      parser_units=100000, attempts=100, temp_bytes=0,
+                      concurrency=1, seconds=60)
+        values.update(changes)
+        return JobBudget(BudgetLimits(**values))
+
     def fetch(self, **kw):
+        if "budget" not in kw:
+            kw["budget"] = self.budget()
         return fetch_public_metadata(self.scope, self.target, resolve=self.resolve, **kw)
+
+    def budget_refused(self, budget, reason, resource=None):
+        with self.assertRaises(BudgetFailure) as caught:
+            self.fetch(budget=budget)
+        self.assertIs(caught.exception.reason, reason)
+        self.assertIs(caught.exception.resource, resource)
+
+    def test_budget_required_before_network(self):
+        with self.assertRaises(TypeError):
+            fetch_public_metadata(self.scope, self.target, resolve=self.resolve)
+        self.refused(TransportReason.INVALID_INPUT, budget=None)
+        self.socket.assert_not_called()
+
+    def test_budget_attempt_cap_precedes_network(self):
+        job = self.budget(attempts=0)
+        self.budget_refused(job, BudgetReason.LIMIT, Resource.ATTEMPTS)
+        self.resolve.assert_not_called()
+        self.socket.assert_not_called()
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_budget_request_cap_blocks_redirect_before_dns(self):
+        job = self.budget(requests=1)
+        self.wire(reply(302, b"Location: /next\\r\\n", b""))
+        self.budget_refused(job, BudgetReason.LIMIT, Resource.REQUESTS)
+        self.resolve.assert_called_once()
+        self.tls.sendall.assert_called_once()
+        self.raw.close.assert_called_once()
+        self.assertEqual(job.snapshot()["used"]["attempts"], 1)
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_budget_limits_input_before_read(self):
+        job = self.budget(input_bytes=7)
+        self.budget_refused(job, BudgetReason.LIMIT, Resource.INPUT_BYTES)
+        self.tls.recv.assert_called_once_with(7)
+        self.assertEqual(job.snapshot()["used"]["input_bytes"], 7)
+        self.tls.close.assert_called_once()
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_budget_decoded_size_before_body_read(self):
+        job = self.budget(decoded_bytes=2)
+        self.wire(reply(), chunk=1)
+        self.budget_refused(job, BudgetReason.LIMIT, Resource.DECODED_BYTES)
+        self.assertEqual(job.snapshot()["used"]["decoded_bytes"], 0)
+        self.tls.close.assert_called_once()
+
+    def test_budget_shared_across_distinct_fetches(self):
+        job = self.budget(requests=2, attempts=2, decoded_bytes=6)
+        self.assertEqual(self.fetch(budget=job).body, b"abc")
+        self.wire(reply())
+        self.assertEqual(self.fetch(budget=job).body, b"abc")
+        self.budget_refused(job, BudgetReason.LIMIT, Resource.ATTEMPTS)
+        self.assertEqual(self.resolve.call_count, 2)
+        state = job.snapshot()
+        self.assertEqual(state["used"]["decoded_bytes"], 6)
+        self.assertEqual(state["used"]["requests"], 2)
+        self.assertEqual(state["active"], 0)
+
+    def test_budget_refusal_remains_terminal(self):
+        job = self.budget()
+        self.wire(reply(403, b"", b""))
+        self.refused(Reason.SOURCE_REFUSED, budget=job)
+        self.assertEqual(job.snapshot()["used"]["requests"], 1)
+        self.assertEqual(job.snapshot()["active"], 0)
+        self.resolve.assert_called_once()
+
+    def test_budget_cancel_during_read_releases_sockets(self):
+        job = self.budget()
+        def receive(_):
+            job.cancel()
+            return reply()
+        self.tls.recv.side_effect = receive
+        self.budget_refused(job, BudgetReason.CANCELLED)
+        self.raw.close.assert_called_once()
+        self.tls.close.assert_called_once()
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_budget_deadline_caps_resolver_and_socket_timeout(self):
+        job = self.budget(seconds=2)
+        self.assertEqual(self.fetch(budget=job).body, b"abc")
+        self.assertGreater(self.resolve.call_args.args[2], 0)
+        self.assertLessEqual(self.resolve.call_args.args[2], 2)
+        self.assertTrue(all(0 < c.args[0] <= 2 for c in self.raw.settimeout.call_args_list))
+        self.assertTrue(all(0 < c.args[0] <= 2 for c in self.tls.settimeout.call_args_list))
+
+    def test_budget_concurrency_denies_new_connection(self):
+        job = self.budget()
+        with job.slot():
+            self.budget_refused(job, BudgetReason.CONCURRENCY)
+            self.resolve.assert_not_called()
+            self.socket.assert_not_called()
+        self.assertEqual(job.snapshot()["active"], 0)
+
 
     def refused(self, reason, **kw):
         with self.assertRaises((TransportFailure, SecurityFailure)) as caught:
