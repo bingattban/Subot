@@ -146,6 +146,22 @@ class JobBudgetTests(unittest.TestCase):
         self.assertFalse(second.snapshot()["cancelled"])
         second.charge({Resource.REQUESTS: 1})
 
+    def test_reserve_up_to_limits_and_no_refund(self):
+        job = JobBudget(limits(input_bytes=10))
+        self.assertEqual(job.reserve_up_to(Resource.INPUT_BYTES, 7), 7)
+        self.assertEqual(job.reserve_up_to(Resource.INPUT_BYTES, 7), 3)
+        self.assert_reason(BudgetReason.LIMIT, job.reserve_up_to, Resource.INPUT_BYTES, 1)
+        self.assertEqual(job.snapshot()["used"]["input_bytes"], 10)
+
+    def test_reserve_up_to_invalid_and_cancelled(self):
+        job = JobBudget(limits())
+        for resource, amount in (("input_bytes", 1), (Resource.INPUT_BYTES, 0),
+                                 (Resource.INPUT_BYTES, True)):
+            self.assert_reason(BudgetReason.INVALID, job.reserve_up_to, resource, amount)
+        self.assertEqual(job.snapshot()["used"]["input_bytes"], 0)
+        job.cancel()
+        self.assert_reason(BudgetReason.CANCELLED, job.reserve_up_to, Resource.INPUT_BYTES, 1)
+
     def test_fixed_diagnostics(self):
         job = JobBudget(limits(requests=0))
         error = self.assert_reason(BudgetReason.LIMIT, job.charge, {Resource.REQUESTS: 1})
