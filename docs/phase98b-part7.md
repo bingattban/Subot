@@ -1,0 +1,17 @@
+# Phase 98B — owned local PCM qualification, part 7
+
+Date: 2026-12-13. Isolated implementation; no production activation.
+
+## Verified baseline and CI performance
+PR #141 exact head 26335b01eacc299efda0f64e1f7b75d728b0af43 passed [CI 49138264012](https://github.com/bingattban/Subot/actions/runs/49138264012) in all four mandatory lanes. Checkout merge d6357a89c78349877484cc7094ff81740892de5d. Each regression lane ran 908 Python tests with OK; Core additionally passed 11 Worker and one real Chromium case, no failures/skips. Core fingerprint ac0d15c7148030509f428f8a439e8529c1a4a407398df8053171088c8cbc11f7. Previous main CI 49138054911 and trusted verification 49138054909 passed. Squash merge 0ef980e492ce4ecae1cc6928a6768867d853bdb9; [main CI 49139773046](https://github.com/bingattban/Subot/actions/runs/49139773046) and [trusted verification 49139773199](https://github.com/bingattban/Subot/actions/runs/49139773199) queued at inspection; mandatory before part 7 merge.
+
+Measured job log spans: Core 59 s, Dependencies 196 s, 3.12 176 s, 3.10 199 s. Longest active lane 199 vs 227 s (-12.3%); observed earliest-start to latest-end span 235 vs 228 s (+3.1%), staggered starts up to 69 s. Median of last five comparable longest lanes (#137–141: 210, 206, 188, 227, 199) is 206 s. Heavy pip installs 127–164 s, Python regression 7.203–10.186 s. Exact queue before earliest job not measured; no causal improvement established. No mandatory coverage removed.
+
+## Implementation and scope
+- Existing runtime uses argument arrays and timeouts; some local adapters already constrain protocol/demuxer, but others accept paths and are not qualified by this new boundary. No changes to those callers.
+- OwnedWorkspace tracks device, inode, size, modification/change times of each exclusively created file. Descriptor-relative read-only borrowing rejects unowned, changed, replaced, symlink and multiply-linked entries, requires the same job budget and keeps the workspace lock until release. Trusted stable directory and no hostile same-UID writers remain assumptions, not a sandbox.
+- media_local.py restricts input to canonical mono 16 kHz 16-bit PCM WAV with exact RIFF/data lengths, maximum 2 MiB. Reserves parser input-size proxy and attempt, uses shared concurrency slot and deadline. Fixed FFmpeg argv, explicit WAV demuxer, pipe-only protocol, read-only descriptor on stdin, null muxer, stdout/stderr discarded, no shell, no inherited environment credentials. Trusted executable and OS runtime required. Ten-second ceiling is a qualification limit only. Timeout is direct-child subprocess.run cleanup; cancellation is cooperative before/after execution, not immediate interruption. No hard OS CPU/memory quota, descendant containment or general media parsing claimed. No output files or network inputs. No production call sites or dependency changes.
+- Reviewed source manifest and fingerprint updated; existing limits and storage untouched.
+
+## Tests and gate
+10 new tests, including mandatory real FFmpeg decode of generated PCM and mocked fixed arguments, path/ownership/identity rejection, invalid WAV, size/budget rejection, failure/timeout/cancellation and manifest. Expected 918 Python per regression lane plus existing 12 Node/Chromium. Actual new CI results PENDING; local execution NOT RUN. Rollback by revert, no migration; NOT RUN. Remaining 98B: parser qualification, actual TLS/resolver/controlled egress, refusal propagation, cancellation/cleanup limitations and acceptance review. No 99A or production activation until acceptance.
