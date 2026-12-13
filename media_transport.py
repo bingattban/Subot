@@ -163,7 +163,8 @@ def _exchange(policy, target, resolve, deadline, limit):
     if target.scheme != "https":
         _fail(TransportReason.INVALID_INPUT)
     request = _request_bytes(target)
-    pin = policy.pin(target, lambda host, port: resolve(host, port, deadline.remaining()))
+    remaining = deadline.remaining()
+    pin = policy.pin(target, lambda host, port: resolve(host, port, remaining))
     deadline.remaining()
     address = pin.addresses[0]
     ip = ipaddress.ip_address(address)
