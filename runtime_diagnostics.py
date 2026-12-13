@@ -68,7 +68,15 @@ def local_probes(root):
 # regression suite and a failing native extension from contaminating results.
 IMPORT_GROUPS = {
     'Telegram imports': 'from telegram.ext import Application, CommandHandler, MessageHandler',
-    'Downloader imports': 'from yt_dlp import YoutubeDL',
+    # Qualify the real exception type in the already mandatory isolated
+    # downloader probe. No extraction, model load, or network request.
+    'Downloader imports': ('from yt_dlp import YoutubeDL; '
+                           'from yt_dlp.utils import UnsupportedError; '
+                           'from runtime_safety import metadata_failure_detail; '
+                           'error = UnsupportedError("https://example.invalid/fixture"); '
+                           'assert metadata_failure_detail(error) == "metadata_unsupported_extractor"; '
+                           'wrapped = RuntimeError("fixture"); wrapped.__cause__ = error; '
+                           'assert metadata_failure_detail(wrapped) == "metadata_unsupported_extractor"'),
     'ASR imports': 'from faster_whisper import WhisperModel; import ctranslate2',
     'Argos imports': 'import argostranslate.package, argostranslate.translate',
     'Neural translation imports': 'import transformers, sentencepiece, safetensors; from transformers import AutoTokenizer, AutoModelForSeq2SeqLM',

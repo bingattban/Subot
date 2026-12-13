@@ -112,3 +112,26 @@ class MetadataEvidenceTests(TestCase):
         self.h.service._browser_candidates.assert_called_once()
         self.assertIn("| metadata | failed | metadata_no_media", self.events.report())
         self.assertNotIn(metadata.URL, self.events.report())
+
+    def test_explicit_empty_metadata_offers_existing_alternative(self):
+        self.h.service._extract_video_metadata.side_effect = self.env["NoVideoMetadata"]()
+        options = (candidate_from_info(metadata.INFO, metadata.URL),)
+        self.h.service._browser_candidates.return_value = options
+        self.assertEqual(self.h.service.get_video_info(metadata.URL),
+                         {"_subot_browser_options": options})
+        self.h.service._browser_candidates.assert_called_once_with(metadata.URL)
+        self.h.service._probe_finite_direct_media.assert_not_called()
+        report = self.events.report()
+        self.assertIn("| metadata | fallback | metadata_alternative_offered | count=1", report)
+        self.assertNotIn("| metadata | ok", report)
+        self.assertNotIn(metadata.URL, report)
+
+    def test_selected_empty_metadata_never_offers_alternative(self):
+        self.h.service._extract_video_metadata.side_effect = self.env["NoVideoMetadata"]()
+        item = candidate_from_info(metadata.INFO, metadata.URL)
+        self.assertIsNone(self.h.service.get_video_info(metadata.URL, expected_identity=item.identity))
+        self.h.service._browser_candidates.assert_not_called()
+        self.h.service._probe_finite_direct_media.assert_not_called()
+        report = self.events.report()
+        self.assertIn("| metadata | failed | metadata_no_media", report)
+        self.assertNotIn("metadata_alternative_offered", report)
