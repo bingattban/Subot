@@ -78,7 +78,10 @@ IMPORT_GROUPS = {
                            'wrapped = RuntimeError("fixture"); wrapped.__cause__ = error; '
                            'assert metadata_failure_detail(wrapped) == "metadata_unsupported_extractor"'),
     'ASR imports': 'from faster_whisper import WhisperModel; import ctranslate2',
-    'Argos imports': 'import argostranslate.package, argostranslate.translate',
+    'Argos imports': ('import argostranslate.package, argostranslate.translate; '
+                      'from argostranslate.translate import PackageTranslation, ITranslation; '
+                      'assert issubclass(PackageTranslation, ITranslation); '
+                      'assert callable(PackageTranslation.translate)'),
     'Neural translation imports': 'import transformers, sentencepiece, safetensors; from transformers import AutoTokenizer, AutoModelForSeq2SeqLM',
     'Flask imports': 'from flask import Flask',
     'Gradio imports': 'import gradio; from gradio import Blocks',
