@@ -15,6 +15,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from media_security import NetworkPolicy, SecurityFailure, Reason
+from media_budget import JobBudget, Resource
 
 MAX_HEADER_BYTES = 16384
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -55,11 +56,12 @@ class Response:
 
 
 class _Deadline:
-    def __init__(self, timeout, cancelled):
+    def __init__(self, timeout, cancelled, budget):
         if type(timeout) not in (int, float) or not 0 < timeout <= MAX_TIMEOUT or not callable(cancelled):
             _fail(TransportReason.INVALID_INPUT)
         self.end = monotonic() + timeout
         self.cancelled = cancelled
+        self.budget = budget
 
     def remaining(self):
         if self.cancelled():
@@ -67,15 +69,19 @@ class _Deadline:
         left = self.end - monotonic()
         if left <= 0:
             _fail(TransportReason.DEADLINE)
-        return left
+        return min(left, self.budget.remaining_seconds())
 
     def arm(self, sock):
         sock.settimeout(self.remaining())
 
     def recv(self, sock, size):
         self.arm(sock)
-        data = sock.recv(size)
+        allowed = self.budget.reserve_up_to(Resource.INPUT_BYTES, size)
+        self.arm(sock)
+        data = sock.recv(allowed)
         self.remaining()
+        if len(data) > allowed:
+            _fail(TransportReason.PROTOCOL)
         return data
 
 
@@ -136,6 +142,9 @@ def _read_body(sock, deadline, headers, initial, limit):
         _fail(TransportReason.SIZE)
     if len(initial) > size:
         _fail(TransportReason.PROTOCOL)
+    # Reserve the entire identity-encoded output before assembling it.
+    if size:
+        deadline.budget.charge({Resource.DECODED_BYTES: size})
     body = bytearray(initial)
     while len(body) < size:
         chunk = deadline.recv(sock, min(_CHUNK, size - len(body)))
@@ -163,6 +172,8 @@ def _exchange(policy, target, resolve, deadline, limit):
     if target.scheme != "https":
         _fail(TransportReason.INVALID_INPUT)
     request = _request_bytes(target)
+    # Each admitted hop consumes a request before DNS or connection work.
+    deadline.budget.charge({Resource.REQUESTS: 1})
     remaining = deadline.remaining()
     pin = policy.pin(target, lambda host, port: resolve(host, port, remaining))
     deadline.remaining()
@@ -216,24 +227,31 @@ def _exchange(policy, target, resolve, deadline, limit):
                     pass
 
 
-def fetch_public_metadata(policy, target, *, resolve, limit=MAX_BODY_BYTES,
+def fetch_public_metadata(policy, target, *, resolve, budget, limit=MAX_BODY_BYTES,
                           timeout=MAX_TIMEOUT, cancelled=lambda: False):
     """Bound a single anonymous metadata fetch plus same-origin redirects.
 
     resolve(host, port, remaining_seconds) must enforce its own deadline.
     Cancellation is cooperative between bounded blocking operations. This
-    is not a complete egress sandbox or job-wide resource/attempt budget.
+    requires a shared job budget for application-level reads, requests,
+    attempts, identity body output, concurrency and elapsed time. This is
+    not an OS/TLS-wire byte limit, parser budget or complete egress sandbox.
     """
     if (not isinstance(policy, NetworkPolicy) or not callable(resolve)
+            or type(budget) is not JobBudget
             or type(limit) is not int or not 0 < limit <= MAX_BODY_BYTES):
         _fail(TransportReason.INVALID_INPUT)
-    deadline = _Deadline(timeout, cancelled)
+    deadline = _Deadline(timeout, cancelled, budget)
     policy._checked(target)
     origin = target.origin
-    while True:
+    with budget.slot():
         deadline.remaining()
-        target, body = _exchange(policy, target, resolve, deadline, limit)
-        if body is not None:
-            return Response(target, body)
-        if target.origin != origin:
-            _fail(TransportReason.CROSS_ORIGIN)
+        budget.charge({Resource.ATTEMPTS: 1})
+        while True:
+            deadline.remaining()
+            target, body = _exchange(policy, target, resolve, deadline, limit)
+            if body is not None:
+                deadline.remaining()
+                return Response(target, body)
+            if target.origin != origin:
+                _fail(TransportReason.CROSS_ORIGIN)
