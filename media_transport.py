@@ -103,6 +103,13 @@ def _headers(raw):
 def _read_head(sock, deadline):
     data = bytearray()
     while True:
+        # Preserve a valid refusal status even if the remaining header
+        # envelope is malformed, oversized or never completes.
+        first = data.find(b"\r\n")
+        if first != -1:
+            status = _STATUS_LINE.fullmatch(bytes(data[:first]))
+            if status is not None and int(status.group(1)) in _REFUSED:
+                raise SecurityFailure(Reason.SOURCE_REFUSED)
         end = data.find(b"\r\n\r\n")
         if end != -1:
             if end + 4 > MAX_HEADER_BYTES:
