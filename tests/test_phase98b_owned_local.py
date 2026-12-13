@@ -2,6 +2,7 @@
 from io import BytesIO
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -53,9 +54,12 @@ class LocalMediaTests(TestCase):
         with owned_workspace(self.root, job) as work:
             work.write("fixture.wav", pcm())
             def run(args, **kw):
-                self.assertEqual(args[args.index("-protocol_whitelist")+1], "pipe")
-                self.assertEqual(args[args.index("-i")+1], "pipe:0")
-                self.assertEqual(args[-3:], ["-f", "null", "-"])
+                self.assertEqual(args, [
+                    str(Path(shutil.which("ffmpeg")).resolve(strict=True)),
+                    "-nostdin", "-v", "error", "-xerror",
+                    "-protocol_whitelist", "pipe", "-f", "wav",
+                    "-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
+                    "-c:a", "pcm_s16le", "-f", "null", "-"])
                 self.assertEqual(kw["env"], {"PATH": os.defpath, "LC_ALL": "C"})
                 self.assertFalse(kw["shell"])
                 self.assertTrue(kw["close_fds"])
@@ -165,6 +169,56 @@ class LocalMediaTests(TestCase):
                     qualify_local_pcm(work, "fixture.wav", budget=job)
                 self.assertIs(error.exception.reason, BudgetReason.CANCELLED)
             self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_short_header_reads_succeed(self):
+        job = self.budget()
+        original = os.read
+        with owned_workspace(self.root, job) as work:
+            work.write("fixture.wav", pcm())
+            with patch("media_local.os.read", side_effect=lambda fd, n: original(fd, min(n, 7))) as read:
+                with patch("media_local.subprocess.run", return_value=Mock(returncode=0)) as proc:
+                    qualify_local_pcm(work, "fixture.wav", budget=job)
+                    proc.assert_called_once()
+                    self.assertGreater(read.call_count, 1)
+
+    def test_short_header_eof_fails_without_launch(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            work.write("fixture.wav", pcm())
+            with patch("media_local.os.read", side_effect=[b"RIFF", b""]):
+                with patch("media_local.subprocess.run") as proc:
+                    with self.assertRaises(LocalMediaFailure) as error:
+                        qualify_local_pcm(work, "fixture.wav", budget=job)
+                    self.assertIs(error.exception.reason, LocalMediaReason.FORMAT)
+                    proc.assert_not_called()
+            self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_custom_trusted_executable_resolved_before_sanitizing_env(self):
+        job = self.budget()
+        custom = self.root / "custom-bin"
+        custom.mkdir()
+        executable = custom / "ffmpeg"
+        executable.write_bytes(b"fixture only; never executed")
+        executable.chmod(0o700)
+        with owned_workspace(self.root, job) as work:
+            work.write("fixture.wav", pcm())
+            with patch.dict(os.environ, {"PATH": str(custom)}):
+                with patch("media_local.subprocess.run", return_value=Mock(returncode=0)) as proc:
+                    qualify_local_pcm(work, "fixture.wav", budget=job)
+                    self.assertEqual(proc.call_args.args[0][0], str(executable.resolve()))
+                    self.assertEqual(proc.call_args.kwargs["env"], {"PATH": os.defpath, "LC_ALL": "C"})
+
+    def test_invalid_executable_never_launches(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            work.write("fixture.wav", pcm())
+            for candidate in (None, "relative/ffmpeg", str(self.root / "missing"), str(self.root)):
+                with patch("media_local.shutil.which", return_value=candidate):
+                    with patch("media_local.subprocess.run") as proc:
+                        with self.assertRaises(LocalMediaFailure) as error:
+                            qualify_local_pcm(work, "fixture.wav", budget=job)
+                        self.assertIs(error.exception.reason, LocalMediaReason.DECODE)
+                        proc.assert_not_called()
 
     def test_manifest(self):
         self.assertIn("media_local.py", FINGERPRINT_FILES)
