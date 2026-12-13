@@ -1,6 +1,8 @@
 """Inactive local PCM WAV decode qualification; not a general media runner."""
 from enum import Enum
 import os
+from pathlib import Path
+import shutil
 import struct
 import subprocess
 
@@ -31,11 +33,16 @@ def _require(condition, reason=LocalMediaReason.FORMAT):
         raise LocalMediaFailure(reason)
 
 
-def _check_pcm(fd, size):
+def _check_pcm(fd, size, budget):
     """Only canonical 16 kHz mono signed 16-bit PCM WAV, no extra chunks."""
     _require(_HEADER.size < size <= MAX_LOCAL_WAV, LocalMediaReason.SIZE)
-    header = os.read(fd, _HEADER.size)
-    _require(len(header) == _HEADER.size)
+    header = bytearray()
+    while len(header) < _HEADER.size:
+        budget.remaining_seconds()
+        chunk = os.read(fd, _HEADER.size - len(header))
+        _require(bool(chunk))
+        header.extend(chunk)
+    budget.remaining_seconds()
     (riff, riff_size, wave, fmt, fmt_size, codec, channels, rate,
      byte_rate, align, bits, data, data_size) = _HEADER.unpack(header)
     _require((riff, wave, fmt, data) == (b"RIFF", b"WAVE", b"fmt ", b"data")
@@ -46,12 +53,27 @@ def _check_pcm(fd, size):
     os.lseek(fd, 0, os.SEEK_SET)
 
 
+def _trusted_ffmpeg():
+    """Resolve the executable from trusted process configuration, not job data."""
+    candidate = shutil.which("ffmpeg")
+    _require(candidate is not None and os.path.isabs(candidate),
+             LocalMediaReason.DECODE)
+    try:
+        executable = Path(candidate).resolve(strict=True)
+        _require(executable.is_file() and os.access(executable, os.X_OK),
+                 LocalMediaReason.DECODE)
+    except (OSError, RuntimeError, ValueError):
+        raise LocalMediaFailure(LocalMediaReason.DECODE) from None
+    return str(executable)
+
+
 def qualify_local_pcm(workspace, name, *, budget):
     """Check one owned canonical WAV via fixed FFmpeg decode-to-null.
 
     Input is an already-open read-only descriptor, not a path or URL.
     No user arguments, inherited credentials, output files or captured logs.
-    The executable and runtime are trusted. This is not a process sandbox,
+    The executable, process PATH and runtime are trusted configuration.
+    This is not a process sandbox,
     hard CPU/memory quota, arbitrary media parser or production activation.
     """
     _require(type(workspace) is OwnedWorkspace and type(budget) is JobBudget,
@@ -61,10 +83,11 @@ def qualify_local_pcm(workspace, name, *, budget):
             _require(_HEADER.size < size <= MAX_LOCAL_WAV, LocalMediaReason.SIZE)
             budget.charge({Resource.ATTEMPTS: 1, Resource.PARSER_UNITS: size})
             try:
-                _check_pcm(fd, size)
+                _check_pcm(fd, size, budget)
+                executable = _trusted_ffmpeg()
                 timeout = min(MAX_LOCAL_SECONDS, budget.remaining_seconds())
                 result = subprocess.run(
-                    ["ffmpeg", "-nostdin", "-v", "error", "-xerror",
+                    [executable, "-nostdin", "-v", "error", "-xerror",
                      "-protocol_whitelist", "pipe", "-f", "wav",
                      "-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
                      "-c:a", "pcm_s16le", "-f", "null", "-"],
