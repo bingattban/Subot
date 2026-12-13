@@ -190,7 +190,8 @@ class NetworkPolicy:
             _fail(Reason.INVALID_URL)
         try:
             parsed = urlsplit(reference)
-            if parsed.scheme and (parsed.scheme not in ("http", "https") or not parsed.netloc):
+            if ((reference.startswith("//") and not parsed.netloc)
+                    or (parsed.scheme and (parsed.scheme not in ("http", "https") or not parsed.netloc))):
                 _fail(Reason.INVALID_URL)
             child = self.admit(urljoin(parent.url, reference))
         except SecurityFailure:
@@ -249,6 +250,8 @@ class NetworkPolicy:
             _fail(Reason.PEER_MISMATCH)
         self._checked(pinned.target)
         address = public_address(peer)
-        if address not in pinned.addresses:
+        if (type(pinned.addresses) is not tuple or not 1 <= len(pinned.addresses) <= MAX_DNS_ANSWERS
+                or any(public_address(a) != a for a in pinned.addresses)
+                or address not in pinned.addresses):
             _fail(Reason.PEER_MISMATCH)
         return address
