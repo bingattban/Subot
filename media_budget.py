@@ -128,6 +128,24 @@ class JobBudget:
             for resource, value in entries:
                 self._used[resource] += value
 
+    def reserve_up_to(self, resource, maximum):
+        """Atomically charge a positive bounded allowance before a read.
+
+        No refund for short reads, EOF or failed I/O. The returned allowance
+        is the maximum the caller may request from the bounded operation.
+        """
+        if type(resource) is not Resource:
+            raise BudgetFailure(BudgetReason.INVALID)
+        _count(maximum)
+        with self._lock:
+            self._check_locked()
+            available = getattr(self._limits, resource.value) - self._used[resource]
+            if available == 0:
+                raise BudgetFailure(BudgetReason.LIMIT, resource)
+            amount = min(maximum, available)
+            self._used[resource] += amount
+            return amount
+
     @contextmanager
     def slot(self):
         """Acquire one concurrent work slot or reject; no unbounded queue."""
