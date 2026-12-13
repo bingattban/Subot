@@ -202,3 +202,59 @@ class ValidatedArtifact:
         return {**self.candidate.diagnostic_fields(), "output_group": self.language.group,
                 "cue_count": self.cue_count, "legs": len(self.route),
                 "artifact_completeness": self.completeness.value}
+
+
+@dataclass(frozen=True)
+class RankingEvidence:
+    """Caller-admitted candidate plus qualified tie-break evidence.
+
+    Not an access, identity, edition or timing verifier. Unknown provenance
+    is conservative, below known automatic; never infer human authorship.
+    """
+    candidate: CaptionCandidate
+    source_order: int
+    timing_status: EvidenceStatus
+    hearing_impaired: bool
+    downloads: int
+
+    def __post_init__(self):
+        if not isinstance(self.candidate, CaptionCandidate):
+            raise ValueError("Invalid candidate")
+        if self.candidate.policy != STRICT_POLICY:
+            raise ValueError("Strict ranking requires strict policy")
+        _enum(self.timing_status, EvidenceStatus)
+        if (type(self.source_order) is not int or not 0 <= self.source_order <= 10000
+                or type(self.downloads) is not int or not 0 <= self.downloads <= 10**10
+                or type(self.hearing_impaired) is not bool):
+            raise ValueError("Invalid ranking evidence")
+        if (self.candidate.source_status not in (SourceStatus.COMPLETE, SourceStatus.PARTIAL)
+                or self.candidate.release_status is EvidenceStatus.CONFLICT
+                or self.timing_status is EvidenceStatus.CONFLICT
+                or self.candidate.duration.status is EvidenceStatus.CONFLICT):
+            raise ValueError("Conflicting or unavailable candidate")
+
+
+def rank_admitted_candidates(rows):
+    """Deterministic rank of already admitted candidates; no live selection.
+
+    Language outranks all tie-breaks. Completeness is preserved separately.
+    No deduplication or attempt scheduling: distinct releases/tracks must
+    survive to the later inventory and bounded provider-fairness stage.
+    """
+    if type(rows) is not tuple or any(not isinstance(row, RankingEvidence) for row in rows):
+        raise ValueError("Invalid ranking inventory")
+    if rows and any(row.candidate.identity != rows[0].candidate.identity for row in rows):
+        raise ValueError("Mixed request identity")
+    kind_order = {CandidateKind.HUMAN: 0, CandidateKind.AUTOMATIC: 1, CandidateKind.UNKNOWN: 2}
+    def key(row):
+        c = row.candidate
+        return (c.language.rank, kind_order[c.kind],
+                c.release_status is not EvidenceStatus.VERIFIED,
+                row.timing_status is not EvidenceStatus.VERIFIED,
+                row.hearing_impaired, -row.downloads, row.source_order,
+                c.language.code, c.source_id, c.track_id, c.release_reference,
+                c.language.raw_tag, c.language.script, c.language.region,
+                c.format.value, c.source_status.value, c.release_status.value,
+                row.timing_status.value, c.duration.status.value,
+                c.duration.seconds or 0)
+    return tuple(sorted(rows, key=key))
