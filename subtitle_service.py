@@ -981,6 +981,8 @@ class SubtitleService:
             if expected_identity is None:
                 options = self._browser_candidates(normalized)
                 if options:
+                    runtime_events.record("video", "metadata", "fallback",
+                                          detail="metadata_alternative_offered", count=len(options))
                     return {"_subot_browser_options": options}
             runtime_events.record("video", "metadata", "failed", detail="metadata_no_media")
             return None
