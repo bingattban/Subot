@@ -55,11 +55,11 @@ class LocalMediaTests(TestCase):
             work.write("fixture.wav", pcm())
             def run(args, **kw):
                 self.assertEqual(args, [
-                    str(Path(shutil.which("ffmpeg")).resolve(strict=True)),
-                    "-nostdin", "-v", "error", "-xerror",
+                    "ffmpeg", "-nostdin", "-v", "error", "-xerror",
                     "-protocol_whitelist", "pipe", "-f", "wav",
                     "-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
                     "-c:a", "pcm_s16le", "-f", "null", "-"])
+                self.assertEqual(kw["executable"], str(Path(shutil.which("ffmpeg")).resolve(strict=True)))
                 self.assertEqual(kw["env"], {"PATH": os.defpath, "LC_ALL": "C"})
                 self.assertFalse(kw["shell"])
                 self.assertTrue(kw["close_fds"])
@@ -205,7 +205,8 @@ class LocalMediaTests(TestCase):
             with patch.dict(os.environ, {"PATH": str(custom)}):
                 with patch("media_local.subprocess.run", return_value=Mock(returncode=0)) as proc:
                     qualify_local_pcm(work, "fixture.wav", budget=job)
-                    self.assertEqual(proc.call_args.args[0][0], str(executable.resolve()))
+                    self.assertEqual(proc.call_args.args[0][0], "ffmpeg")
+                    self.assertEqual(proc.call_args.kwargs["executable"], str(executable.resolve()))
                     self.assertEqual(proc.call_args.kwargs["env"], {"PATH": os.defpath, "LC_ALL": "C"})
 
     def test_invalid_executable_never_launches(self):
