@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from media_budget import BudgetFailure, BudgetLimits, BudgetReason, JobBudget
+from media_budget import (BudgetFailure, BudgetLimits, BudgetReason, JobBudget,
+                          MAX_JOB_WORKSPACE_CREATIONS)
 from media_workspace import (owned_workspace, WorkspaceFailure, WorkspaceReason,
                              MAX_WORKSPACE_WRITE_ATTEMPTS)
 from runtime_safety import FINGERPRINT_FILES
@@ -179,6 +180,72 @@ class WorkspaceTests(TestCase):
                     second.write("extra.srt", b"d")
                 self.assertIs(caught.exception.reason, BudgetReason.LIMIT)
             self.assertEqual(job.snapshot()["used"]["temp_bytes"], 3)
+
+    def test_job_directory_cap_survives_cleanup(self):
+        job = self.budget()
+        for _ in range(MAX_JOB_WORKSPACE_CREATIONS):
+            with owned_workspace(self.root, job):
+                self.assertEqual(len(list(self.root.iterdir())), 1)
+            self.assertEqual(list(self.root.iterdir()), [])
+        with patch("media_workspace.tempfile.mkdtemp") as create:
+            with self.assertRaises(BudgetFailure) as caught:
+                with owned_workspace(self.root, job):
+                    self.fail("workspace creation exceeded job limit")
+            self.assertIs(caught.exception.reason, BudgetReason.WORKSPACE_LIMIT)
+            create.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_directory_creation_is_not_refunded(self):
+        job = self.budget()
+        with patch("media_budget.MAX_JOB_WORKSPACE_CREATIONS", 1):
+            with patch("media_workspace.tempfile.mkdtemp", side_effect=OSError("private fixture")):
+                with self.assertRaises(WorkspaceFailure) as caught:
+                    with owned_workspace(self.root, job):
+                        self.fail("unexpected workspace")
+                self.assertIs(caught.exception.reason, WorkspaceReason.INVALID)
+            with self.assertRaises(BudgetFailure) as caught:
+                with owned_workspace(self.root, job):
+                    self.fail("failed creation was refunded")
+            self.assertIs(caught.exception.reason, BudgetReason.WORKSPACE_LIMIT)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_directory_allowance_shared_across_concurrent_callers(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        job = self.budget()
+        def reserve(_):
+            try:
+                job.reserve_workspace_creation()
+                return True
+            except BudgetFailure as exc:
+                self.assertIs(exc.reason, BudgetReason.WORKSPACE_LIMIT)
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(reserve, range(MAX_JOB_WORKSPACE_CREATIONS * 2)))
+        self.assertEqual(sum(results), MAX_JOB_WORKSPACE_CREATIONS)
+
+    def test_new_job_has_independent_directory_allowance(self):
+        with patch("media_budget.MAX_JOB_WORKSPACE_CREATIONS", 1):
+            first = self.budget()
+            with owned_workspace(self.root, first):
+                pass
+            with self.assertRaises(BudgetFailure):
+                with owned_workspace(self.root, first):
+                    self.fail("unexpected workspace")
+            with owned_workspace(self.root, self.budget()):
+                self.assertEqual(len(list(self.root.iterdir())), 1)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_cancelled_job_rejects_before_directory_creation(self):
+        job = self.budget()
+        job.cancel()
+        with patch("media_workspace.tempfile.mkdtemp") as create:
+            with self.assertRaises(BudgetFailure) as caught:
+                with owned_workspace(self.root, job):
+                    self.fail("unexpected workspace")
+            self.assertIs(caught.exception.reason, BudgetReason.CANCELLED)
+            create.assert_not_called()
 
     def test_manifest(self):
         self.assertIn("media_workspace.py", MANAGED)

@@ -12,6 +12,7 @@ from threading import Lock
 from time import monotonic
 
 _MAX_COUNT = (1 << 63) - 1
+MAX_JOB_WORKSPACE_CREATIONS = 16  # Qualification-only cumulative ceiling.
 
 
 class Resource(str, Enum):
@@ -29,6 +30,7 @@ class BudgetReason(str, Enum):
     CONCURRENCY = "concurrency_limit"
     DEADLINE = "deadline"
     CANCELLED = "cancelled"
+    WORKSPACE_LIMIT = "workspace_creation_limit"
 
 
 class BudgetFailure(RuntimeError):
@@ -86,6 +88,7 @@ class JobBudget:
         self._used = {resource: 0 for resource in Resource}
         self._end = monotonic() + limits.seconds
         self._active = 0
+        self._workspace_creations = 0
         self._cancelled = False
         self._lock = Lock()
 
@@ -127,6 +130,19 @@ class JobBudget:
                     raise BudgetFailure(BudgetReason.LIMIT, resource)
             for resource, value in entries:
                 self._used[resource] += value
+
+    def reserve_workspace_creation(self):
+        """Reserve one directory creation attempt before filesystem work.
+
+        Qualification-only hard ceiling; failed attempts and removed
+        directories do not replenish it. Shared across all workspaces
+        using this job. Not an operating-system directory or inode quota.
+        """
+        with self._lock:
+            self._check_locked()
+            if self._workspace_creations >= MAX_JOB_WORKSPACE_CREATIONS:
+                raise BudgetFailure(BudgetReason.WORKSPACE_LIMIT)
+            self._workspace_creations += 1
 
     def reserve_up_to(self, resource, maximum):
         """Atomically charge a positive bounded allowance before a read.
