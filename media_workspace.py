@@ -19,6 +19,7 @@ from media_budget import JobBudget, Resource
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[A-Za-z0-9]{1,8}")
 _CHUNK = 65536
+MAX_WORKSPACE_WRITE_ATTEMPTS = 128  # Qualification-only, per workspace.
 
 
 class WorkspaceReason(str, Enum):
@@ -28,6 +29,8 @@ class WorkspaceReason(str, Enum):
     WRITE = "workspace_write"
     CLEANUP = "workspace_cleanup"
     OWNERSHIP = "workspace_ownership"
+    EMPTY = "workspace_empty_artifact"
+    ENTRY_LIMIT = "workspace_entry_limit"
 
 
 class WorkspaceFailure(RuntimeError):
@@ -53,6 +56,10 @@ class OwnedWorkspace:
     Use only through owned_workspace(). The parent and created directory
     must not be renamed or replaced by an untrusted same-UID actor.
     Returned paths are for trusted callers, not authorization for FFmpeg.
+    Only nonempty byte artifacts are admitted. A per-workspace cumulative
+    write-attempt cap bounds the identity table and file creation work;
+    the shared byte ledger still covers all workspaces. This is not an
+    OS inode quota or a cap on the number of workspaces per job.
     """
 
     def __init__(self, path, fd, budget):
@@ -61,18 +68,25 @@ class OwnedWorkspace:
         self._budget = budget
         self._lock = Lock()
         self._files = {}
+        self._write_attempts = 0
 
     def write(self, name, data):
         if type(name) is not str or not _NAME.fullmatch(name):
             raise WorkspaceFailure(WorkspaceReason.NAME)
         if type(data) is not bytes:
             raise WorkspaceFailure(WorkspaceReason.INVALID)
+        if not data:
+            raise WorkspaceFailure(WorkspaceReason.EMPTY)
         with self._lock:
             if self._fd is None:
                 raise WorkspaceFailure(WorkspaceReason.CLOSED)
             self._budget.remaining_seconds()
-            if data:
-                self._budget.charge({Resource.TEMP_BYTES: len(data)})
+            if self._write_attempts >= MAX_WORKSPACE_WRITE_ATTEMPTS:
+                raise WorkspaceFailure(WorkspaceReason.ENTRY_LIMIT)
+            self._budget.charge({Resource.TEMP_BYTES: len(data)})
+            # Charge before opening; failed exclusive creates and partial
+            # writes also consume an attempt. No retry credit is granted.
+            self._write_attempts += 1
             fd = None
             created = False
             try:
