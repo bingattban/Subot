@@ -1,7 +1,9 @@
 """Inactive job-owned workspace for bounded local artifacts.
 
 Only a trusted, stable parent directory and trusted in-process callers are
-supported. No extraction, subprocess access, OS quota or production callers.
+supported. Scoped read-only descriptor borrowing is available to the narrow
+local PCM qualifier; no general subprocess support, extraction, OS quota or
+production callers.
 """
 from contextlib import contextmanager
 from enum import Enum
@@ -25,6 +27,7 @@ class WorkspaceReason(str, Enum):
     CLOSED = "workspace_closed"
     WRITE = "workspace_write"
     CLEANUP = "workspace_cleanup"
+    OWNERSHIP = "workspace_ownership"
 
 
 class WorkspaceFailure(RuntimeError):
@@ -40,6 +43,10 @@ def _supported():
             and shutil.rmtree.avoids_symlink_attacks)
 
 
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 class OwnedWorkspace:
     """Scope-bound flat files, exclusive creation, no caller-supplied paths.
 
@@ -53,6 +60,7 @@ class OwnedWorkspace:
         self._fd = fd
         self._budget = budget
         self._lock = Lock()
+        self._files = {}
 
     def write(self, name, data):
         if type(name) is not str or not _NAME.fullmatch(name):
@@ -82,8 +90,10 @@ class OwnedWorkspace:
                         raise WorkspaceFailure(WorkspaceReason.WRITE)
                     offset += n
                 self._budget.remaining_seconds()
+                identity = _identity(os.fstat(fd))
                 os.close(fd)
                 fd = None
+                self._files[name] = identity
                 return self._path / name
             except BaseException as exc:
                 # Never unlink a pre-existing entry on an exclusive-open failure.
@@ -97,6 +107,43 @@ class OwnedWorkspace:
                 if isinstance(exc, OSError):
                     raise WorkspaceFailure(WorkspaceReason.WRITE) from None
                 raise
+
+    @contextmanager
+    def borrow_regular_file(self, name, budget):
+        """Borrow only an unchanged file created here, using a read-only fd.
+
+        Hold the workspace lock through the borrow to prevent in-process
+        cleanup or writes. Stable parent and trusted same-UID actors required.
+        """
+        if type(name) is not str or not _NAME.fullmatch(name):
+            raise WorkspaceFailure(WorkspaceReason.NAME)
+        if budget is not self._budget:
+            raise WorkspaceFailure(WorkspaceReason.INVALID)
+        with self._lock:
+            if self._fd is None:
+                raise WorkspaceFailure(WorkspaceReason.CLOSED)
+            budget.remaining_seconds()
+            expected = self._files.get(name)
+            if expected is None:
+                raise WorkspaceFailure(WorkspaceReason.OWNERSHIP)
+            fd = None
+            try:
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                 dir_fd=self._fd)
+                    info = os.fstat(fd)
+                except OSError:
+                    raise WorkspaceFailure(WorkspaceReason.OWNERSHIP) from None
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or _identity(info) != expected):
+                    raise WorkspaceFailure(WorkspaceReason.OWNERSHIP)
+                yield fd, info.st_size
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        raise WorkspaceFailure(WorkspaceReason.CLEANUP) from None
 
     def _close(self):
         with self._lock:
