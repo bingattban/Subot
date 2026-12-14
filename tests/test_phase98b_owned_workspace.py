@@ -7,7 +7,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from media_budget import BudgetFailure, BudgetLimits, BudgetReason, JobBudget
-from media_workspace import owned_workspace, WorkspaceFailure, WorkspaceReason
+from media_workspace import (owned_workspace, WorkspaceFailure, WorkspaceReason,
+                             MAX_WORKSPACE_WRITE_ATTEMPTS)
 from runtime_safety import FINGERPRINT_FILES
 from tools.publish_space import MANAGED
 
@@ -136,6 +137,48 @@ class WorkspaceTests(TestCase):
         with patch("media_workspace._supported", return_value=False):
             self.fails(WorkspaceReason.INVALID,
                        lambda: owned_workspace(self.root, self.budget()).__enter__())
+
+    def test_empty_artifact_rejected_before_creation(self):
+        job = self.budget(0)
+        with owned_workspace(self.root, job) as work:
+            self.fails(WorkspaceReason.EMPTY, work.write, "empty.srt", b"")
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 0)
+            directory, = self.root.iterdir()
+            self.assertEqual(list(directory.iterdir()), [])
+
+    def test_actual_entry_cap_precedes_open_and_byte_charge(self):
+        job = self.budget(MAX_WORKSPACE_WRITE_ATTEMPTS + 10)
+        with owned_workspace(self.root, job) as work:
+            for i in range(MAX_WORKSPACE_WRITE_ATTEMPTS):
+                path = work.write(f"f{i}.srt", b"x")
+            with patch("media_workspace.os.open") as opened:
+                self.fails(WorkspaceReason.ENTRY_LIMIT, work.write, "extra.srt", b"x")
+                opened.assert_not_called()
+            self.assertEqual(len(list(path.parent.iterdir())), MAX_WORKSPACE_WRITE_ATTEMPTS)
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], MAX_WORKSPACE_WRITE_ATTEMPTS)
+        self.assertFalse(path.parent.exists())
+
+    def test_failed_creation_attempts_consume_entry_allowance(self):
+        job = self.budget()
+        with owned_workspace(self.root, job) as work:
+            with patch("media_workspace.MAX_WORKSPACE_WRITE_ATTEMPTS", 2):
+                path = work.write("a.srt", b"a")
+                self.fails(WorkspaceReason.WRITE, work.write, "a.srt", b"b")
+                self.fails(WorkspaceReason.ENTRY_LIMIT, work.write, "b.srt", b"c")
+                self.assertEqual(path.read_bytes(), b"a")
+                self.assertFalse((path.parent / "b.srt").exists())
+                self.assertEqual(job.snapshot()["used"]["temp_bytes"], 2)
+
+    def test_shared_bytes_remain_bounded_across_workspaces(self):
+        job = self.budget(3)
+        with owned_workspace(self.root, job) as first:
+            first.write("a.srt", b"ab")
+            with owned_workspace(self.root, job) as second:
+                second.write("b.srt", b"c")
+                with self.assertRaises(BudgetFailure) as caught:
+                    second.write("extra.srt", b"d")
+                self.assertIs(caught.exception.reason, BudgetReason.LIMIT)
+            self.assertEqual(job.snapshot()["used"]["temp_bytes"], 3)
 
     def test_manifest(self):
         self.assertIn("media_workspace.py", MANAGED)
