@@ -59,7 +59,8 @@ class OwnedWorkspace:
     Only nonempty byte artifacts are admitted. A per-workspace cumulative
     write-attempt cap bounds the identity table and file creation work;
     the shared byte ledger still covers all workspaces. This is not an
-    OS inode quota or a cap on the number of workspaces per job.
+    OS inode quota. Directory creation also consumes a separate cumulative
+    allowance from the shared job budget.
     """
 
     def __init__(self, path, fd, budget):
@@ -171,7 +172,9 @@ def owned_workspace(parent, budget):
     """Create a unique private directory, remove it on success or failure.
 
     Cancellation does not suppress cleanup. Fail closed on unsupported
-    platforms. No raw OS exception paths in expected diagnostic errors.
+    platforms. Reserve a job-wide directory attempt before creation; cleanup
+    and failed creation never restore it. No raw OS exception paths in
+    expected diagnostic errors.
     """
     if not _supported() or type(budget) is not JobBudget:
         raise WorkspaceFailure(WorkspaceReason.INVALID)
@@ -181,7 +184,7 @@ def owned_workspace(parent, budget):
             raise WorkspaceFailure(WorkspaceReason.INVALID)
     except (OSError, TypeError, ValueError, RuntimeError):
         raise WorkspaceFailure(WorkspaceReason.INVALID) from None
-    budget.remaining_seconds()
+    budget.reserve_workspace_creation()
     try:
         path = Path(tempfile.mkdtemp(prefix="subot-job-", dir=root))
     except OSError:
