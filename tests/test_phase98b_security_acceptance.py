@@ -51,7 +51,10 @@ class SecurityBoundaryAcceptanceTests(TestCase):
             if path.suffix != ".py" or path.stem in QUALIFICATION_ONLY:
                 continue
             with self.subTest(path=name):
-                self.assertEqual(restricted_imports(path.read_bytes()), ())
+                # Only this reviewed facade may import the qualification
+                # contract; it may not import any candidate implementation.
+                allowed = ("media_qualification",) if name == "media_resolver.py" else ()
+                self.assertEqual(restricted_imports(path.read_bytes()), allowed)
             checked.append(name)
         for required in ("app.py", "handlers.py", "subtitle_service.py",
                          "browser_client.py", "movie_search_service.py",
