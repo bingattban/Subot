@@ -74,12 +74,17 @@ class _Deadline:
     def arm(self, sock):
         sock.settimeout(self.remaining())
 
-    def recv(self, sock, size):
+    def recv(self, sock, size, *, header=False):
         self.arm(sock)
         allowed = self.budget.reserve_up_to(Resource.INPUT_BYTES, size)
         self.arm(sock)
         data = sock.recv(allowed)
-        self.remaining()
+        # Header inspection must retain a complete refusal status already
+        # received within the reserved bytes, even if cancellation or expiry
+        # is noticed on return. The header reader performs the deferred check
+        # before accepting any other status or issuing another read.
+        if not header:
+            self.remaining()
         if len(data) > allowed:
             _fail(TransportReason.PROTOCOL)
         return data
@@ -116,6 +121,7 @@ def _read_head(sock, deadline):
             status = _STATUS_LINE.fullmatch(bytes(data[:first]))
             if status is not None and int(status.group(1)) in _REFUSED:
                 raise SecurityFailure(Reason.SOURCE_REFUSED)
+        deadline.remaining()
         end = data.find(b"\r\n\r\n")
         if end != -1:
             if end + 4 > MAX_HEADER_BYTES:
@@ -124,8 +130,9 @@ def _read_head(sock, deadline):
             return status, headers, bytes(data[end + 4:])
         if len(data) >= MAX_HEADER_BYTES:
             _fail(TransportReason.SIZE)
-        chunk = deadline.recv(sock, min(_CHUNK, MAX_HEADER_BYTES - len(data)))
+        chunk = deadline.recv(sock, min(_CHUNK, MAX_HEADER_BYTES - len(data)), header=True)
         if not chunk:
+            deadline.remaining()
             _fail(TransportReason.PROTOCOL)
         data.extend(chunk)
 

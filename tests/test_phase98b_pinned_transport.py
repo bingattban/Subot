@@ -122,6 +122,69 @@ class TransportTests(TestCase):
         self.assertEqual(job.snapshot()["active"], 0)
         self.resolve.assert_called_once()
 
+    def test_observed_refusal_survives_budget_cancel_during_header_read(self):
+        job = self.budget()
+        def receive(_):
+            job.cancel()
+            return reply(403, b"", b"")
+        self.tls.recv.side_effect = receive
+        self.refused(Reason.SOURCE_REFUSED, budget=job)
+        self.tls.recv.assert_called_once()
+        self.resolve.assert_called_once()
+        self.raw.close.assert_called_once()
+        self.tls.close.assert_called_once()
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_observed_refusal_survives_deadline_after_header_read(self):
+        clock = [100.0]
+        self.start("media_transport.monotonic", side_effect=lambda: clock[0])
+        def receive(_):
+            clock[0] += 31
+            return reply(429, b"", b"")
+        self.tls.recv.side_effect = receive
+        self.refused(Reason.SOURCE_REFUSED)
+        self.tls.recv.assert_called_once()
+        self.resolve.assert_called_once()
+        self.tls.close.assert_called_once()
+
+    def test_split_refusal_status_completed_on_cancelled_read(self):
+        job = self.budget()
+        chunks = iter((b"HTTP/1.1 403 For", b"bidden\r\n"))
+        def receive(_):
+            chunk = next(chunks)
+            if chunk.endswith(b"\r\n"):
+                job.cancel()
+            return chunk
+        self.tls.recv.side_effect = receive
+        self.refused(Reason.SOURCE_REFUSED, budget=job)
+        self.assertEqual(self.tls.recv.call_count, 2)
+        self.resolve.assert_called_once()
+        self.tls.close.assert_called_once()
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_incomplete_refusal_status_cannot_override_cancellation(self):
+        job = self.budget()
+        def receive(_):
+            job.cancel()
+            return b"HTTP/1.1 403"
+        self.tls.recv.side_effect = receive
+        self.budget_refused(job, BudgetReason.CANCELLED)
+        self.tls.recv.assert_called_once()
+        self.resolve.assert_called_once()
+        self.tls.close.assert_called_once()
+        self.assertEqual(job.snapshot()["active"], 0)
+
+    def test_observed_refusal_survives_external_cancel_callback(self):
+        stopped = [False]
+        def receive(_):
+            stopped[0] = True
+            return reply(451, b"", b"")
+        self.tls.recv.side_effect = receive
+        self.refused(Reason.SOURCE_REFUSED, cancelled=lambda: stopped[0])
+        self.tls.recv.assert_called_once()
+        self.resolve.assert_called_once()
+        self.tls.close.assert_called_once()
+
     def test_budget_cancel_during_read_releases_sockets(self):
         job = self.budget()
         def receive(_):
