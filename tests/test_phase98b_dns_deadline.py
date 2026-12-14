@@ -103,6 +103,78 @@ class BoundedResolverTests(TestCase):
                         exec(_WORKER, {})
                     self.assertEqual(output.getvalue(), "")
 
+    def run_real_fixture(self, worker, *, seconds=5, reason=None):
+        """Use the real child and observe its lifetime; never resolve DNS."""
+        real_popen = subprocess.Popen
+        children = []
+
+        def observe(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with patch("media_dns._WORKER", worker):
+            with patch("media_dns.subprocess.Popen", side_effect=observe):
+                if reason is None:
+                    result = self.resolver("media.example.com", 443, seconds)
+                else:
+                    self.reject(reason, seconds=seconds)
+                    result = None
+        self.assertEqual(len(children), 1)
+        child = children[0]
+        self.assertIsNotNone(child.poll(), "direct child still running")
+        self.assertTrue(child.stdout.closed)
+        return result, child.returncode
+
+    def test_real_child_returns_bounded_fixture_addresses(self):
+        fixture = """import socket
+def fixture_lookup(host, port, *, family, type, proto):
+    if (host, port, family, type, proto) != (
+            "media.example.com.", 443, socket.AF_UNSPEC,
+            socket.SOCK_STREAM, socket.IPPROTO_TCP):
+        raise RuntimeError("unexpected fixture arguments")
+    return [
+        (socket.AF_INET, type, proto, "", ("8.8.8.8", port)),
+        (socket.AF_INET6, type, proto, "", ("2606:4700:4700::1111", port, 0, 0)),
+    ]
+socket.getaddrinfo = fixture_lookup
+"""
+        result, code = self.run_real_fixture(fixture + _WORKER)
+        self.assertEqual(result, ("8.8.8.8", "2606:4700:4700::1111"))
+        self.assertEqual(code, 0)
+
+    def test_real_child_mixed_private_address_rejected(self):
+        fixture = """import socket
+def fixture_lookup(*args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 443))
+            for address in ("8.8.8.8", "127.0.0.1")]
+socket.getaddrinfo = fixture_lookup
+"""
+        _, code = self.run_real_fixture(fixture + _WORKER, reason=Reason.UNSAFE_ADDRESS)
+        self.assertEqual(code, 0)
+
+    def test_real_child_excess_answers_rejected(self):
+        fixture = """import socket
+def fixture_lookup(*args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443))] * 17
+socket.getaddrinfo = fixture_lookup
+"""
+        _, code = self.run_real_fixture(fixture + _WORKER, reason=Reason.DNS_FAILED)
+        self.assertEqual(code, 2)
+
+    def test_real_child_timeout_kills_and_reaps(self):
+        # A synthetic blocking lookup, never the OS resolver or a live server.
+        fixture = """import socket
+import time
+def fixture_lookup(*args, **kwargs):
+    time.sleep(20)
+    raise RuntimeError("fixture should have been terminated")
+socket.getaddrinfo = fixture_lookup
+"""
+        _, code = self.run_real_fixture(fixture + _WORKER, seconds=0.5,
+                                        reason=Reason.DNS_FAILED)
+        self.assertLess(code, 0, "expected direct child killed by signal")
+
     def test_manifest(self):
         self.assertIn("media_dns.py", FINGERPRINT_FILES)
         self.assertIn("media_dns.py", MANAGED)
