@@ -9,6 +9,7 @@ import logging
 from video_duration import (require_duration, require_video_info, VideoDurationError,
                             direct_probe_metadata, missing_duration)
 from video_selection import candidate_from_info
+from media_resolver import DiscoveryRequest, DiscoveryStatus, resolve_primary
 
 URL = "https://example.com/fixture.mp4"
 INFO = {"id":"fixture","extractor_key":"Generic","duration":60,"title":"Fixture",
@@ -21,14 +22,16 @@ class VideoMetadataTests(TestCase):
         tree=ast.parse((root/"subtitle_service.py").read_text())
         service=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SubtitleService")
         methods=[n for n in service.body if isinstance(n,ast.FunctionDef)
-                 and n.name in {"_get_full_video_info","get_video_info","_check_selected_identity"}]
+                 and n.name in {"_get_full_video_info","get_video_info","_check_selected_identity","discover_primary_media"}]
         env={"require_duration":require_duration,"require_video_info":require_video_info,
              "missing_duration":missing_duration,"VideoDurationError":VideoDurationError,
              "candidate_from_info":candidate_from_info,"_CURRENT_JOB_ID":SimpleNamespace(get=lambda:"job"),
              "runtime_events":Mock(),"logger":logging.getLogger(__name__),
-             "NoVideoMetadata":type("NoVideoMetadata",(Exception,),{})}
+             "NoVideoMetadata":type("NoVideoMetadata",(Exception,),{}),
+             "DiscoveryRequest":DiscoveryRequest,"resolve_primary":resolve_primary}
         cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=methods,decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),"<metadata>","exec"),env)
+        self.no_metadata=env["NoVideoMetadata"]
         self.service=env["Harness"]()
         self.service._cache_lock=Lock()
         self.service._metadata={}
@@ -91,3 +94,32 @@ class VideoMetadataTests(TestCase):
         with self.assertRaises(VideoDurationError):
             self.service.get_video_info(URL,expected_identity=item.identity)
         self.service._probe_finite_direct_media.assert_not_called()
+
+    def test_facade_reuses_existing_job_cache_without_changing_legacy_api(self):
+        self.reset()
+        first=self.service.discover_primary_media(URL)
+        self.assertIs(first.status,DiscoveryStatus.PRIMARY)
+        second=self.service.discover_primary_media(URL,expected_identity=first.candidate.identity)
+        self.assertIs(second.status,DiscoveryStatus.PRIMARY)
+        self.assertEqual(second.candidate.identity,first.candidate.identity)
+        self.assertEqual(self.service.get_video_info(URL),{"title":"Fixture","duration":60})
+        self.service._extract_video_metadata.assert_called_once_with(URL)
+        self.service._browser_candidates.assert_not_called()
+
+    def test_facade_preserves_direct_probe_and_selected_identity(self):
+        self.reset(duration=None)
+        result=self.service.discover_primary_media(URL)
+        self.assertIs(result.status,DiscoveryStatus.PRIMARY)
+        self.assertEqual(result.candidate.seconds,60.5)
+        self.service._probe_finite_direct_media.assert_called_once()
+        self.reset(id="changed")
+        changed=self.service.discover_primary_media(URL,expected_identity=result.candidate.identity)
+        self.assertIs(changed.status,DiscoveryStatus.BLOCKED)
+        self.service._browser_candidates.assert_not_called()
+
+    def test_facade_maps_only_explicit_no_metadata_to_empty(self):
+        self.service._extract_video_metadata.side_effect=self.no_metadata("fixture")
+        self.assertIs(self.service.discover_primary_media(URL).status,DiscoveryStatus.EMPTY)
+        self.service._extract_video_metadata.side_effect=RuntimeError("fixture")
+        self.assertIs(self.service.discover_primary_media(URL).status,DiscoveryStatus.FAILED)
+        self.service._browser_candidates.assert_not_called()
