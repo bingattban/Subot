@@ -31,6 +31,7 @@ from itertools import islice
 from video_duration import (VideoDurationError, require_video_info, require_duration, check_audio_duration,
                             direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES, missing_duration)
 from video_selection import candidate_from_info
+from media_resolver import DiscoveryRequest, resolve_primary
 from browser_client import BrowserSettings, resolve_candidates
 from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format, audio_inventory_counts, inspect_local_audio
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
@@ -964,6 +965,26 @@ class SubtitleService:
             from runtime_safety import runtime_events as events
             events.record("video", "metadata", "blocked", detail="metadata_identity_mismatch")
             raise VideoDurationError("تغيرت هوية الفيديو أو تعذر التحقق منها. أعد إرسال الرابط.")
+
+    def discover_primary_media(self, url, expected_identity=None, *, cancelled=lambda: False):
+        """Inactive extension point; reuse the current job's existing loader.
+
+        Existing Telegram handlers do not call this method. Discovery is
+        not authorization for a new download, ASR or document delivery.
+        """
+        job = _CURRENT_JOB_ID.get()
+        request = DiscoveryRequest(job, self._normalize_url(url), expected_identity)
+
+        def load(normalized, identity):
+            try:
+                if identity is None:
+                    return self._get_full_video_info(normalized)
+                return self._get_full_video_info(normalized, expected_identity=identity)
+            except NoVideoMetadata:
+                return None
+
+        return resolve_primary(request, current_job_id=_CURRENT_JOB_ID.get(),
+                               load_metadata=load, cancelled=cancelled)
 
     def get_video_info(self, url, expected_identity=None):
         try:
