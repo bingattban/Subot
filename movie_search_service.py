@@ -1,16 +1,98 @@
 """Reusable movie-search service; no Telegram or translation-engine coupling."""
+from dataclasses import dataclass, field
+from itertools import groupby
+from language_policy import LanguageEvidence, STRICT_POLICY
+from media_contracts import CandidateKind, SourceStatus
 from movie_metadata import CombinedMovieResolver
 from providers import (MovieIdentity, MovieQuery, ProviderError, ProviderRegistry,
-                       ProviderAuthError, ProviderRateLimitError, ProviderConfigError, extract_http_url)
+                       ProviderAuthError, ProviderRateLimitError, ProviderConfigError, extract_http_url,
+                       RankedCandidate, SearchOutcome, strict_language_evidence)
 from subtitle_download import validate_srt, safe_failure_detail
 from runtime_safety import runtime_events
 from time import monotonic
-from subtitle_download import download_best
+from subtitle_download import download_best, _fair_candidates
 from subtitle_providers import build_provider_registry
 from movie_search_cache import BoundedCache
 
 SUCCESS_TTL = 10800
 EMPTY_TTL = 60
+
+
+# Qualification-only limit; never truncate a ranked inventory.
+MAX_MOVIE_CAPTION_CANDIDATES = 4096
+
+
+class MovieInventoryError(RuntimeError):
+    """Fixed diagnostic reasons; no provider response or private query."""
+
+
+@dataclass(frozen=True)
+class MovieCaptionTrack:
+    ranked: RankedCandidate = field(repr=False)
+    language: LanguageEvidence = field(repr=False)
+    # Existing provider metadata does not prove human authorship.
+    kind: CandidateKind = CandidateKind.UNKNOWN
+
+    def diagnostic_fields(self):
+        return {"group": self.language.group, "kind": self.kind.value}
+
+
+@dataclass(frozen=True)
+class MovieCaptionInventory:
+    movie: MovieIdentity = field(repr=False)
+    tracks: tuple[MovieCaptionTrack, ...] = field(repr=False)
+    status: SourceStatus
+    skipped: int
+    policy: str = STRICT_POLICY
+
+    def diagnostic_fields(self):
+        return {"path": "movie", "status": self.status.value,
+                "track_count": len(self.tracks), "skipped": self.skipped,
+                "policy": self.policy}
+
+
+def collect_movie_captions(movie, outcome, *, cancelled=lambda: False):
+    """Inventory registry-admitted declarations, not validated subtitle bytes.
+
+    Preserve exact provider-native candidates and registry tie-breaks.
+    Complete means enumeration of configured providers only, not global
+    coverage, download validity, release matching or translation capability.
+    """
+    if (not isinstance(movie, MovieIdentity) or not isinstance(outcome, SearchOutcome)
+            or type(outcome.candidates) is not tuple or not callable(cancelled)):
+        raise MovieInventoryError("movie_inventory_context")
+    if cancelled():
+        raise MovieInventoryError("movie_inventory_cancelled")
+    if len(outcome.candidates) > MAX_MOVIE_CAPTION_CANDIDATES:
+        raise MovieInventoryError("movie_inventory_limit")
+    tracks = []
+    skipped = 0
+    for ranked in outcome.candidates:
+        if cancelled():
+            raise MovieInventoryError("movie_inventory_cancelled")
+        if not isinstance(ranked, RankedCandidate) or not movie.matches(ranked.candidate.movie):
+            raise MovieInventoryError("movie_inventory_identity")
+        evidence = strict_language_evidence(ranked.candidate.language)
+        if evidence is None or evidence.code != ranked.language.code:
+            skipped += 1
+            continue
+        tracks.append(MovieCaptionTrack(ranked, evidence))
+    # Stable language-first ranking retains existing quality tie-breaks.
+    tracks.sort(key=lambda row: row.language.rank)
+    ordered = []
+    for _, group in groupby(tracks, key=lambda row: row.language.rank):
+        # Within one strict group, round-robin the existing provider queues
+        # using the same helper as the legacy downloader. Keep exact objects.
+        rows = tuple(group)
+        by_identity = {id(row.ranked): row for row in rows}
+        for item in _fair_candidates(tuple(row.ranked for row in rows)):
+            if cancelled():
+                raise MovieInventoryError("movie_inventory_cancelled")
+            ordered.append(by_identity[id(item)])
+    if cancelled():
+        raise MovieInventoryError("movie_inventory_cancelled")
+    status = SourceStatus.PARTIAL if outcome.incomplete or skipped else SourceStatus.COMPLETE
+    return MovieCaptionInventory(movie, tuple(ordered), status, skipped)
 
 
 class MovieSearchService:
@@ -57,6 +139,20 @@ class MovieSearchService:
                 return EMPTY_TTL,2048
             return SUCCESS_TTL,2048
         return self.cache.get_or_load(key,lambda:self.resolver.resolve(matches,tmdb_id),policy)
+
+
+    def inventory_movie_subtitles(self, movie, *, cancelled=lambda: False):
+        """Inactive strict inventory API; no downloads or legacy cache changes.
+
+        Cancellation is checked before and after existing bounded provider
+        search, not an interruption of an already running provider request.
+        """
+        if not isinstance(movie, MovieIdentity) or not callable(cancelled):
+            raise MovieInventoryError("movie_inventory_context")
+        if cancelled():
+            raise MovieInventoryError("movie_inventory_cancelled")
+        outcome = self.registry.search(movie)
+        return collect_movie_captions(movie, outcome, cancelled=cancelled)
 
     def find_subtitle(self, movie):
         if not isinstance(movie,MovieIdentity):
