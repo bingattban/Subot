@@ -6,6 +6,8 @@ from threading import Lock
 from unittest import TestCase
 from unittest.mock import Mock
 import logging
+import re
+from urllib.error import HTTPError
 from video_duration import (require_duration, require_video_info, VideoDurationError,
                             direct_probe_metadata, missing_duration)
 from video_selection import candidate_from_info
@@ -28,7 +30,7 @@ class VideoMetadataTests(TestCase):
              "candidate_from_info":candidate_from_info,"_CURRENT_JOB_ID":SimpleNamespace(get=lambda:"job"),
              "runtime_events":Mock(),"logger":logging.getLogger(__name__),
              "NoVideoMetadata":type("NoVideoMetadata",(Exception,),{}),
-             "DiscoveryRequest":DiscoveryRequest,"resolve_primary":resolve_primary}
+             "DiscoveryRequest":DiscoveryRequest,"resolve_primary":resolve_primary,"re":re}
         cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=methods,decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),"<metadata>","exec"),env)
         self.no_metadata=env["NoVideoMetadata"]
@@ -123,3 +125,68 @@ class VideoMetadataTests(TestCase):
         self.service._extract_video_metadata.side_effect=RuntimeError("fixture")
         self.assertIs(self.service.discover_primary_media(URL).status,DiscoveryStatus.FAILED)
         self.service._browser_candidates.assert_not_called()
+
+    def test_explicit_refresh_revalidates_identity_and_replaces_cache(self):
+        self.reset()
+        first=self.service.discover_primary_media(URL)
+        self.service._extract_video_metadata.return_value=dict(INFO,duration=75,title="Updated")
+        refreshed=self.service.discover_primary_media(
+            URL,expected_identity=first.candidate.identity,refresh=True)
+        self.assertIs(refreshed.status,DiscoveryStatus.PRIMARY)
+        self.assertEqual(refreshed.candidate.identity,first.candidate.identity)
+        self.assertEqual(refreshed.candidate.seconds,75)
+        self.assertEqual(self.service.get_video_info(URL),{"title":"Updated","duration":75})
+        self.assertEqual(self.service._extract_video_metadata.call_count,2)
+
+    def test_refresh_identity_conflict_evicts_stale_entry(self):
+        self.reset()
+        first=self.service.discover_primary_media(URL)
+        self.service._extract_video_metadata.return_value=dict(INFO,id="changed")
+        refreshed=self.service.discover_primary_media(
+            URL,expected_identity=first.candidate.identity,refresh=True)
+        self.assertIs(refreshed.status,DiscoveryStatus.BLOCKED)
+        self.assertNotIn(URL,self.service._metadata.get("job",{}))
+        self.service._probe_finite_direct_media.assert_not_called()
+        self.service._browser_candidates.assert_not_called()
+
+    def test_refresh_refusal_evicts_stale_entry_without_fallback(self):
+        self.reset()
+        first=self.service.discover_primary_media(URL)
+        self.service._extract_video_metadata.side_effect=HTTPError(URL,403,"fixture",{},None)
+        refreshed=self.service.discover_primary_media(
+            URL,expected_identity=first.candidate.identity,refresh=True)
+        self.assertIs(refreshed.status,DiscoveryStatus.REFUSED)
+        self.assertNotIn(URL,self.service._metadata.get("job",{}))
+        self.service._browser_candidates.assert_not_called()
+
+    def test_refresh_empty_and_invalid_duration_do_not_restore_cache(self):
+        for error,changes in ((self.no_metadata("fixture"),{}),(None,{"duration":18001})):
+            with self.subTest(error=error,changes=changes):
+                self.service._extract_video_metadata.side_effect=None
+                self.reset()
+                first=self.service.discover_primary_media(URL)
+                self.service._extract_video_metadata.return_value=dict(INFO,**changes)
+                self.service._extract_video_metadata.side_effect=error
+                refreshed=self.service.discover_primary_media(
+                    URL,expected_identity=first.candidate.identity,refresh=True)
+                self.assertIs(refreshed.status,DiscoveryStatus.BLOCKED)
+                self.assertNotIn(URL,self.service._metadata.get("job",{}))
+        self.service._browser_candidates.assert_not_called()
+
+    def test_refresh_requires_identity_and_boolean_flag_before_extraction(self):
+        self.reset()
+        for refresh,identity in ((True,None),(1,None),("yes",None)):
+            with self.assertRaisesRegex(ValueError,"^invalid_metadata_refresh$"):
+                self.service.discover_primary_media(URL,expected_identity=identity,refresh=refresh)
+        with self.assertRaisesRegex(ValueError,"^invalid_metadata_refresh$"):
+            self.service._get_full_video_info(URL,refresh=True)
+        self.service._extract_video_metadata.assert_not_called()
+
+    def test_cancelled_refresh_does_not_start_or_discard_cache(self):
+        self.reset()
+        first=self.service.discover_primary_media(URL)
+        result=self.service.discover_primary_media(
+            URL,expected_identity=first.candidate.identity,refresh=True,cancelled=lambda:True)
+        self.assertIs(result.status,DiscoveryStatus.CANCELLED)
+        self.assertIn(URL,self.service._metadata["job"])
+        self.service._extract_video_metadata.assert_called_once_with(URL)

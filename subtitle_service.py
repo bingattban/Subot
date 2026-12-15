@@ -842,11 +842,20 @@ class SubtitleService:
     def validate_url(self, url: str) -> bool:
         return public_url_syntax(self._normalize_url(url))
 
-    def _get_full_video_info(self, url, expected_identity=None):
+    def _get_full_video_info(self, url, expected_identity=None, *, refresh=False):
         job = _CURRENT_JOB_ID.get()
+        if refresh is not False and (refresh is not True or not job
+                                     or type(expected_identity) is not str
+                                     or not re.fullmatch(r"[a-f0-9]{64}", expected_identity)):
+            raise ValueError("invalid_metadata_refresh")
         if job:
             with self._cache_lock:
-                cached = self._metadata.get(job, {}).get(url)
+                if refresh:
+                    # Never restore stale metadata if fresh extraction fails.
+                    self._metadata.get(job, {}).pop(url, None)
+                    cached = None
+                else:
+                    cached = self._metadata.get(job, {}).get(url)
             if cached is not None:
                 if expected_identity is not None:
                     self._check_selected_identity(cached, url, expected_identity)
@@ -966,17 +975,25 @@ class SubtitleService:
             events.record("video", "metadata", "blocked", detail="metadata_identity_mismatch")
             raise VideoDurationError("تغيرت هوية الفيديو أو تعذر التحقق منها. أعد إرسال الرابط.")
 
-    def discover_primary_media(self, url, expected_identity=None, *, cancelled=lambda: False):
+    def discover_primary_media(self, url, expected_identity=None, *, refresh=False,
+                               cancelled=lambda: False):
         """Inactive extension point; reuse the current job's existing loader.
 
-        Existing Telegram handlers do not call this method. Discovery is
-        not authorization for a new download, ASR or document delivery.
+        Existing Telegram handlers do not call this method. An explicit
+        refresh requires a selected identity and invalidates the cached
+        entry before extraction. Existing single-job scheduling applies;
+        this is not a concurrent refresh coordinator. Discovery is not
+        authorization for a new download, ASR or document delivery.
         """
         job = _CURRENT_JOB_ID.get()
         request = DiscoveryRequest(job, self._normalize_url(url), expected_identity)
+        if type(refresh) is not bool or (refresh and request.expected_identity is None):
+            raise ValueError("invalid_metadata_refresh")
 
         def load(normalized, identity):
             try:
+                if refresh:
+                    return self._get_full_video_info(normalized, expected_identity=identity, refresh=True)
                 if identity is None:
                     return self._get_full_video_info(normalized)
                 return self._get_full_video_info(normalized, expected_identity=identity)
