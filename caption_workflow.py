@@ -208,11 +208,17 @@ class AttemptOutcome:
     workflow: CaptionWorkflow
     failed: int
     lower_language_fallback: bool = False
+    coverage: tuple[tuple[str, SourceStatus | None], ...] = field(default=(), repr=False)
 
     def diagnostic_fields(self):
+        counts = {status.value: 0 for status in SourceStatus}
+        counts["missing"] = 0
+        for _, status in self.coverage:
+            counts[status.value if status is not None else "missing"] += 1
         return {**self.workflow.diagnostic_fields(), "failed": self.failed,
                 "lower_language_fallback": self.lower_language_fallback,
-                "alternate_candidate": self.workflow.attempts > 1}
+                "alternate_candidate": self.workflow.attempts > 1,
+                "source_counts": counts}
 
 
 def _attempt_source_id(value):
@@ -279,11 +285,12 @@ def coordinate_caption_attempts(identity, rows, expected_sources, source_reports
                 or not isinstance(report[1], SourceStatus)):
             raise ValueError("Invalid source coverage")
         reports[report[0]] = report[1]
+    coverage = tuple((source, reports.get(source)) for source in expected_sources)
     # Conflicting duplicate ranking evidence is not silently promoted.
     unique = {}
     for row in rows:
         if cancelled():
-            return AttemptOutcome(workflow.cancel(), 0)
+            return AttemptOutcome(workflow.cancel(), 0, coverage=coverage)
         candidate = row.candidate
         if (candidate.identity != identity
                 or reports.get(candidate.source_id) is not candidate.source_status):
@@ -298,9 +305,9 @@ def coordinate_caption_attempts(identity, rows, expected_sources, source_reports
     first_rank = None
     for row in _attempt_order(tuple(unique.values())):
         if cancelled():
-            return AttemptOutcome(workflow.cancel(), failed)
+            return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
         if workflow.attempts >= max_attempts:
-            return AttemptOutcome(workflow.budget_exhausted(), failed)
+            return AttemptOutcome(workflow.budget_exhausted(), failed, coverage=coverage)
         candidate = row.candidate
         if first_rank is None:
             first_rank = candidate.language.rank
@@ -308,20 +315,20 @@ def coordinate_caption_attempts(identity, rows, expected_sources, source_reports
         try:
             payload = validate(candidate)
             if cancelled():
-                return AttemptOutcome(workflow.cancel(), failed)
+                return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
             if payload is None:
                 raise CandidateRejected()
             workflow = workflow.validated()
             if workflow.stage is Stage.TRANSLATING:
                 payload = translate(candidate, payload, strict_caption_legs(candidate.language))
                 if cancelled():
-                    return AttemptOutcome(workflow.cancel(), failed)
+                    return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
                 if payload is None:
                     raise CandidateRejected()
                 workflow = workflow.translated()
             artifact = finalize(candidate, payload)
             if cancelled():
-                return AttemptOutcome(workflow.cancel(), failed)
+                return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
             if not strict_artifact_ready(artifact) or artifact.candidate != candidate:
                 raise CandidateRejected()
             workflow = workflow.final_validated(artifact)
@@ -329,12 +336,12 @@ def coordinate_caption_attempts(identity, rows, expected_sources, source_reports
             failed += 1
             workflow = workflow.reject_candidate()
             if cancelled():
-                return AttemptOutcome(workflow.cancel(), failed)
+                return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
             continue
         except Exception:
             # Do not turn an internal adapter defect into proven exhaustion.
-            return AttemptOutcome(workflow.cancel() if cancelled() else workflow.fail(), failed)
-        return AttemptOutcome(workflow, failed, candidate.language.rank > first_rank)
+            return AttemptOutcome(workflow.cancel() if cancelled() else workflow.fail(), failed, coverage=coverage)
+        return AttemptOutcome(workflow, failed, candidate.language.rank > first_rank, coverage)
     if cancelled():
-        return AttemptOutcome(workflow.cancel(), failed)
-    return AttemptOutcome(workflow.finish_inventory(), failed)
+        return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+    return AttemptOutcome(workflow.finish_inventory(), failed, coverage=coverage)
