@@ -11,7 +11,7 @@ from typing import Protocol
 import re
 
 from language_policy import LanguageEvidence
-from media_contracts import _language
+from media_contracts import RouteLeg, _language
 
 ENGLISH = LanguageEvidence("en", "en", "en")
 ARABIC = LanguageEvidence("ar", "ar", "ar")
@@ -259,3 +259,103 @@ class ArgosCapability:
                 return CapabilityResult(CapabilityStatus.OK, ready.engine, ready.revision, result)
         except Exception:
             return CapabilityResult(CapabilityStatus.ENGINE_FAILED)
+
+
+# Qualification-only bound. Each adapter may be attempted at most once per leg.
+MAX_LEG_CAPABILITIES = 4
+
+
+class StrictTranslationError(RuntimeError):
+    """Fixed reason only; never include source text or engine exceptions."""
+
+
+@dataclass(frozen=True)
+class StrictBatchResult:
+    cues: tuple[Cue, ...] = field(repr=False)
+    route: tuple[RouteLeg, ...] = field(repr=False)
+
+
+def _cue_mapping(cues):
+    return tuple((cue.cue_id, cue.start_ms, cue.end_ms) for cue in cues)
+
+
+def translate_strict_batch(source, cues, capabilities, *, validate_leg,
+                           cancelled=lambda: False):
+    """Execute the exact strict route for one independently validated batch.
+
+    Capabilities and target-aware validator must come from a trusted
+    qualification caller. No model approval, remote lookup, legacy cache,
+    glossary or artifact persistence is implied. No partial result escapes.
+    """
+    try:
+        plan = strict_caption_legs(source)
+    except ValueError:
+        raise StrictTranslationError("translation_invalid_language") from None
+    if (not valid_batch(cues) or type(capabilities) is not tuple
+            or len(capabilities) > MAX_LEG_CAPABILITIES
+            or len({id(adapter) for adapter in capabilities}) != len(capabilities)
+            or not callable(validate_leg) or not callable(cancelled)):
+        raise StrictTranslationError("translation_invalid_input")
+
+    def check():
+        if cancelled():
+            raise StrictTranslationError("translation_cancelled")
+
+    check()
+    if not plan:
+        if source.script not in ("", "Arab"):
+            raise StrictTranslationError("translation_invalid_language")
+        # Original Arabic must not invoke any engine or dictionary.
+        return StrictBatchResult(cues, ())
+
+    # Preflight each exact endpoint before doing inference. Do not spend
+    # resources creating an intermediate if no qualified second leg exists.
+    qualified = []
+    for leg in plan:
+        ready_adapters = []
+        for adapter in capabilities:
+            check()
+            try:
+                ready = adapter.prepare(leg.source, leg.target)
+            except Exception:
+                continue
+            check()
+            if (isinstance(ready, CapabilityResult)
+                    and ready.status is CapabilityStatus.READY):
+                ready_adapters.append((adapter, ready))
+        if not ready_adapters:
+            raise StrictTranslationError("translation_route_unavailable")
+        qualified.append(tuple(ready_adapters))
+
+    current = cues
+    route = []
+    for leg, adapters in zip(plan, qualified):
+        for adapter, ready in adapters:
+            check()
+            try:
+                result = adapter.translate_bounded_batch(leg.source, leg.target, current)
+            except Exception:
+                continue
+            check()
+            if (not isinstance(result, CapabilityResult)
+                    or result.status is not CapabilityStatus.OK
+                    or result.engine != ready.engine or result.revision != ready.revision
+                    or not valid_batch(result.cues)
+                    or _cue_mapping(result.cues) != _cue_mapping(current)):
+                continue
+            try:
+                accepted = validate_leg(leg, current, result.cues) is True
+            except Exception:
+                accepted = False
+            check()
+            if not accepted:
+                continue
+            route.append(RouteLeg(leg.source, leg.target,
+                                  result.engine + ":" + result.revision))
+            current = result.cues
+            break
+        else:
+            check()
+            raise StrictTranslationError("translation_leg_failed")
+    check()
+    return StrictBatchResult(current, tuple(route))
