@@ -6,13 +6,15 @@ snapshot to a refreshed downloader without revalidating exact evidence.
 """
 from dataclasses import dataclass, field
 import re
+import hashlib
+import json
 
 from language_policy import LanguageEvidence, STRICT_POLICY
 from media_contracts import CaptionFormat, CandidateKind, SourceStatus
 from media_resolver import DiscoveryRequest
 from providers import strict_language_evidence
 from runtime_safety import public_url_syntax
-from video_duration import require_video_info
+from video_duration import require_video_info, duration_seconds
 from video_selection import candidate_from_info
 
 # Qualification-only ceilings, not production acquisition defaults.
@@ -36,6 +38,7 @@ class PrimaryCaptionTrack:
     language: LanguageEvidence = field(repr=False)
     format: CaptionFormat
     kind: CandidateKind
+    locator_fingerprint: str | None = field(default=None, repr=False)
 
     def diagnostic_fields(self):
         return {"source": self.source, "group": self.language.group,
@@ -48,6 +51,7 @@ class PrimaryCaptionInventory:
     tracks: tuple[PrimaryCaptionTrack, ...] = field(repr=False)
     skipped: int
     observed_sources: tuple[str, ...]
+    duration: float | None = field(default=None, repr=False)
     status: SourceStatus = SourceStatus.PARTIAL
     policy: str = STRICT_POLICY
 
@@ -56,6 +60,43 @@ class PrimaryCaptionInventory:
                 "track_count": len(self.tracks), "skipped": self.skipped,
                 "observed_source_count": len(self.observed_sources),
                 "policy": self.policy}
+
+
+
+def _plain_locator(track):
+    """Only the simple HTTPS sidecar subset is eligible for exact rebinding.
+
+    Headers, fragments, inline data and unknown acquisition directives stay
+    preliminary. URL syntax alone is not network authorization.
+    """
+    allowed = {"ext", "url", "name", "protocol", "has_drm", "availability"}
+    if not set(track).issubset(allowed):
+        return None
+    url = track.get("url")
+    if (type(url) is not str or not url.lower().startswith("https://")
+            or len(url) > 8192 or not public_url_syntax(url)
+            or track.get("protocol") not in (None, "https")
+            or track.get("has_drm") not in (None, False)
+            or track.get("availability") not in (None, "public")):
+        return None
+    if "name" in track and (type(track["name"]) is not str or len(track["name"]) > 256):
+        return None
+    if "has_drm" in track and type(track["has_drm"]) is not bool:
+        return None
+    encoded = json.dumps(track, sort_keys=True, ensure_ascii=True,
+                         separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class ExactCaptionLocator:
+    """Private, job-local declaration for a future qualified transport only."""
+    request: DiscoveryRequest = field(repr=False)
+    track: PrimaryCaptionTrack = field(repr=False)
+    url: str = field(repr=False)
+
+    def diagnostic_fields(self):
+        return self.track.diagnostic_fields()
 
 
 def collect_primary_captions(request, info, *, current_job_id, cancelled=lambda: False):
@@ -131,10 +172,39 @@ def collect_primary_captions(request, info, *, current_job_id, cancelled=lambda:
                 kind = (CandidateKind.AUTOMATIC if source == "automatic_captions"
                         else CandidateKind.UNKNOWN)
                 tracks.append(PrimaryCaptionTrack(source, raw, index, language,
-                                                 CaptionFormat(ext), kind))
+                                                 CaptionFormat(ext), kind, _plain_locator(track)))
     tracks.sort(key=lambda row: (row.language.rank,
                                  row.kind is not CandidateKind.AUTOMATIC,
                                  row.language.code, row.track_key,
                                  _FORMATS.index(row.format.value), row.row_index))
     check()
-    return PrimaryCaptionInventory(request, tuple(tracks), skipped, tuple(observed))
+    return PrimaryCaptionInventory(request, tuple(tracks), skipped, tuple(observed),
+                                   duration_seconds(info.get("duration")))
+
+
+def revalidate_primary_caption(inventory, selected, fresh_info, *, current_job_id,
+                               cancelled=lambda: False):
+    """Bind the exact selected sidecar to a refreshed verified snapshot.
+
+    Reject changed locator, source, key, row, format, language, identity or
+    duration rather than silently substituting another declaration. No fetch,
+    download or authorization is performed. A later transport must enforce
+    the existing egress, resource and content gates independently.
+    """
+    if (type(inventory) is not PrimaryCaptionInventory
+            or type(selected) is not PrimaryCaptionTrack
+            or selected not in inventory.tracks
+            or selected.locator_fingerprint is None
+            or inventory.policy != STRICT_POLICY):
+        raise InventoryFailure("caption_revalidation_context")
+    current = collect_primary_captions(inventory.request, fresh_info,
+                                       current_job_id=current_job_id, cancelled=cancelled)
+    if current.duration != inventory.duration or selected not in current.tracks:
+        raise InventoryFailure("caption_revalidation_changed")
+    # Retrieve only the exact row and recheck its digest immediately.
+    track = fresh_info[selected.source][selected.track_key][selected.row_index]
+    if _plain_locator(track) != selected.locator_fingerprint:
+        raise InventoryFailure("caption_revalidation_changed")
+    if cancelled():
+        raise InventoryFailure("caption_inventory_cancelled")
+    return ExactCaptionLocator(inventory.request, selected, track["url"])
