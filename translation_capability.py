@@ -279,19 +279,49 @@ def _cue_mapping(cues):
     return tuple((cue.cue_id, cue.start_ms, cue.end_ms) for cue in cues)
 
 
-def translate_strict_batch(source, cues, capabilities, *, validate_leg,
-                           cancelled=lambda: False):
-    """Execute the exact strict route for one independently validated batch.
+# Qualification-only whole-document ceilings. Existing acquisition and
+# serialization byte limits, timing checks and request budgets still apply.
+MAX_DOCUMENT_CUES = 30000
+MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
 
-    Capabilities and target-aware validator must come from a trusted
-    qualification caller. No model approval, remote lookup, legacy cache,
-    glossary or artifact persistence is implied. No partial result escapes.
-    """
+
+def _document_valid(cues):
+    if (type(cues) is not tuple or not 1 <= len(cues) <= MAX_DOCUMENT_CUES
+            or any(not isinstance(c, Cue) for c in cues)
+            or len({c.cue_id for c in cues}) != len(cues)):
+        return False
+    total = 0
+    for cue in cues:
+        try:
+            total += len(cue.text.encode("utf-8", errors="strict"))
+        except UnicodeError:
+            return False
+        if total > MAX_DOCUMENT_BYTES:
+            return False
+    return True
+
+
+def _batches(cues):
+    batch = []
+    chars = 0
+    for cue in cues:
+        if batch and (len(batch) == MAX_BATCH_CUES
+                      or chars + len(cue.text) > MAX_BATCH_CHARS):
+            yield tuple(batch)
+            batch, chars = [], 0
+        batch.append(cue)
+        chars += len(cue.text)
+    if batch:
+        yield tuple(batch)
+
+
+def _execute_strict(source, cues, capabilities, *, validate_leg,
+                    cancelled, validate_document=None):
     try:
         plan = strict_caption_legs(source)
     except ValueError:
         raise StrictTranslationError("translation_invalid_language") from None
-    if (not valid_batch(cues) or type(capabilities) is not tuple
+    if (type(capabilities) is not tuple
             or len(capabilities) > MAX_LEG_CAPABILITIES
             or len({id(adapter) for adapter in capabilities}) != len(capabilities)
             or not callable(validate_leg) or not callable(cancelled)):
@@ -305,11 +335,8 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
     if not plan:
         if source.script not in ("", "Arab"):
             raise StrictTranslationError("translation_invalid_language")
-        # Original Arabic must not invoke any engine or dictionary.
         return StrictBatchResult(cues, ())
 
-    # Preflight each exact endpoint before doing inference. Do not spend
-    # resources creating an intermediate if no qualified second leg exists.
     qualified = []
     for leg in plan:
         ready_adapters = []
@@ -324,6 +351,7 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
                     and ready.status is CapabilityStatus.READY):
                 ready_adapters.append((adapter, ready))
         if not ready_adapters:
+            check()
             raise StrictTranslationError("translation_route_unavailable")
         qualified.append(tuple(ready_adapters))
 
@@ -331,31 +359,78 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
     route = []
     for leg, adapters in zip(plan, qualified):
         for adapter, ready in adapters:
+            # Start each alternate from the unchanged complete input of this
+            # leg, never reuse a prefix produced by a different engine.
+            output = []
+            output_bytes = 0
+            for batch in _batches(current):
+                check()
+                try:
+                    result = adapter.translate_bounded_batch(leg.source, leg.target, batch)
+                except Exception:
+                    break
+                check()
+                if (not isinstance(result, CapabilityResult)
+                        or result.status is not CapabilityStatus.OK
+                        or result.engine != ready.engine or result.revision != ready.revision
+                        or not valid_batch(result.cues)
+                        or _cue_mapping(result.cues) != _cue_mapping(batch)):
+                    break
+                try:
+                    output_bytes += sum(len(c.text.encode("utf-8", errors="strict"))
+                                        for c in result.cues)
+                    accepted = (output_bytes <= MAX_DOCUMENT_BYTES
+                                and validate_leg(leg, batch, result.cues) is True)
+                except Exception:
+                    accepted = False
+                check()
+                if not accepted:
+                    break
+                output.extend(result.cues)
+            else:
+                assembled = tuple(output)
+                if (_document_valid(assembled)
+                        and _cue_mapping(assembled) == _cue_mapping(current)):
+                    if validate_document is not None:
+                        try:
+                            accepted = validate_document(leg, current, assembled) is True
+                        except Exception:
+                            accepted = False
+                        check()
+                        if not accepted:
+                            continue
+                    route.append(RouteLeg(leg.source, leg.target,
+                                          ready.engine + ":" + ready.revision))
+                    current = assembled
+                    break
             check()
-            try:
-                result = adapter.translate_bounded_batch(leg.source, leg.target, current)
-            except Exception:
-                continue
-            check()
-            if (not isinstance(result, CapabilityResult)
-                    or result.status is not CapabilityStatus.OK
-                    or result.engine != ready.engine or result.revision != ready.revision
-                    or not valid_batch(result.cues)
-                    or _cue_mapping(result.cues) != _cue_mapping(current)):
-                continue
-            try:
-                accepted = validate_leg(leg, current, result.cues) is True
-            except Exception:
-                accepted = False
-            check()
-            if not accepted:
-                continue
-            route.append(RouteLeg(leg.source, leg.target,
-                                  result.engine + ":" + result.revision))
-            current = result.cues
-            break
         else:
             check()
             raise StrictTranslationError("translation_leg_failed")
     check()
     return StrictBatchResult(current, tuple(route))
+
+
+def translate_strict_batch(source, cues, capabilities, *, validate_leg,
+                           cancelled=lambda: False):
+    """Execute an independently validated batch through qualified adapters."""
+    if not valid_batch(cues) or not _document_valid(cues):
+        raise StrictTranslationError("translation_invalid_input")
+    return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
+                           cancelled=cancelled)
+
+
+def translate_strict_document(source, cues, capabilities, *, validate_leg,
+                              validate_document, cancelled=lambda: False):
+    """Translate a complete, independently validated immutable cue sequence.
+
+    Each semantic leg has one actual engine/revision for all batches.
+    Validate the assembled intermediate before the next leg. No partial
+    output, file persistence, cache, model approval or delivery is performed.
+    Original Arabic is returned unchanged; its independent input validation
+    remains the caller's responsibility. Cancellation is cooperative.
+    """
+    if not _document_valid(cues) or not callable(validate_document):
+        raise StrictTranslationError("translation_invalid_input")
+    return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
+                           validate_document=validate_document, cancelled=cancelled)
