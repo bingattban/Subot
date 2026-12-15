@@ -115,6 +115,9 @@ class AttemptCoordinatorTests(TestCase):
             result = self.run_rows((en,), sources=("a", "b"), reports=reports)
             self.assertIs(result.workflow.discovery, Discovery.INCOMPLETE)
             self.assertIs(result.workflow.stage, Stage.DELIVERY)
+            counts = result.diagnostic_fields()["source_counts"]
+            self.assertEqual(counts["complete"], 1)
+            self.assertEqual(counts[status.value if status else "missing"], 1)
         result = self.run_rows((), sources=(), reports=())
         self.assertIs(result.workflow.stage, Stage.INCOMPLETE)
 
