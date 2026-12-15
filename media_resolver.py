@@ -104,13 +104,22 @@ def resolve_primary(request, *, current_job_id, load_metadata, cancelled=lambda:
     return result(DiscoveryStatus.PRIMARY, candidate)
 
 
-def require_additive_dispatch(result, adapter):
-    """Only explicit unselected empty primary results reach the security gate.
+def require_additive_dispatch(result, adapter, *, current_request, current_job_id,
+                              cancelled=lambda: False):
+    """Only matching, active, explicitly empty requests reach qualification.
 
+    Trusted caller supplies the current request/job and cancellation state.
+    Matching context is necessary, not proof of fresh evidence or authority.
     This function grants no download/ASR permission and executes no adapter.
     All current candidates remain unqualified by the source-reviewed gate.
     """
-    if (type(result) is not DiscoveryResult or result.status is not DiscoveryStatus.EMPTY
-            or result.request.expected_identity is not None):
+    if (type(result) is not DiscoveryResult
+            or type(current_request) is not DiscoveryRequest
+            or type(current_job_id) is not str
+            or current_request.job_id != current_job_id
+            or result.request != current_request
+            or result.status is not DiscoveryStatus.EMPTY
+            or current_request.expected_identity is not None
+            or not callable(cancelled) or cancelled()):
         raise QualificationFailure()
     require_qualified_adapter(adapter)

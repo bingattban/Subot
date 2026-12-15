@@ -894,8 +894,12 @@ class SubtitleService:
                 info = ydl.extract_info(url, download=False)
         finally:
             logger.info("Video metadata attempt finished: %.2f seconds", time.monotonic()-started)
-        if not isinstance(info, dict) or not info:
+        if info is None:
             raise NoVideoMetadata("No video metadata")
+        if type(info) is not dict or not info:
+            # Malformed/ambiguous extraction is not permission to try another
+            # source. Only an explicit absence may enter the existing fallback.
+            raise RuntimeError("Invalid video metadata")
         return info
 
     def _browser_candidates(self, page):
