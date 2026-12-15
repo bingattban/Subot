@@ -21,7 +21,7 @@ MAX_ATTRIBUTES = 8
 MAX_DEPTH = 16
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _LANG = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*")
-_WRAPPERS = frozenset(("html", "head", "body", "div", "section", "p", "span"))
+_WRAPPERS = frozenset(("html", "body", "div", "section"))
 
 
 class HtmlReason(str, Enum):
