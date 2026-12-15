@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QUALIFICATION_ONLY = frozenset({
     "media_security", "media_budget", "media_workspace", "media_archive",
     "media_local", "media_manifest", "media_dns", "media_transport",
-    "media_qualification", "media_html5",
+    "media_qualification", "media_html5", "media_structured",
 })
 
 
