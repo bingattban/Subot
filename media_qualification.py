@@ -14,6 +14,7 @@ class Adapter(str, Enum):
     LOCAL_PCM = "local_pcm"
     HLS_REFERENCES = "hls_references"
     HTML5_DECLARATIONS = "html5_declarations"
+    STRUCTURED_DECLARATIONS = "structured_declarations"
     CAPTION_ARCHIVE = "caption_archive"
     OWNED_WORKSPACE = "owned_workspace"
 
@@ -48,6 +49,10 @@ _MISSING = MappingProxyType({
                                  MissingControl.RESOLVER_EGRESS,
                                  MissingControl.PROVIDER_AUTHORIZATION,
                                  MissingControl.ARTIFACT_VALIDATION),
+    Adapter.STRUCTURED_DECLARATIONS: (MissingControl.CONTROLLED_EGRESS,
+                                     MissingControl.RESOLVER_EGRESS,
+                                     MissingControl.PROVIDER_AUTHORIZATION,
+                                     MissingControl.ARTIFACT_VALIDATION),
     Adapter.CAPTION_ARCHIVE: (MissingControl.ARTIFACT_VALIDATION,),
     Adapter.OWNED_WORKSPACE: (MissingControl.STORAGE_ISOLATION,),
 })
