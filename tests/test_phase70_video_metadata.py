@@ -4,8 +4,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from threading import Lock
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, MagicMock
 import logging
+import time
 import re
 from urllib.error import HTTPError
 from video_duration import (require_duration, require_video_info, VideoDurationError,
@@ -24,16 +25,18 @@ class VideoMetadataTests(TestCase):
         tree=ast.parse((root/"subtitle_service.py").read_text())
         service=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SubtitleService")
         methods=[n for n in service.body if isinstance(n,ast.FunctionDef)
-                 and n.name in {"_get_full_video_info","get_video_info","_check_selected_identity","discover_primary_media"}]
+                 and n.name in {"_get_full_video_info","get_video_info","_check_selected_identity","discover_primary_media","_extract_video_metadata"}]
         env={"require_duration":require_duration,"require_video_info":require_video_info,
              "missing_duration":missing_duration,"VideoDurationError":VideoDurationError,
              "candidate_from_info":candidate_from_info,"_CURRENT_JOB_ID":SimpleNamespace(get=lambda:"job"),
              "runtime_events":Mock(),"logger":logging.getLogger(__name__),
              "NoVideoMetadata":type("NoVideoMetadata",(Exception,),{}),
-             "DiscoveryRequest":DiscoveryRequest,"resolve_primary":resolve_primary,"re":re}
+             "DiscoveryRequest":DiscoveryRequest,"resolve_primary":resolve_primary,"re":re,
+             "yt_dlp":SimpleNamespace(YoutubeDL=MagicMock()),"time":time,"COMMON_HEADERS":{}}
         cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=methods,decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),"<metadata>","exec"),env)
         self.no_metadata=env["NoVideoMetadata"]
+        self.extractor=env["yt_dlp"].YoutubeDL.return_value.__enter__.return_value
         self.service=env["Harness"]()
         self.service._cache_lock=Lock()
         self.service._metadata={}
@@ -190,3 +193,29 @@ class VideoMetadataTests(TestCase):
         self.assertIs(result.status,DiscoveryStatus.CANCELLED)
         self.assertIn(URL,self.service._metadata["job"])
         self.service._extract_video_metadata.assert_called_once_with(URL)
+
+    def test_real_extractor_empty_is_recoverable_but_malformed_is_terminal(self):
+        # Execute the actual service method with a mocked yt-dlp context.
+        del self.service._extract_video_metadata
+        for value in ({}, [], False, 0, "fixture"):
+            with self.subTest(value=value):
+                self.extractor.extract_info.return_value=value
+                result=self.service.discover_primary_media(URL)
+                self.assertIs(result.status,DiscoveryStatus.FAILED)
+                self.assertIsNone(self.service.get_video_info(URL))
+                self.assertNotIn(URL,self.service._metadata.get("job",{}))
+        self.service._browser_candidates.assert_not_called()
+        self.extractor.extract_info.return_value=None
+        self.assertIs(self.service.discover_primary_media(URL).status,DiscoveryStatus.EMPTY)
+        self.service._browser_candidates.return_value=()
+        self.assertIsNone(self.service.get_video_info(URL))
+        self.service._browser_candidates.assert_called_once_with(URL)
+
+    def test_real_extractor_valid_primary_unchanged_and_reused(self):
+        del self.service._extract_video_metadata
+        self.extractor.extract_info.return_value=dict(INFO)
+        first=self.service.discover_primary_media(URL)
+        self.assertIs(first.status,DiscoveryStatus.PRIMARY)
+        self.assertEqual(self.service.get_video_info(URL),{"title":"Fixture","duration":60})
+        self.extractor.extract_info.assert_called_once_with(URL,download=False)
+        self.service._browser_candidates.assert_not_called()
