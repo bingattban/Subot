@@ -32,6 +32,7 @@ from video_duration import (VideoDurationError, require_video_info, require_dura
                             direct_probe_metadata, DIRECT_PROBE_MAX_BYTES, DIRECT_PROBE_RESERVE_BYTES, missing_duration)
 from video_selection import candidate_from_info
 from media_resolver import DiscoveryRequest, resolve_primary
+from subtitle_discovery import InventoryFailure, collect_primary_captions
 from browser_client import BrowserSettings, resolve_candidates
 from smart_audio import LEGACY_FORMAT, smart_audio_enabled, smart_audio_format, audio_inventory_counts, inspect_local_audio
 from subtitle_quality import timing_parts, context_groups, usable_translation, TRANSLATION_VALIDATION_REVISION
@@ -1006,6 +1007,25 @@ class SubtitleService:
 
         return resolve_primary(request, current_job_id=_CURRENT_JOB_ID.get(),
                                load_metadata=load, cancelled=cancelled)
+
+    def inventory_primary_subtitles(self, url, expected_identity, *, cancelled=lambda: False):
+        """Inactive strict-policy inventory of existing current-job metadata.
+
+        Require a previously selected identity and cached metadata. Never
+        perform new extraction or download just to construct the inventory.
+        """
+        job = _CURRENT_JOB_ID.get()
+        request = DiscoveryRequest(job, self._normalize_url(url), expected_identity)
+        if request.expected_identity is None or not callable(cancelled):
+            raise InventoryFailure("caption_inventory_context")
+        if cancelled():
+            raise InventoryFailure("caption_inventory_cancelled")
+        with self._cache_lock:
+            info = self._metadata.get(job, {}).get(request.url)
+        if info is None:
+            raise InventoryFailure("caption_inventory_missing")
+        return collect_primary_captions(request, info, current_job_id=_CURRENT_JOB_ID.get(),
+                                        cancelled=cancelled)
 
     def get_video_info(self, url, expected_identity=None):
         try:

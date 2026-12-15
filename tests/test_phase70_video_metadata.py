@@ -13,6 +13,7 @@ from video_duration import (require_duration, require_video_info, VideoDurationE
                             direct_probe_metadata, missing_duration)
 from video_selection import candidate_from_info
 from media_resolver import DiscoveryRequest, DiscoveryStatus, resolve_primary
+from subtitle_discovery import InventoryFailure, collect_primary_captions
 
 URL = "https://example.com/fixture.mp4"
 INFO = {"id":"fixture","extractor_key":"Generic","duration":60,"title":"Fixture",
@@ -25,14 +26,15 @@ class VideoMetadataTests(TestCase):
         tree=ast.parse((root/"subtitle_service.py").read_text())
         service=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SubtitleService")
         methods=[n for n in service.body if isinstance(n,ast.FunctionDef)
-                 and n.name in {"_get_full_video_info","get_video_info","_check_selected_identity","discover_primary_media","_extract_video_metadata"}]
+                 and n.name in {"_get_full_video_info","get_video_info","_check_selected_identity","discover_primary_media","_extract_video_metadata","inventory_primary_subtitles"}]
         env={"require_duration":require_duration,"require_video_info":require_video_info,
              "missing_duration":missing_duration,"VideoDurationError":VideoDurationError,
              "candidate_from_info":candidate_from_info,"_CURRENT_JOB_ID":SimpleNamespace(get=lambda:"job"),
              "runtime_events":Mock(),"logger":logging.getLogger(__name__),
              "NoVideoMetadata":type("NoVideoMetadata",(Exception,),{}),
              "DiscoveryRequest":DiscoveryRequest,"resolve_primary":resolve_primary,"re":re,
-             "yt_dlp":SimpleNamespace(YoutubeDL=MagicMock()),"time":time,"COMMON_HEADERS":{}}
+             "yt_dlp":SimpleNamespace(YoutubeDL=MagicMock()),"time":time,"COMMON_HEADERS":{},
+             "InventoryFailure":InventoryFailure,"collect_primary_captions":collect_primary_captions}
         cls=ast.ClassDef(name="Harness",bases=[],keywords=[],body=methods,decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),"<metadata>","exec"),env)
         self.no_metadata=env["NoVideoMetadata"]
@@ -219,3 +221,30 @@ class VideoMetadataTests(TestCase):
         self.assertEqual(self.service.get_video_info(URL),{"title":"Fixture","duration":60})
         self.extractor.extract_info.assert_called_once_with(URL,download=False)
         self.service._browser_candidates.assert_not_called()
+
+    def test_primary_caption_inventory_uses_existing_job_cache_only(self):
+        self.reset(subtitles={"en":[{"ext":"srt","url":URL}]},
+                   automatic_captions={"ar":[{"ext":"vtt","url":URL}]})
+        first=self.service.discover_primary_media(URL)
+        inventory=self.service.inventory_primary_subtitles(URL,first.candidate.identity)
+        self.assertEqual([row.language.group for row in inventory.tracks],["ar","en"])
+        self.service._extract_video_metadata.assert_called_once_with(URL)
+        self.service._browser_candidates.assert_not_called()
+
+    def test_primary_caption_inventory_missing_cache_or_changed_identity(self):
+        self.reset()
+        identity=candidate_from_info(INFO,URL).identity
+        with self.assertRaisesRegex(InventoryFailure,"^caption_inventory_missing$"):
+            self.service.inventory_primary_subtitles(URL,identity)
+        self.service._extract_video_metadata.assert_not_called()
+        self.service.discover_primary_media(URL)
+        with self.assertRaisesRegex(InventoryFailure,"^caption_inventory_identity$"):
+            self.service.inventory_primary_subtitles(URL,"a"*64)
+        self.service._extract_video_metadata.assert_called_once_with(URL)
+
+    def test_primary_caption_inventory_cancelled_before_read(self):
+        self.reset()
+        identity=candidate_from_info(INFO,URL).identity
+        with self.assertRaisesRegex(InventoryFailure,"^caption_inventory_cancelled$"):
+            self.service.inventory_primary_subtitles(URL,identity,cancelled=lambda:True)
+        self.service._extract_video_metadata.assert_not_called()
