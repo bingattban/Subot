@@ -6,10 +6,13 @@ unchanged. Only diagnostic_fields() is approved for diagnostic serialization.
 """
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from collections import deque
+from itertools import groupby
 
 from language_policy import STRICT_POLICY
 from media_contracts import (MediaIdentity, CaptionCandidate, ValidatedArtifact,
-                             EvidenceStatus, SourceStatus)
+                             EvidenceStatus, SourceStatus, RankingEvidence,
+                             rank_admitted_candidates)
 from translation_capability import strict_caption_legs
 
 
@@ -186,3 +189,159 @@ class CaptionWorkflow:
         return {"path": self.identity.path.value, "stage": self.stage.value,
                 "discovery": self.discovery.value, "attempts": self.attempts,
                 "policy": STRICT_POLICY}
+
+
+# Qualification-only ceilings; no change to live request limits.
+MAX_ATTEMPT_INVENTORY = 4096
+MAX_ATTEMPT_SOURCES = 128
+
+
+class CandidateRejected(RuntimeError):
+    """Explicit recoverable candidate failure from a qualified adapter.
+
+    Exception text is never recorded or returned by the coordinator.
+    """
+
+
+@dataclass(frozen=True)
+class AttemptOutcome:
+    workflow: CaptionWorkflow
+    failed: int
+    lower_language_fallback: bool = False
+    coverage: tuple[tuple[str, SourceStatus | None], ...] = field(default=(), repr=False)
+
+    def diagnostic_fields(self):
+        counts = {status.value: 0 for status in SourceStatus}
+        counts["missing"] = 0
+        for _, status in self.coverage:
+            counts[status.value if status is not None else "missing"] += 1
+        return {**self.workflow.diagnostic_fields(), "failed": self.failed,
+                "lower_language_fallback": self.lower_language_fallback,
+                "alternate_candidate": self.workflow.attempts > 1,
+                "source_counts": counts}
+
+
+def _attempt_source_id(value):
+    return (type(value) is str and 0 < len(value) <= 120 and bool(value.strip())
+            and all(ord(c) >= 32 and ord(c) != 127 for c in value))
+
+
+def _attempt_order(rows):
+    """Round-robin sources within a language and provenance tier.
+
+    Preserve the existing deterministic quality order inside each queue.
+    Distinct formats, releases and track IDs are not conflated.
+    """
+    ranked = rank_admitted_candidates(rows)
+    for _, group in groupby(ranked, key=lambda row:
+                            (row.candidate.language.rank, row.candidate.kind)):
+        queues = {}
+        for row in group:
+            queues.setdefault(row.candidate.source_id, deque()).append(row)
+        while queues:
+            for source in tuple(queues):
+                yield queues[source].popleft()
+                if not queues[source]:
+                    del queues[source]
+
+
+def coordinate_caption_attempts(identity, rows, expected_sources, source_reports, *,
+                                validate, translate, finalize,
+                                max_attempts=12, cancelled=lambda: False):
+    """Inactive shared bounded coordinator for independently admitted evidence.
+
+    The caller must enumerate the applicable sources and supply trustworthy
+    coverage, access/identity/timing admission and qualified adapter callbacks.
+    Missing source reports are incomplete; empty expected coverage is not
+    proof of absence. No discovery, network, ASR, cache or delivery is performed
+    here. Translation receives the exact required plan, but operational
+    per-leg validation and engine qualification remain external.
+
+    validate(candidate) -> validated payload
+    translate(candidate, payload, planned_legs) -> translated payload
+    finalize(candidate, payload) -> independently validated Arabic artifact
+    CandidateRejected is recoverable; unexpected exceptions fail closed.
+    Cancellation is cooperative between callbacks, not a timeout mechanism.
+    """
+    workflow = CaptionWorkflow(identity)
+    if (type(rows) is not tuple or len(rows) > MAX_ATTEMPT_INVENTORY
+            or any(not isinstance(row, RankingEvidence) for row in rows)
+            or type(expected_sources) is not tuple
+            or len(expected_sources) > MAX_ATTEMPT_SOURCES
+            or any(not _attempt_source_id(s) for s in expected_sources)
+            or len(set(expected_sources)) != len(expected_sources)
+            or type(source_reports) is not tuple
+            or len(source_reports) > MAX_ATTEMPT_SOURCES
+            or type(max_attempts) is not int or not 1 <= max_attempts <= 50
+            or not all(callable(fn) for fn in (validate, translate, finalize, cancelled))):
+        raise ValueError("Invalid attempt inventory")
+    if cancelled():
+        return AttemptOutcome(workflow.cancel(), 0)
+    reports = {}
+    for report in source_reports:
+        if (type(report) is not tuple or len(report) != 2
+                or not _attempt_source_id(report[0])
+                or report[0] not in expected_sources or report[0] in reports
+                or not isinstance(report[1], SourceStatus)):
+            raise ValueError("Invalid source coverage")
+        reports[report[0]] = report[1]
+    coverage = tuple((source, reports.get(source)) for source in expected_sources)
+    # Conflicting duplicate ranking evidence is not silently promoted.
+    unique = {}
+    for row in rows:
+        if cancelled():
+            return AttemptOutcome(workflow.cancel(), 0, coverage=coverage)
+        candidate = row.candidate
+        if (candidate.identity != identity
+                or reports.get(candidate.source_id) is not candidate.source_status):
+            raise ValueError("Inconsistent attempt evidence")
+        if candidate in unique and unique[candidate] != row:
+            raise ValueError("Conflicting duplicate evidence")
+        unique[candidate] = row
+    complete = bool(expected_sources) and all(
+        reports.get(source) is SourceStatus.COMPLETE for source in expected_sources)
+    workflow = workflow.discovered(Discovery.COMPLETE if complete else Discovery.INCOMPLETE)
+    failed = 0
+    first_rank = None
+    for row in _attempt_order(tuple(unique.values())):
+        if cancelled():
+            return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+        if workflow.attempts >= max_attempts:
+            return AttemptOutcome(workflow.budget_exhausted(), failed, coverage=coverage)
+        candidate = row.candidate
+        if first_rank is None:
+            first_rank = candidate.language.rank
+        workflow = workflow.select(candidate)
+        try:
+            payload = validate(candidate)
+            if cancelled():
+                return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+            if payload is None:
+                raise CandidateRejected()
+            workflow = workflow.validated()
+            if workflow.stage is Stage.TRANSLATING:
+                payload = translate(candidate, payload, strict_caption_legs(candidate.language))
+                if cancelled():
+                    return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+                if payload is None:
+                    raise CandidateRejected()
+                workflow = workflow.translated()
+            artifact = finalize(candidate, payload)
+            if cancelled():
+                return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+            if not strict_artifact_ready(artifact) or artifact.candidate != candidate:
+                raise CandidateRejected()
+            workflow = workflow.final_validated(artifact)
+        except CandidateRejected:
+            failed += 1
+            workflow = workflow.reject_candidate()
+            if cancelled():
+                return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+            continue
+        except Exception:
+            # Do not turn an internal adapter defect into proven exhaustion.
+            return AttemptOutcome(workflow.cancel() if cancelled() else workflow.fail(), failed, coverage=coverage)
+        return AttemptOutcome(workflow, failed, candidate.language.rank > first_rank, coverage)
+    if cancelled():
+        return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
+    return AttemptOutcome(workflow.finish_inventory(), failed, coverage=coverage)
