@@ -192,6 +192,14 @@ def inspect_html5_declarations(policy, parent, body, *, budget):
                      for c in text), HtmlReason.INVALID)
         parser = _Declarations(policy, parent, budget)
         parser.feed(text)
+        # HTMLParser.close() is a tolerant EOF recovery operation, not a
+        # validity check. Some interpreter versions silently discard an
+        # incomplete token instead of emitting a handle_data callback.
+        # Check the CPython parser's pending-input buffer before recovery;
+        # an unknown implementation without this buffer fails closed.
+        pending = getattr(parser, "rawdata", None)
+        _require(type(pending) is str and not pending.strip())
         parser.close()
+        _require(getattr(parser, "rawdata", None) == "")
         budget.remaining_seconds()
         return parser.result()

@@ -1,5 +1,6 @@
 """Original synthetic HTML5 fixtures: no network, browser or downloaded media."""
 from unittest import TestCase
+from unittest.mock import patch
 
 from media_budget import BudgetFailure, BudgetLimits, BudgetReason, JobBudget
 from media_contracts import SourceStatus
@@ -132,6 +133,30 @@ class Html5DeclarationsTests(TestCase):
         with self.assertRaises(BudgetFailure) as caught:
             self.parse(text, job)
         self.assertIs(caught.exception.reason, BudgetReason.CANCELLED)
+
+    def test_truncated_eof_tokens_fail_closed(self):
+        prefix = '<video id="v" src="/a"></video>'
+        for tail in ("<script", "<", "</div", "<!--unfinished", "<!doctype",
+                     '<?broken', '<track src="/x', '&unfinished'):
+            with self.subTest(tail=tail):
+                self.reject(prefix + tail, HtmlReason.STRUCTURE)
+
+    def test_complete_comment_and_trailing_whitespace_remain_valid(self):
+        result = self.parse('<video id="v" src="/a"></video><!--complete--> \r\n\t')
+        self.assertIs(result.status, SourceStatus.PARTIAL)
+        self.assertEqual(result.target.url, "https://media.example.com/a")
+
+    def test_incomplete_buffer_rejected_before_tolerant_close(self):
+        body = '<video id="v" src="/a"></video><script'
+        job = self.budget()
+        with patch("media_html5._Declarations.close") as close:
+            with self.assertRaises(HtmlFailure) as caught:
+                self.parse(body, job)
+            self.assertIs(caught.exception.reason, HtmlReason.STRUCTURE)
+            close.assert_not_called()
+        self.assertEqual(job.snapshot()["used"]["parser_units"], len(body))
+        self.assertEqual(job.snapshot()["used"]["attempts"], 1)
+        self.assertEqual(job.snapshot()["active"], 0)
 
     def test_adapter_denied_and_manifests(self):
         with self.assertRaises(QualificationFailure):
