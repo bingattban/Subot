@@ -6,7 +6,7 @@ from language_policy import STRICT_POLICY, STRICT_PRIORITY
 from media_contracts import CandidateKind, SourceStatus
 from media_resolver import DiscoveryRequest
 from subtitle_discovery import (InventoryFailure, MAX_TRACK_KEYS, MAX_TRACK_ROWS,
-                                collect_primary_captions)
+                                collect_primary_captions, revalidate_primary_caption)
 from video_duration import VideoDurationError
 from video_selection import candidate_from_info
 from runtime_safety import FINGERPRINT_FILES
@@ -109,3 +109,53 @@ class PrimaryCaptionInventoryTests(TestCase):
                 self.assertNotIn(secret, value)
         self.assertIn("subtitle_discovery.py", FINGERPRINT_FILES)
         self.assertIn("subtitle_discovery.py", MANAGED)
+
+
+    def test_exact_revalidation_preserves_source_key_row_and_format(self):
+        info = dict(INFO, subtitles={"ar-SA": [track("vtt"), track("srt")]},
+                    automatic_captions={"ar-SA": [track("srt")]})
+        inventory = collect_primary_captions(self.request, info, current_job_id="fixture-job")
+        selected = next(row for row in inventory.tracks
+                        if row.source == "subtitles" and row.format.value == "srt")
+        result = revalidate_primary_caption(inventory, selected, info,
+                                            current_job_id="fixture-job")
+        self.assertEqual(result.track, selected)
+        self.assertEqual(result.url, info["subtitles"]["ar-SA"][1]["url"])
+        self.assertEqual(result.track.row_index, 1)
+        for value in (repr(result), repr(selected), str(result.diagnostic_fields())):
+            self.assertNotIn("fixture-private", value)
+            self.assertNotIn("https://", value)
+
+    def test_exact_revalidation_rejects_refresh_changes(self):
+        original = dict(INFO, subtitles={"ar": [track("srt"), track("vtt")]})
+        inventory = collect_primary_captions(self.request, original, current_job_id="fixture-job")
+        selected = inventory.tracks[0]
+        for fresh in (dict(original, duration=61),
+                      dict(original, subtitles={"ar": [track("vtt"), track("srt")]}),
+                      dict(original, subtitles={"ar": [track("srt", url="https://media.example.com/changed")]}),
+                      dict(original, subtitles={"ar": [track("srt", http_headers={"Referer": URL})]})):
+            with self.subTest(fresh=fresh):
+                with self.assertRaisesRegex(InventoryFailure, "^caption_revalidation_changed$"):
+                    revalidate_primary_caption(inventory, selected, fresh, current_job_id="fixture-job")
+        with self.assertRaisesRegex(InventoryFailure, "^caption_inventory_identity$"):
+            revalidate_primary_caption(inventory, selected, dict(original, id="other"),
+                                       current_job_id="fixture-job")
+        with self.assertRaisesRegex(InventoryFailure, "^caption_inventory_context$"):
+            revalidate_primary_caption(inventory, selected, original, current_job_id="other")
+        with self.assertRaisesRegex(InventoryFailure, "^caption_inventory_cancelled$"):
+            revalidate_primary_caption(inventory, selected, original, current_job_id="fixture-job",
+                                       cancelled=lambda: True)
+
+    def test_unqualified_locator_is_preliminary_only(self):
+        for declaration in ({"ext": "vtt", "data": "WEBVTT"},
+                            track(http_headers={"Referer": URL}),
+                            track(protocol="m3u8_native"),
+                            track(url="http://media.example.com/caption")):
+            with self.subTest(declaration=declaration):
+                info = dict(INFO, subtitles={"ar": [declaration]})
+                inventory = collect_primary_captions(self.request, info, current_job_id="fixture-job")
+                self.assertEqual(len(inventory.tracks), 1)
+                self.assertIsNone(inventory.tracks[0].locator_fingerprint)
+                with self.assertRaisesRegex(InventoryFailure, "^caption_revalidation_context$"):
+                    revalidate_primary_caption(inventory, inventory.tracks[0], info,
+                                               current_job_id="fixture-job")
