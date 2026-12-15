@@ -148,6 +148,7 @@ class _Declarations(HTMLParser):
 
     def handle_data(self, data):
         self._event()
+        _require("<" not in data and ">" not in data)
         _require("video" not in self.stack or not data.strip())
 
     def handle_comment(self, data):
@@ -187,7 +188,8 @@ def inspect_html5_declarations(policy, parent, body, *, budget):
             text = body.decode("utf-8")
         except UnicodeError:
             raise HtmlFailure(HtmlReason.INVALID) from None
-        _require(all(c in "\t\r\n" or 32 <= ord(c) != 127 for c in text), HtmlReason.INVALID)
+        _require(all(c in "\t\r\n" or (ord(c) >= 32 and not 127 <= ord(c) <= 159)
+                     for c in text), HtmlReason.INVALID)
         parser = _Declarations(policy, parent, budget)
         parser.feed(text)
         parser.close()
