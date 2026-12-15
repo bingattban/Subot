@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 
 from media_qualification import Adapter, QualificationFailure
 from media_resolver import (
-    DiscoveryRequest, DiscoveryStatus, require_additive_dispatch, resolve_primary,
+    DiscoveryRequest, DiscoveryResult, DiscoveryStatus, require_additive_dispatch, resolve_primary,
 )
 from runtime_safety import FINGERPRINT_FILES
 from tools.publish_space import MANAGED
@@ -26,6 +26,59 @@ class PrimaryResolverTests(TestCase):
                                current_job_id="fixture-job", load_metadata=self.loader,
                                **kwargs)
 
+    def require_dispatch(self, result, adapter):
+        return require_additive_dispatch(result, adapter, current_request=result.request,
+                                         current_job_id="fixture-job")
+
+    def test_gate_reaches_qualification_only_for_current_explicit_empty(self):
+        self.loader.return_value = None
+        result = self.resolve()
+        with patch("media_resolver.require_qualified_adapter",
+                   side_effect=QualificationFailure()) as gate:
+            with self.assertRaises(QualificationFailure):
+                self.require_dispatch(result, Adapter.HTTPS_METADATA)
+            gate.assert_called_once_with(Adapter.HTTPS_METADATA)
+
+    def test_gate_rejects_cross_job_and_cross_url_before_qualification(self):
+        self.loader.return_value = None
+        result = self.resolve()
+        other_job = DiscoveryRequest("other", self.url)
+        other_url = DiscoveryRequest("fixture-job", "https://media.example.com/other")
+        with patch("media_resolver.require_qualified_adapter") as gate:
+            for request, job in ((other_job, "other"), (other_url, "fixture-job"),
+                                 (self.request, "other"), (None, "fixture-job")):
+                with self.subTest(job=job):
+                    with self.assertRaises(QualificationFailure):
+                        require_additive_dispatch(result, Adapter.HTTPS_METADATA,
+                                                  current_request=request, current_job_id=job)
+            gate.assert_not_called()
+
+    def test_gate_rejects_cancelled_request_before_qualification(self):
+        self.loader.return_value = None
+        result = self.resolve()
+        with patch("media_resolver.require_qualified_adapter") as gate:
+            for cancelled in (lambda: True, None):
+                with self.assertRaises(QualificationFailure):
+                    require_additive_dispatch(result, Adapter.HTTPS_METADATA,
+                                              current_request=self.request,
+                                              current_job_id="fixture-job", cancelled=cancelled)
+            gate.assert_not_called()
+
+    def test_gate_never_considers_terminal_status_or_selected_empty(self):
+        selected = DiscoveryRequest("fixture-job", self.url, "a" * 64)
+        with patch("media_resolver.require_qualified_adapter") as gate:
+            for status in DiscoveryStatus:
+                if status in (DiscoveryStatus.PRIMARY, DiscoveryStatus.EMPTY):
+                    continue
+                with self.subTest(status=status):
+                    with self.assertRaises(QualificationFailure):
+                        self.require_dispatch(DiscoveryResult(self.request, status),
+                                              Adapter.HTTPS_METADATA)
+            with self.assertRaises(QualificationFailure):
+                self.require_dispatch(DiscoveryResult(selected, DiscoveryStatus.EMPTY),
+                                      Adapter.HTTPS_METADATA)
+            gate.assert_not_called()
+
     def test_primary_result_and_private_diagnostics(self):
         result = self.resolve()
         self.assertIs(result.status, DiscoveryStatus.PRIMARY)
@@ -36,7 +89,7 @@ class PrimaryResolverTests(TestCase):
             self.assertNotIn("fixture-secret", text)
             self.assertNotIn("fixture-job", text)
         with self.assertRaises(QualificationFailure):
-            require_additive_dispatch(result, Adapter.HTTPS_METADATA)
+            self.require_dispatch(result, Adapter.HTTPS_METADATA)
 
     def test_explicit_empty_still_cannot_dispatch_unqualified_adapter(self):
         self.loader.return_value = None
@@ -44,7 +97,7 @@ class PrimaryResolverTests(TestCase):
         self.assertIs(result.status, DiscoveryStatus.EMPTY)
         for adapter in Adapter:
             with self.assertRaises(QualificationFailure):
-                require_additive_dispatch(result, adapter)
+                self.require_dispatch(result, adapter)
         self.loader.assert_called_once()
 
     def test_refusal_is_terminal_even_if_cancelled_after_loader(self):
@@ -56,7 +109,7 @@ class PrimaryResolverTests(TestCase):
                 self.assertIs(result.status, DiscoveryStatus.REFUSED)
                 self.assertNotIn("fixture-secret", repr(result))
                 with self.assertRaises(QualificationFailure):
-                    require_additive_dispatch(result, Adapter.HTTPS_METADATA)
+                    self.require_dispatch(result, Adapter.HTTPS_METADATA)
 
     def test_unsupported_and_ambiguous_failures_never_fallback(self):
         for detail, status in (("metadata_unsupported_extractor", DiscoveryStatus.UNSUPPORTED),
@@ -68,7 +121,7 @@ class PrimaryResolverTests(TestCase):
                     result = self.resolve()
                 self.assertIs(result.status, status)
                 with self.assertRaises(QualificationFailure):
-                    require_additive_dispatch(result, Adapter.HTTPS_METADATA)
+                    self.require_dispatch(result, Adapter.HTTPS_METADATA)
 
     def test_selected_identity_must_match_and_empty_is_blocked(self):
         identity = hashlib.sha256(("generic\0fixture-id\0" + self.url).encode()).hexdigest()
@@ -89,7 +142,7 @@ class PrimaryResolverTests(TestCase):
                 result = self.resolve()
                 self.assertIs(result.status, DiscoveryStatus.BLOCKED)
                 with self.assertRaises(QualificationFailure):
-                    require_additive_dispatch(result, Adapter.LOCAL_PCM)
+                    self.require_dispatch(result, Adapter.LOCAL_PCM)
         self.loader.side_effect = VideoDurationError("fixture-secret")
         self.assertIs(self.resolve().status, DiscoveryStatus.BLOCKED)
 
