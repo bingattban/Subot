@@ -8,7 +8,8 @@ from unittest.mock import Mock
 
 from caption_workflow import (CandidateRejected, Discovery, Stage,
                               MAX_ATTEMPT_INVENTORY, coordinate_caption_attempts,
-                              stage_strict_srt, strict_artifact_ready)
+                              strict_artifact_ready)
+from media_workspace import stage_strict_srt
 from media_contracts import (CaptionCandidate, CaptionFormat, CandidateKind,
                              DurationEvidence, EvidenceStatus, MediaIdentity,
                              RankingEvidence, RequestPath, RouteLeg, SourceStatus,
