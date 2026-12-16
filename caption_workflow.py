@@ -8,17 +8,12 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from collections import deque
 from itertools import groupby
-from contextlib import contextmanager
-import hashlib
-import re
-from pathlib import Path
 
 from language_policy import STRICT_POLICY
-from media_contracts import (MediaIdentity, CaptionCandidate, ValidatedArtifact, RouteLeg,
+from media_contracts import (MediaIdentity, CaptionCandidate, ValidatedArtifact,
                              EvidenceStatus, SourceStatus, RankingEvidence,
                              rank_admitted_candidates)
-from translation_capability import (strict_caption_legs, StrictBatchResult,
-                                    _document_valid, _cue_mapping)
+from translation_capability import strict_caption_legs
 
 
 class Discovery(str, Enum):
@@ -350,99 +345,3 @@ def coordinate_caption_attempts(identity, rows, expected_sources, source_reports
     if cancelled():
         return AttemptOutcome(workflow.cancel(), failed, coverage=coverage)
     return AttemptOutcome(workflow.finish_inventory(), failed, coverage=coverage)
-
-
-@dataclass(frozen=True)
-class StagedCaption:
-    artifact: ValidatedArtifact
-    path: Path = field(repr=False)
-
-
-def _srt_stamp(milliseconds):
-    hours, remaining = divmod(milliseconds, 3600000)
-    minutes, remaining = divmod(remaining, 60000)
-    seconds, fraction = divmod(remaining, 1000)
-    if hours > 999:
-        raise CandidateRejected("caption_srt_timing")
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{fraction:03d}"
-
-
-def _strict_srt_bytes(cues):
-    """Canonical UTF-8 SRT without silent repair or lost cue identifiers."""
-    from subtitle_download import MAX_SRT
-    if not _document_valid(cues):
-        raise CandidateRejected("caption_srt_cues")
-    chunks = []
-    size = 0
-    for cue in cues:
-        if (cue.cue_id > 999999999
-                or any(ord(ch) < 32 and ch not in "\n\t" or ord(ch) == 127
-                       for ch in cue.text)
-                or any(not line.strip() for line in cue.text.split("\n"))):
-            raise CandidateRejected("caption_srt_content")
-        data = (f"{cue.cue_id}\n{_srt_stamp(cue.start_ms)} --> "
-                f"{_srt_stamp(cue.end_ms)}\n{cue.text}\n").encode("utf-8")
-        size += len(data) + bool(chunks)
-        if size > MAX_SRT:
-            raise CandidateRejected("caption_srt_size")
-        chunks.append(data)
-    return b"\n".join(chunks)
-
-
-@contextmanager
-def stage_strict_srt(parent, budget, candidate, original, result, *, validate_final):
-    """Qualification-only private staging of a complete Arabic SRT.
-
-    Trusted caller supplies independently admitted candidate, original complete
-    validated cues and actual strict translation result. The final validator
-    must independently verify source completeness, identity, language,
-    semantic/format preservation and timing against original evidence.
-    The existing SRT validator must return identical bytes (no repairs).
-    The private workspace owns the file, enforces byte/deadline accounting
-    and cleans it on exit. No public destination, cache or delivery occurs.
-    Only use the returned path within this context; no atomic publication
-    to a shared destination is implied.
-    """
-    from media_budget import JobBudget, Resource
-    from media_workspace import owned_workspace
-    from providers import ProviderError
-    from subtitle_download import validate_srt
-
-    if (type(budget) is not JobBudget or not isinstance(candidate, CaptionCandidate)
-            or candidate.policy != STRICT_POLICY or type(result) is not StrictBatchResult
-            or not callable(validate_final) or not _document_valid(original)
-            or not _document_valid(result.cues)
-            or _cue_mapping(original) != _cue_mapping(result.cues)
-            or type(result.route) is not tuple
-            or any(not isinstance(leg, RouteLeg)
-                   or not re.fullmatch(r"(?:opus|argos):[0-9a-f]{64}", leg.engine_reference)
-                   for leg in result.route)):
-        raise CandidateRejected("caption_srt_evidence")
-    if candidate.language.group == "ar" and result.cues != original:
-        raise CandidateRejected("caption_srt_identity")
-    budget.remaining_seconds()
-    data = _strict_srt_bytes(result.cues)
-    language = result.route[-1].target if result.route else candidate.language
-    try:
-        artifact = ValidatedArtifact(candidate, hashlib.sha256(data).hexdigest(),
-                                     len(result.cues), language, result.route,
-                                     SourceStatus.COMPLETE)
-    except ValueError:
-        raise CandidateRejected("caption_srt_evidence") from None
-    if not strict_artifact_ready(artifact):
-        raise CandidateRejected("caption_srt_evidence")
-    budget.charge({Resource.ATTEMPTS: 1, Resource.PARSER_UNITS: len(data)})
-    try:
-        checked = validate_srt(data, language.code)
-    except ProviderError:
-        raise CandidateRejected("caption_srt_validation") from None
-    if checked != data:
-        raise CandidateRejected("caption_srt_changed")
-    # Do not catch budget/cancellation or internal validator defects as
-    # recoverable candidate failures. False is an explicit rejection.
-    if validate_final(candidate, original, result, data) is not True:
-        raise CandidateRejected("caption_srt_validation")
-    budget.remaining_seconds()
-    with owned_workspace(parent, budget) as workspace:
-        path = workspace.write("caption.srt", data)
-        yield StagedCaption(artifact, path)
