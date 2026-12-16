@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 from providers import strict_language_evidence
 from translation_capability import (ARABIC, ENGLISH, CapabilityResult, CapabilityStatus,
-                                    Cue, StrictTranslationError, translate_strict_batch)
+                                    Cue, StrictTranslationError, translate_strict_batch,
+                                    translate_strict_document, MAX_BATCH_CUES,
+                                    MAX_DOCUMENT_BYTES)
 
 REV = "a" * 64
 FRENCH = strict_language_evidence("fr")
@@ -89,3 +91,88 @@ class StrictBatchTests(TestCase):
         with self.assertRaisesRegex(StrictTranslationError, "^translation_cancelled$"):
             translate_strict_batch(FRENCH, CUES, (first,), validate_leg=lambda *x: True,
                                    cancelled=lambda: True)
+
+
+class StrictDocumentTests(TestCase):
+    @staticmethod
+    def document():
+        return tuple(Cue(i, i * 1000, i * 1000 + 500, "Bonjour")
+                     for i in range(MAX_BATCH_CUES + 1))
+
+    @staticmethod
+    def engine(source, target, text, engine="argos", revision=REV):
+        item = adapter(source, target, (), engine=engine, revision=revision)
+        item.translate_bounded_batch.side_effect = lambda s, t, cues: CapabilityResult(
+            CapabilityStatus.OK, engine, revision,
+            tuple(replace(cue, text=text) for cue in cues))
+        return item
+
+    def test_complete_pivot_validates_entire_intermediate_before_second_leg(self):
+        original = self.document()
+        first = self.engine(FRENCH, ENGLISH, "Hello")
+        second = self.engine(ENGLISH, ARABIC, "مرحبا", engine="opus")
+        events = []
+
+        def validate_document(leg, before, after):
+            events.append((leg.target, len(after)))
+            if leg.target == ENGLISH:
+                second.translate_bounded_batch.assert_not_called()
+                self.assertTrue(all(c.text == "Hello" for c in after))
+            return True
+
+        result = translate_strict_document(FRENCH, original, (first, second),
+                                           validate_leg=lambda *args: True,
+                                           validate_document=validate_document)
+        self.assertEqual(events, [(ENGLISH, len(original)), (ARABIC, len(original))])
+        self.assertEqual(first.translate_bounded_batch.call_count, 2)
+        self.assertEqual(second.translate_bounded_batch.call_count, 2)
+        self.assertEqual([c.cue_id for c in result.cues], [c.cue_id for c in original])
+        self.assertEqual([c.start_ms for c in result.cues], [c.start_ms for c in original])
+        self.assertTrue(all(c.text == "مرحبا" for c in result.cues))
+        self.assertEqual(len(result.route), 2)
+
+    def test_failed_later_batch_restarts_only_failed_leg_without_mixing(self):
+        original = self.document()
+        first = self.engine(FRENCH, ENGLISH, "Hello")
+        primary = self.engine(ENGLISH, ARABIC, "مرحبا", engine="opus")
+        primary.translate_bounded_batch.side_effect = [
+            CapabilityResult(CapabilityStatus.OK, "opus", REV,
+                             tuple(replace(c, text="مرحبا") for c in original[:-1])),
+            CapabilityResult(CapabilityStatus.ENGINE_FAILED)]
+        alternate = self.engine(ENGLISH, ARABIC, "أهلا", revision="b" * 64)
+        result = translate_strict_document(FRENCH, original, (first, primary, alternate),
+                                           validate_leg=lambda *args: True,
+                                           validate_document=lambda *args: True)
+        self.assertEqual(first.translate_bounded_batch.call_count, 2)
+        self.assertEqual(alternate.translate_bounded_batch.call_count, 2)
+        self.assertTrue(all(c.text == "أهلا" for c in result.cues))
+        self.assertEqual(result.route[-1].engine_reference, "argos:" + "b" * 64)
+        self.assertEqual(alternate.translate_bounded_batch.call_args_list[0].args[2][0].text,
+                         "Hello")
+
+    def test_document_rejection_bounds_cancellation_and_original_arabic(self):
+        original = self.document()
+        first = self.engine(FRENCH, ENGLISH, "Hello")
+        second = self.engine(ENGLISH, ARABIC, "مرحبا", engine="opus")
+        with self.assertRaisesRegex(StrictTranslationError, "^translation_leg_failed$"):
+            translate_strict_document(FRENCH, original, (first, second),
+                                       validate_leg=lambda *args: True,
+                                       validate_document=lambda *args: False)
+        second.translate_bounded_batch.assert_not_called()
+        validator = Mock(return_value=True)
+        arabic = tuple(replace(c, text="نص عربي") for c in original)
+        result = translate_strict_document(ARABIC, arabic, (), validate_leg=validator,
+                                           validate_document=validator)
+        self.assertIs(result.cues, arabic)
+        validator.assert_not_called()
+        oversize = tuple(Cue(i, i * 1000, i * 1000 + 500, "a" * 16000)
+                         for i in range(MAX_DOCUMENT_BYTES // 16000 + 1))
+        for invalid in (original + (original[0],), oversize,
+                        (replace(original[0], text="\ud800"),)):
+            with self.assertRaisesRegex(StrictTranslationError, "^translation_invalid_input$"):
+                translate_strict_document(ARABIC, invalid, (), validate_leg=validator,
+                                           validate_document=validator)
+        with self.assertRaisesRegex(StrictTranslationError, "^translation_cancelled$"):
+            translate_strict_document(FRENCH, original, (first, second),
+                                       validate_leg=validator, validate_document=validator,
+                                       cancelled=lambda: True)
