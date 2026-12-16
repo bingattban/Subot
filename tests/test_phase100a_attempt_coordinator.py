@@ -1,16 +1,22 @@
 """Offline orchestration tests; callbacks are synthetic, not engine approval."""
 from dataclasses import replace
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 
 from caption_workflow import (CandidateRejected, Discovery, Stage,
-                              MAX_ATTEMPT_INVENTORY, coordinate_caption_attempts)
+                              MAX_ATTEMPT_INVENTORY, coordinate_caption_attempts,
+                              strict_artifact_ready)
+from media_workspace import stage_strict_srt
 from media_contracts import (CaptionCandidate, CaptionFormat, CandidateKind,
                              DurationEvidence, EvidenceStatus, MediaIdentity,
                              RankingEvidence, RequestPath, RouteLeg, SourceStatus,
                              ValidatedArtifact)
 from providers import strict_language_evidence
-from translation_capability import strict_caption_legs
+from translation_capability import strict_caption_legs, StrictBatchResult, Cue
+from media_budget import BudgetLimits, JobBudget, BudgetFailure
 
 
 def row(identity, tag, track, source="a", kind=CandidateKind.UNKNOWN,
@@ -192,3 +198,85 @@ class AttemptCoordinatorTests(TestCase):
             with self.assertRaises(ValueError):
                 self.run_rows(rows, reports=reports)
         self.validate.assert_not_called()
+
+
+class StrictSrtStageTests(TestCase):
+    def setUp(self):
+        self.identity = MediaIdentity(RequestPath.MOVIE, "fixture-private",
+                                      EvidenceStatus.VERIFIED)
+        self.candidate = row(self.identity, "fr", "track").candidate
+        self.original = (Cue(7, 100, 500, "Bonjour"), Cue(9, 600, 1000, "Merci"))
+        self.result = StrictBatchResult(
+            (replace(self.original[0], text="مرحبا\nبكم"),
+             replace(self.original[1], text="شكرا")),
+            tuple(RouteLeg(leg.source, leg.target, "argos:" + "a" * 64)
+                  for leg in strict_caption_legs(self.candidate.language)))
+
+    @staticmethod
+    def budget(temp_bytes=10000):
+        return JobBudget(BudgetLimits(0, 0, 0, 10000, 2, temp_bytes, 1, 30))
+
+    def test_complete_srt_bytes_digest_and_scoped_cleanup(self):
+        with TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            budget = self.budget()
+            validator = Mock(return_value=True)
+            with stage_strict_srt(parent, budget, self.candidate, self.original,
+                                  self.result, validate_final=validator) as staged:
+                data = staged.path.read_bytes()
+                expected = ("7\n00:00:00,100 --> 00:00:00,500\nمرحبا\nبكم\n\n"
+                            "9\n00:00:00,600 --> 00:00:01,000\nشكرا\n").encode("utf-8")
+                self.assertEqual(data, expected)
+                self.assertEqual(staged.artifact.sha256, hashlib.sha256(data).hexdigest())
+                self.assertEqual(staged.artifact.cue_count, 2)
+                self.assertTrue(strict_artifact_ready(staged.artifact))
+                validator.assert_called_once_with(self.candidate, self.original, self.result, data)
+                self.assertEqual(budget.snapshot()["used"]["temp_bytes"], len(data))
+                self.assertNotIn(str(parent), repr(staged))
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_reject_changed_cues_routes_content_and_validation_without_files(self):
+        with TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            invalid = (
+                replace(self.result, cues=self.result.cues[:1]),
+                replace(self.result, cues=(replace(self.result.cues[0], start_ms=99), self.result.cues[1])),
+                replace(self.result, route=self.result.route[:1]),
+                replace(self.result, route=(replace(self.result.route[0], engine_reference="unknown"), self.result.route[1])),
+                replace(self.result, cues=(replace(self.result.cues[0], text="a\n\n2"), self.result.cues[1])),
+                replace(self.result, cues=(replace(self.result.cues[0], text="<script>bad</script>"), self.result.cues[1])),
+            )
+            for result in invalid:
+                with self.assertRaises(CandidateRejected):
+                    with stage_strict_srt(parent, self.budget(), self.candidate,
+                                          self.original, result, validate_final=lambda *args: True):
+                        self.fail("Invalid result staged")
+                self.assertEqual(list(parent.iterdir()), [])
+            with self.assertRaises(CandidateRejected):
+                with stage_strict_srt(parent, self.budget(), self.candidate,
+                                      self.original, self.result, validate_final=lambda *args: False):
+                    self.fail("Rejected result staged")
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_arabic_identity_budget_failure_and_cleanup_on_consumer_error(self):
+        candidate = row(self.identity, "ar", "arabic").candidate
+        original = (Cue(1, 100, 500, "نص عربي"),)
+        result = StrictBatchResult(original, ())
+        with TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            with self.assertRaises(CandidateRejected):
+                with stage_strict_srt(parent, self.budget(), candidate, original,
+                                      StrictBatchResult((replace(original[0], text="تغيير"),), ()),
+                                      validate_final=lambda *args: True):
+                    self.fail("Modified Arabic staged")
+            with self.assertRaises(BudgetFailure):
+                with stage_strict_srt(parent, self.budget(1), candidate, original, result,
+                                      validate_final=lambda *args: True):
+                    self.fail("Exceeded write budget")
+            self.assertEqual(list(parent.iterdir()), [])
+            with self.assertRaisesRegex(RuntimeError, "consumer"):
+                with stage_strict_srt(parent, self.budget(), candidate, original, result,
+                                      validate_final=lambda *args: True) as staged:
+                    self.assertTrue(staged.path.is_file())
+                    raise RuntimeError("consumer")
+            self.assertEqual(list(parent.iterdir()), [])
