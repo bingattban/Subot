@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from language_policy import STRICT_POLICY
-from media_contracts import (MediaIdentity, CaptionCandidate, ValidatedArtifact,
+from media_contracts import (MediaIdentity, CaptionCandidate, ValidatedArtifact, RouteLeg,
                              EvidenceStatus, SourceStatus, RankingEvidence,
                              rank_admitted_candidates)
 from translation_capability import (strict_caption_legs, StrictBatchResult,
