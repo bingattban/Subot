@@ -6,11 +6,12 @@ model revision evidence and a target-aware output validator; no default
 approval, legacy memory lookup, hidden pivot or direct foreign-to-Arabic fallback.
 """
 from dataclasses import dataclass, field
+from collections import OrderedDict
 from enum import Enum
 from typing import Protocol
 import re
 
-from language_policy import LanguageEvidence
+from language_policy import LanguageEvidence, STRICT_POLICY
 from media_contracts import RouteLeg, _language
 
 ENGLISH = LanguageEvidence("en", "en", "en")
@@ -315,8 +316,96 @@ def _batches(cues):
         yield tuple(batch)
 
 
+
+class StrictLegMemory:
+    """Bounded in-memory reuse of complete validated legs within one job.
+
+    Instantiate per trusted job; do not share across requests or threads.
+    Exact immutable cue tuples (including whitespace, IDs and timestamps)
+    are compared by value, not normalized legacy keys. No disk, diagnostics
+    or access to existing persistent dictionaries. Every hit is revalidated.
+    """
+    def __init__(self):
+        self._entries = OrderedDict()
+
+    def _key(self, leg, ready, cues):
+        return (STRICT_POLICY, leg, ready.engine, ready.revision, cues)
+
+    def _get(self, key):
+        value = self._entries.get(key)
+        if value is not None:
+            self._entries.move_to_end(key)
+        return value
+
+    def _put(self, key, cues):
+        self._entries[key] = cues
+        self._entries.move_to_end(key)
+        # At most two whole input/output pairs; document byte/count limits
+        # bound every retained pair independently.
+        while len(self._entries) > 2:
+            self._entries.popitem(last=False)
+
+    def _discard(self, key):
+        self._entries.pop(key, None)
+
+    def clear(self):
+        self._entries.clear()
+
+
+def _check_leg_output(leg, current, adapter, ready, *, validate_leg,
+                      validate_document, check, cached=None):
+    output = []
+    output_bytes = 0
+    offset = 0
+    for batch in _batches(current):
+        check()
+        if cached is None:
+            try:
+                result = adapter.translate_bounded_batch(leg.source, leg.target, batch)
+            except Exception:
+                return None
+            check()
+            if (not isinstance(result, CapabilityResult)
+                    or result.status is not CapabilityStatus.OK
+                    or result.engine != ready.engine or result.revision != ready.revision):
+                return None
+            translated = result.cues
+        else:
+            translated = cached[offset:offset + len(batch)]
+            offset += len(batch)
+        if (not valid_batch(translated)
+                or _cue_mapping(translated) != _cue_mapping(batch)):
+            return None
+        try:
+            output_bytes += sum(len(c.text.encode("utf-8", errors="strict"))
+                                for c in translated)
+            accepted = (output_bytes <= MAX_DOCUMENT_BYTES
+                        and validate_leg(leg, batch, translated) is True)
+        except Exception:
+            accepted = False
+        check()
+        if not accepted:
+            return None
+        output.extend(translated)
+    assembled = tuple(output)
+    if (not _document_valid(assembled)
+            or _cue_mapping(assembled) != _cue_mapping(current)
+            or (cached is not None and offset != len(cached))):
+        return None
+    if validate_document is not None:
+        try:
+            accepted = validate_document(leg, current, assembled) is True
+        except Exception:
+            accepted = False
+        check()
+        if not accepted:
+            return None
+    check()
+    return assembled
+
+
 def _execute_strict(source, cues, capabilities, *, validate_leg,
-                    cancelled, validate_document=None):
+                    cancelled, validate_document=None, memory=None):
     try:
         plan = strict_caption_legs(source)
     except ValueError:
@@ -324,7 +413,8 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
     if (type(capabilities) is not tuple
             or len(capabilities) > MAX_LEG_CAPABILITIES
             or len({id(adapter) for adapter in capabilities}) != len(capabilities)
-            or not callable(validate_leg) or not callable(cancelled)):
+            or not callable(validate_leg) or not callable(cancelled)
+            or (memory is not None and type(memory) is not StrictLegMemory)):
         raise StrictTranslationError("translation_invalid_input")
 
     def check():
@@ -359,51 +449,31 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
     route = []
     for leg, adapters in zip(plan, qualified):
         for adapter, ready in adapters:
-            # Start each alternate from the unchanged complete input of this
-            # leg, never reuse a prefix produced by a different engine.
-            output = []
-            output_bytes = 0
-            for batch in _batches(current):
-                check()
-                try:
-                    result = adapter.translate_bounded_batch(leg.source, leg.target, batch)
-                except Exception:
-                    break
-                check()
-                if (not isinstance(result, CapabilityResult)
-                        or result.status is not CapabilityStatus.OK
-                        or result.engine != ready.engine or result.revision != ready.revision
-                        or not valid_batch(result.cues)
-                        or _cue_mapping(result.cues) != _cue_mapping(batch)):
-                    break
-                try:
-                    output_bytes += sum(len(c.text.encode("utf-8", errors="strict"))
-                                        for c in result.cues)
-                    accepted = (output_bytes <= MAX_DOCUMENT_BYTES
-                                and validate_leg(leg, batch, result.cues) is True)
-                except Exception:
-                    accepted = False
-                check()
-                if not accepted:
-                    break
-                output.extend(result.cues)
-            else:
-                assembled = tuple(output)
-                if (_document_valid(assembled)
-                        and _cue_mapping(assembled) == _cue_mapping(current)):
-                    if validate_document is not None:
-                        try:
-                            accepted = validate_document(leg, current, assembled) is True
-                        except Exception:
-                            accepted = False
-                        check()
-                        if not accepted:
-                            continue
-                    route.append(RouteLeg(leg.source, leg.target,
-                                          ready.engine + ":" + ready.revision))
-                    current = assembled
-                    break
             check()
+            key = memory._key(leg, ready, current) if memory is not None else None
+            cached = memory._get(key) if memory is not None else None
+            assembled = None
+            if cached is not None:
+                assembled = _check_leg_output(leg, current, adapter, ready,
+                                              validate_leg=validate_leg,
+                                              validate_document=validate_document,
+                                              check=check, cached=cached)
+                if assembled is None:
+                    memory._discard(key)
+            if assembled is None:
+                assembled = _check_leg_output(leg, current, adapter, ready,
+                                              validate_leg=validate_leg,
+                                              validate_document=validate_document,
+                                              check=check)
+            if assembled is None:
+                check()
+                continue
+            if memory is not None:
+                memory._put(key, assembled)
+            route.append(RouteLeg(leg.source, leg.target,
+                                  ready.engine + ":" + ready.revision))
+            current = assembled
+            break
         else:
             check()
             raise StrictTranslationError("translation_leg_failed")
@@ -421,16 +491,17 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
 
 
 def translate_strict_document(source, cues, capabilities, *, validate_leg,
-                              validate_document, cancelled=lambda: False):
+                              validate_document, cancelled=lambda: False, memory=None):
     """Translate a complete, independently validated immutable cue sequence.
 
     Each semantic leg has one actual engine/revision for all batches.
     Validate the assembled intermediate before the next leg. No partial
-    output, file persistence, cache, model approval or delivery is performed.
+    output, file persistence, model approval or delivery is performed.
+    Optional job-local memory holds only fully validated semantic legs.
     Original Arabic is returned unchanged; its independent input validation
     remains the caller's responsibility. Cancellation is cooperative.
     """
     if not _document_valid(cues) or not callable(validate_document):
         raise StrictTranslationError("translation_invalid_input")
     return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
-                           validate_document=validate_document, cancelled=cancelled)
+                           validate_document=validate_document, cancelled=cancelled, memory=memory)
