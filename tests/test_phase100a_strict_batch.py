@@ -176,3 +176,26 @@ class StrictDocumentTests(TestCase):
             translate_strict_document(FRENCH, original, (first, second),
                                        validate_leg=validator, validate_document=validator,
                                        cancelled=lambda: True)
+
+
+class StrictLegCacheTests(TestCase):
+    def test_exact_leg_cache_identity_and_revision_isolation(self):
+        from translation_capability import LegRequest, strict_leg_cache_key
+        ready = CapabilityResult(CapabilityStatus.READY, "argos", REV)
+        leg = LegRequest(FRENCH, ENGLISH)
+        def key(route=leg, cues=CUES, model=ready, namespace="c"*64, glossary="d"*64):
+            return strict_leg_cache_key(route, cues, model,
+                                        namespace_revision=namespace, glossary_revision=glossary)
+        baseline = key()
+        self.assertEqual(key(), baseline)
+        self.assertRegex(baseline, r"^[0-9a-f]{64}$")
+        for changed in (key(route=LegRequest(ENGLISH, ARABIC)),
+                        key(cues=(replace(CUES[0], text="Salut"), CUES[1])),
+                        key(cues=(replace(CUES[0], start_ms=99), CUES[1])),
+                        key(model=replace(ready, revision="b"*64)),
+                        key(namespace="e"*64), key(glossary="f"*64)):
+            self.assertNotEqual(baseline, changed)
+        with self.assertRaisesRegex(StrictTranslationError, "^translation_cache_context$"):
+            key(route=LegRequest(FRENCH, ARABIC))
+        with self.assertRaisesRegex(StrictTranslationError, "^translation_cache_context$"):
+            key(namespace="unverified")
