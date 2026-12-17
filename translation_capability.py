@@ -15,6 +15,8 @@ import json
 from language_policy import LanguageEvidence, STRICT_POLICY
 from media_contracts import RouteLeg, _language
 from strict_glossary import ArabicGlossarySnapshot
+from opensubtitles_memory import SubtitleCorpus
+from subtitle_quality import usable_translation
 
 ENGLISH = LanguageEvidence("en", "en", "en")
 ARABIC = LanguageEvidence("ar", "ar", "ar")
@@ -320,7 +322,7 @@ def _batches(cues):
 
 def _execute_strict(source, cues, capabilities, *, validate_leg,
                     cancelled, validate_document=None, cache_reader=None,
-                    arabic_glossary=None):
+                    arabic_glossary=None, arabic_corpus=None):
     try:
         plan = strict_caption_legs(source)
     except ValueError:
@@ -362,13 +364,22 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
     current = cues
     route = []
     for leg, adapters in zip(plan, qualified):
+        leg_glossary = arabic_glossary
+        if arabic_corpus is not None and leg.source.group == "en" and leg.target == ARABIC:
+            leg_glossary = _snapshot_english_corpus(arabic_corpus, current,
+                                                     arabic_glossary, check)
+        # Compare the effective revision per leg, after the English pivot.
+        leg_reader = cache_reader
+        if (leg_reader is not None and leg_glossary is not None
+                and leg_reader.glossary_revision != leg_glossary.revision):
+            leg_reader = None
         for adapter, ready in adapters:
             # Start each alternate from the unchanged complete input of this
             # leg, never reuse a prefix produced by a different engine.
-            if cache_reader is not None:
-                cached = _read_validated_leg(cache_reader, leg, current, ready,
+            if leg_reader is not None:
+                cached = _read_validated_leg(leg_reader, leg, current, ready,
                                              validate_leg, validate_document, check,
-                                             arabic_glossary)
+                                             leg_glossary)
                 if cached is not None:
                     route.append(RouteLeg(leg.source, leg.target,
                                           ready.engine + ":" + ready.revision))
@@ -391,7 +402,7 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
                     break
                 try:
                     output_cues = _apply_arabic_glossary(leg, batch, result.cues,
-                                                         arabic_glossary)
+                                                         leg_glossary)
                     output_bytes += sum(len(c.text.encode("utf-8", errors="strict"))
                                         for c in output_cues)
                     accepted = (output_bytes <= MAX_DOCUMENT_BYTES
@@ -438,7 +449,7 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
 
 def translate_strict_document(source, cues, capabilities, *, validate_leg,
                               validate_document, cancelled=lambda: False,
-                              cache_reader=None, arabic_glossary=None):
+                              cache_reader=None, arabic_glossary=None, arabic_corpus=None):
     """Translate a complete, independently validated immutable cue sequence.
 
     Each semantic leg has one actual engine/revision for all batches.
@@ -448,21 +459,20 @@ def translate_strict_document(source, cues, capabilities, *, validate_leg,
     each hit is independently validated. No cache writes are performed.
     An optional immutable snapshot applies existing exact-phrase Arabic rules
     only to the English-to-Arabic leg; cached output must agree with it.
+    An optional existing read-only corpus adds bounded, exact English hits
+    below the personal/general glossary priority. No legacy model cache reads.
     Original Arabic is returned unchanged; its independent input validation
     remains the caller's responsibility. Cancellation is cooperative.
     """
     if (not _document_valid(cues) or not callable(validate_document)
             or (cache_reader is not None and type(cache_reader) is not StrictLegCacheReader)
-            or (arabic_glossary is not None and type(arabic_glossary) is not ArabicGlossarySnapshot)):
+            or (arabic_glossary is not None and type(arabic_glossary) is not ArabicGlossarySnapshot)
+            or (arabic_corpus is not None and type(arabic_corpus) is not SubtitleCorpus)):
         raise StrictTranslationError("translation_invalid_input")
-    # Do not reuse entries from a different glossary revision. The current
-    # read-only adapter has no composite memory revision or durable writes.
-    if (cache_reader is not None and arabic_glossary is not None
-            and cache_reader.glossary_revision != arabic_glossary.revision):
-        cache_reader = None
     return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
                            validate_document=validate_document, cancelled=cancelled,
-                           cache_reader=cache_reader, arabic_glossary=arabic_glossary)
+                           cache_reader=cache_reader, arabic_glossary=arabic_glossary,
+                           arabic_corpus=arabic_corpus)
 
 
 def strict_leg_cache_key(leg, cues, ready, *, namespace_revision, glossary_revision):
@@ -563,3 +573,31 @@ def _apply_arabic_glossary(leg, source_cues, output_cues, glossary):
         amended.append(output if text is None else Cue(
             output.cue_id, output.start_ms, output.end_ms, text))
     return tuple(amended)
+
+def _snapshot_english_corpus(corpus, cues, glossary, check):
+    """Read only exact English inputs after the validated intermediate exists.
+
+    Freeze actual eligible hits instead of trusting an index metadata label.
+    Preserve caller cancellation and document bounds; no database writes.
+    """
+    base = glossary if glossary is not None else ArabicGlossarySnapshot({})
+    hits = {}
+    total = 0
+    for text in dict.fromkeys(cue.text for cue in cues):
+        check()
+        if base.lookup(text) is not None:
+            continue
+        try:
+            target = corpus.lookup(text, "en")
+            if (not isinstance(target, str) or len(target) > MAX_BATCH_CHARS
+                    or not usable_translation(text, target, "en")):
+                continue
+            total += len(text.encode("utf-8")) + len(target.encode("utf-8"))
+        except (ValueError, UnicodeError):
+            continue
+        if total > MAX_DOCUMENT_BYTES:
+            check()
+            return base
+        hits[text] = target
+    check()
+    return base.with_corpus_english(hits)

@@ -162,7 +162,7 @@ FINGERPRINT_FILES = (
     "opus_engine.py", "opus_setup.py", "packages.txt", "persistent_memory.py",
     "personal_glossary.py", "providers.py", "requirements-opus.txt", "requirements.txt",
     "resume_store.py", "runtime_diagnostics.py", "runtime_safety.py", "smart_audio.py",
-    "space_app.py", "storage_paths.py", "subtitle_download.py", "subtitle_providers.py",
+    "space_app.py", "storage_paths.py", "strict_glossary.py", "subtitle_download.py", "subtitle_providers.py",
     "subtitle_quality.py", "subtitle_service.py", "tools/build_opensubtitles.py", "tools/prepare_nllb_model.py",
     "tools/prepare_opus_model.py", "tools/relay_preflight.py", "translation_capability.py", "translation_memory.py", "video_duration.py",
     "video_selection.py", "zero_gpu.py",

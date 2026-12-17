@@ -391,3 +391,72 @@ class StrictLegCacheTests(TestCase):
             lookup.assert_not_called()
             engine.translate_bounded_batch.assert_called_once()
             self.assertEqual(tuple(c.text for c in result.cues), ("أهلا بك", "أهلا بك"))
+
+    def _corpus_fixture(self, rows):
+        import sqlite3
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from opensubtitles_memory import SubtitleCorpus, SCHEMA, CANONICAL_POLICY
+
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        path = Path(root.name) / "corpus.sqlite3"
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+            db.executemany("INSERT INTO metadata VALUES (?, ?)",
+                           (("schema", SCHEMA), ("revision", "fixture"),
+                            ("policy", CANONICAL_POLICY)))
+            db.execute("CREATE TABLE phrases (source_lang TEXT, source TEXT, target TEXT)")
+            db.executemany("INSERT INTO phrases VALUES (?, ?, ?)", rows)
+        corpus = SubtitleCorpus(path)
+        self.addCleanup(corpus.close)
+        return corpus
+
+    def test_existing_corpus_used_only_after_english_pivot_below_glossary(self):
+        from strict_glossary import ArabicGlossarySnapshot
+        corpus = self._corpus_fixture((
+            ("fr", "Bonjour", "ترجمة مباشرة غير مسموحة"),
+            ("en", "Hello", "ترجمة من الفهرس"),
+            ("en", "Thanks", "شكرا لك"),
+        ))
+        glossary = ArabicGlossarySnapshot({"hello": "مرحبا"},
+                                          personal_english={"Hello": "أهلا بك"})
+        first = adapter(FRENCH, ENGLISH, ("Hello", "Thanks"))
+        second = adapter(ENGLISH, ARABIC, ("أهلا", "شكرا"), engine="opus")
+        result = translate_strict_document(
+            FRENCH, CUES, (first, second), validate_leg=lambda *args: True,
+            validate_document=lambda *args: True,
+            arabic_glossary=glossary, arabic_corpus=corpus)
+        self.assertEqual(tuple(c.text for c in second.translate_bounded_batch.call_args.args[2]),
+                         ("Hello", "Thanks"))
+        self.assertEqual(tuple(c.text for c in result.cues), ("أهلا بك", "شكرا لك"))
+        self.assertEqual(corpus.hits, 1)
+        self.assertEqual([(c.cue_id, c.start_ms, c.end_ms) for c in result.cues],
+                         [(c.cue_id, c.start_ms, c.end_ms) for c in CUES])
+        self.assertIs(translate_strict_document(
+            ARABIC, result.cues, (), validate_leg=lambda *args: True,
+            validate_document=lambda *args: True, arabic_corpus=corpus).cues, result.cues)
+        self.assertEqual(corpus.hits, 1)
+
+    def test_corpus_effective_content_revision_guards_cache(self):
+        from strict_glossary import ArabicGlossarySnapshot
+        from translation_capability import StrictLegCacheEntry, StrictLegCacheReader
+        corpus = self._corpus_fixture((("en", "Hello", "أهلا بك"),))
+        original = tuple(replace(c, text="Hello") for c in CUES)
+        base = ArabicGlossarySnapshot({})
+        current = base.with_corpus_english({"Hello": "أهلا بك"})
+        expected = tuple(replace(c, text="أهلا بك") for c in original)
+        self.assertNotEqual(base.revision, current.revision)
+        for revision in (base.revision, current.revision):
+            engine = adapter(ENGLISH, ARABIC, ("مرحبا", "مرحبا"), engine="opus")
+            lookup = Mock(side_effect=lambda key: StrictLegCacheEntry(
+                key, CapabilityResult(CapabilityStatus.OK, "opus", REV, expected)))
+            result = translate_strict_document(
+                ENGLISH, original, (engine,), validate_leg=lambda *args: True,
+                validate_document=lambda *args: True,
+                cache_reader=StrictLegCacheReader(lookup, "c"*64, revision),
+                arabic_glossary=base, arabic_corpus=corpus)
+            self.assertEqual(result.cues, expected)
+            self.assertEqual(lookup.call_count, int(revision == current.revision))
+            self.assertEqual(engine.translate_bounded_batch.call_count,
+                             int(revision != current.revision))
