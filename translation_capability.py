@@ -9,8 +9,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
 import re
+import hashlib
+import json
 
-from language_policy import LanguageEvidence
+from language_policy import LanguageEvidence, STRICT_POLICY
 from media_contracts import RouteLeg, _language
 
 ENGLISH = LanguageEvidence("en", "en", "en")
@@ -434,3 +436,27 @@ def translate_strict_document(source, cues, capabilities, *, validate_leg,
         raise StrictTranslationError("translation_invalid_input")
     return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
                            validate_document=validate_document, cancelled=cancelled)
+
+
+def strict_leg_cache_key(leg, cues, ready, *, namespace_revision, glossary_revision):
+    """Private exact-leg cache identity; not permission to reuse a cached result.
+
+    Caller supplies verified namespace and glossary/memory revision digests.
+    No legacy memory lookup or persistent writes occur here. A hit must still
+    pass independent validation and exact engine/route checks.
+    """
+    if (type(leg) is not LegRequest or not _document_valid(cues)
+            or not isinstance(ready, CapabilityResult)
+            or ready.status is not CapabilityStatus.READY
+            or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                       for v in (namespace_revision, glossary_revision))
+            or not ((leg.source.group == "en" and leg.target == ARABIC)
+                    or (leg.source.group not in ("ar", "en") and leg.target == ENGLISH))):
+        raise StrictTranslationError("translation_cache_context")
+    payload = [STRICT_POLICY, "leg-cache-v1", namespace_revision, glossary_revision,
+               [leg.source.code, leg.source.group, leg.source.script],
+               [leg.target.code, leg.target.group, leg.target.script],
+               ready.engine, ready.revision,
+               [[c.cue_id, c.start_ms, c.end_ms, c.text] for c in cues]]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=True,
+                                    separators=(",", ":")).encode("ascii")).hexdigest()
