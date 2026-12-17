@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Optional, Dict, Tuple
 from persistent_memory import PersistentMemory
+from strict_glossary import ArabicGlossarySnapshot, lookup_arabic_exact_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -106,32 +107,13 @@ class TranslationMemory:
         if self._normalize_lang(source_lang) != "en":
             return None
 
-        normalized = self._normalize_text(text)
-        if not normalized:
-            return None
-
-        terminal_punctuation = ""
-        match = re.search(r"([.!?؟…]+)$", normalized)
-
-        if match:
-            terminal_punctuation = match.group(1)
-            normalized = normalized[:match.start()].rstrip()
-
-        key = normalized.casefold()
-
         with self._lock:
-            result = self._glossary.get(key)
+            return lookup_arabic_exact_phrase(self._glossary, text)
 
-        if not result:
-            return None
-
-        if terminal_punctuation and not re.search(
-            r"[.!?؟…]+$",
-            result,
-        ):
-            result += terminal_punctuation
-
-        return result
+    def snapshot_arabic_glossary(self):
+        """Freeze the loaded rules for one job; reloads cannot alter its revision."""
+        with self._lock:
+            return ArabicGlossarySnapshot(self._glossary)
 
     def get(
         self,
