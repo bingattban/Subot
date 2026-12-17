@@ -267,3 +267,60 @@ class StrictLegCacheTests(TestCase):
                 cache_reader=reader)
             self.assertEqual(result.cues, correct)
             engine.translate_bounded_batch.assert_called_once_with(ENGLISH, ARABIC, original)
+
+    def test_existing_glossary_snapshot_applies_only_to_arabic_leg(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from translation_memory import TranslationMemory
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "glossary.json"
+            path.write_text(json.dumps({"exact_phrases": {
+                "hello": "أهلا", "bonjour": "غير مسموح"}}), encoding="utf-8")
+            memory = TranslationMemory(str(path))
+            try:
+                glossary = memory.snapshot_arabic_glossary()
+                self.assertEqual(glossary.lookup("HELLO!"),
+                                 memory.lookup_glossary("HELLO!", "en"))
+                path.write_text(json.dumps({"exact_phrases": {"hello": "مرحبا"}}),
+                                encoding="utf-8")
+                memory.reload_glossary()
+                self.assertNotEqual(glossary.revision, memory.snapshot_arabic_glossary().revision)
+                self.assertEqual(glossary.lookup("Hello"), "أهلا")
+                self.assertIsNone(glossary.lookup("Hello world"))
+            finally:
+                memory.close()
+
+        first = adapter(FRENCH, ENGLISH, ("Hello", "Thanks"))
+        second = adapter(ENGLISH, ARABIC, ("مرحبا", "شكرا"), engine="opus")
+        result = translate_strict_document(
+            FRENCH, CUES, (first, second), validate_leg=lambda *args: True,
+            validate_document=lambda *args: True, arabic_glossary=glossary)
+        self.assertEqual(tuple(c.text for c in second.translate_bounded_batch.call_args.args[2]),
+                         ("Hello", "Thanks"))
+        self.assertEqual(tuple(c.text for c in result.cues), ("أهلا", "شكرا"))
+        self.assertEqual([(c.cue_id, c.start_ms, c.end_ms) for c in result.cues],
+                         [(c.cue_id, c.start_ms, c.end_ms) for c in CUES])
+        self.assertIs(translate_strict_document(
+            ARABIC, result.cues, (), validate_leg=lambda *args: True,
+            validate_document=lambda *args: True, arabic_glossary=glossary).cues, result.cues)
+
+    def test_glossary_revision_and_cached_content_must_agree(self):
+        from strict_glossary import ArabicGlossarySnapshot
+        from translation_capability import StrictLegCacheEntry, StrictLegCacheReader
+        glossary = ArabicGlossarySnapshot({"hello": "أهلا"})
+        original = tuple(replace(c, text="Hello") for c in CUES)
+        wrong = tuple(replace(c, text="مرحبا") for c in original)
+        for revision in ("0"*64, glossary.revision):
+            engine = adapter(ENGLISH, ARABIC, ("مرحبا", "مرحبا"), engine="opus")
+            lookup = Mock(side_effect=lambda key: StrictLegCacheEntry(
+                key, CapabilityResult(CapabilityStatus.OK, "opus", REV, wrong)))
+            reader = StrictLegCacheReader(lookup, "c"*64, revision)
+            result = translate_strict_document(
+                ENGLISH, original, (engine,), validate_leg=lambda *args: True,
+                validate_document=lambda *args: True, cache_reader=reader,
+                arabic_glossary=glossary)
+            self.assertEqual(tuple(c.text for c in result.cues), ("أهلا", "أهلا"))
+            engine.translate_bounded_batch.assert_called_once()
+            self.assertEqual(lookup.call_count, int(revision == glossary.revision))
