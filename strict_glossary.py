@@ -25,19 +25,41 @@ def lookup_arabic_exact_phrase(entries, text):
 
 @dataclass(frozen=True, init=False)
 class ArabicGlossarySnapshot:
-    """Snapshot of the existing English-only exact-phrase rules, no storage I/O."""
+    """Immutable general and optional personal English-to-Arabic exact rules."""
     _entries: object = field(repr=False)
+    _personal_english: object = field(repr=False)
     revision: str = field(repr=False)
 
-    def __init__(self, entries):
+    def __init__(self, entries, *, personal_english=None):
         copied = dict(entries)
         if any(not isinstance(k, str) or not isinstance(v, str)
                for k, v in copied.items()):
             raise ValueError("Invalid glossary snapshot")
-        raw = json.dumps(["arabic-exact-phrase-v1", sorted(copied.items())],
-                         ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        personal = {} if personal_english is None else dict(personal_english)
+        if any(not isinstance(k, str) or not isinstance(v, str)
+               or not k.strip() or not v.strip()
+               for k, v in personal.items()):
+            raise ValueError("Invalid personal glossary snapshot")
+        # Preserve the existing revision for a general-only snapshot. A
+        # personal snapshot has a separate, content-bound composite identity.
+        payload = ["arabic-exact-phrase-v1", sorted(copied.items())]
+        if personal_english is not None:
+            payload = ["arabic-exact-phrase-personal-v1",
+                       sorted(copied.items()), sorted(personal.items())]
+        raw = json.dumps(payload, ensure_ascii=True,
+                         separators=(",", ":")).encode("ascii")
         object.__setattr__(self, "_entries", MappingProxyType(copied))
+        object.__setattr__(self, "_personal_english", MappingProxyType(personal))
         object.__setattr__(self, "revision", hashlib.sha256(raw).hexdigest())
 
+    def with_personal_english(self, entries):
+        """Use only audited English-source, Arabic-target personal entries."""
+        return ArabicGlossarySnapshot(self._entries, personal_english=entries)
+
     def lookup(self, text):
+        # PersonalGlossary uses case-sensitive whole sentences with only
+        # whitespace normalization. Do not broaden it to substring matching.
+        personal = self._personal_english.get(" ".join(text.split()))
+        if personal is not None:
+            return personal
         return lookup_arabic_exact_phrase(self._entries, text)
