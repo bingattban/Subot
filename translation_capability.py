@@ -320,6 +320,96 @@ def _batches(cues):
         yield tuple(batch)
 
 
+# Supported literal formatting and placeholders. Preserve exact bytes of
+# recognized structure; never send these tokens to a semantic engine.
+_STRUCTURE_TOKEN = re.compile(
+    r"(?m)^[ \t]*(?:[-–—][ \t]+|[^\W\d_][\w.-]{0,19}:[ \t]+)"
+    r"|\r\n|\r|\n|\\[Nnh]"
+    r"|<[^<>\r\n]{1,256}>"
+    r"|\{\{[^{}\r\n]{1,128}\}\}|\{[^{}\r\n]{1,128}\}"
+    r"|%(?:\([A-Za-z_]\w*\)|[1-9]\d*\$)?[sdif]|%%"
+)
+MAX_STRUCTURE_SEGMENTS = 256
+
+
+def _structure_parts(text):
+    """Return immutable (protected, text) spans including boundary whitespace."""
+    parts = []
+
+    def add_text(value):
+        if not value:
+            return
+        if not value.strip():
+            parts.append((True, value))
+            return
+        stripped = value.strip()
+        left = len(value) - len(value.lstrip())
+        right = len(value.rstrip())
+        if left:
+            parts.append((True, value[:left]))
+        parts.append((False, stripped))
+        if right < len(value):
+            parts.append((True, value[right:]))
+
+    cursor = 0
+    for match in _STRUCTURE_TOKEN.finditer(text):
+        add_text(text[cursor:match.start()])
+        parts.append((True, match.group()))
+        cursor = match.end()
+    add_text(text[cursor:])
+    return tuple(parts)
+
+
+def _structure_signature(parts):
+    return tuple((protected, text if protected else None) for protected, text in parts)
+
+
+def _preserved_structure(before, after):
+    return _structure_signature(_structure_parts(before)) == _structure_signature(
+        _structure_parts(after))
+
+
+def _translate_protected_batch(adapter, ready, leg, batch, check):
+    """Use original cue batches unchanged when plain; otherwise translate spans.
+
+    Temporary span IDs stay local to this call. Never expose partial output.
+    All spans use one approved engine/revision; final cue IDs/times are restored.
+    """
+    layouts = tuple(_structure_parts(cue.text) for cue in batch)
+    if all(layout == ((False, cue.text),) for cue, layout in zip(batch, layouts)):
+        return adapter.translate_bounded_batch(leg.source, leg.target, batch)
+    spans = []
+    slots = []
+    for cue, layout in zip(batch, layouts):
+        for protected, text in layout:
+            if not protected:
+                if len(spans) >= MAX_STRUCTURE_SEGMENTS:
+                    return CapabilityResult(CapabilityStatus.INVALID_INPUT)
+                spans.append(Cue(len(spans), cue.start_ms, cue.end_ms, text))
+    for group in _batches(tuple(spans)):
+        check()
+        result = adapter.translate_bounded_batch(leg.source, leg.target, group)
+        check()
+        if (not isinstance(result, CapabilityResult)
+                or result.status is not CapabilityStatus.OK
+                or result.engine != ready.engine or result.revision != ready.revision
+                or not valid_batch(result.cues)
+                or _cue_mapping(result.cues) != _cue_mapping(group)
+                or any(_structure_parts(c.text) != ((False, c.text),)
+                       for c in result.cues)):
+            return CapabilityResult(CapabilityStatus.INVALID_OUTPUT)
+        slots.extend(c.text for c in result.cues)
+    values = iter(slots)
+    output = tuple(Cue(cue.cue_id, cue.start_ms, cue.end_ms,
+                       "".join(text if protected else next(values)
+                               for protected, text in layout))
+                   for cue, layout in zip(batch, layouts))
+    if (not valid_batch(output)
+            or not all(_preserved_structure(a.text, b.text) for a, b in zip(batch, output))):
+        return CapabilityResult(CapabilityStatus.INVALID_OUTPUT)
+    return CapabilityResult(CapabilityStatus.OK, ready.engine, ready.revision, output)
+
+
 def _execute_strict(source, cues, capabilities, *, validate_leg,
                     cancelled, validate_document=None, cache_reader=None,
                     arabic_glossary=None, arabic_corpus=None):
@@ -390,7 +480,9 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
             for batch in _batches(current):
                 check()
                 try:
-                    result = adapter.translate_bounded_batch(leg.source, leg.target, batch)
+                    result = _translate_protected_batch(adapter, ready, leg, batch, check)
+                except StrictTranslationError:
+                    raise
                 except Exception:
                     break
                 check()
@@ -407,6 +499,8 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
                                         for c in output_cues)
                     accepted = (output_bytes <= MAX_DOCUMENT_BYTES
                                 and valid_batch(output_cues)
+                                and all(_preserved_structure(a.text, b.text)
+                                        for a, b in zip(batch, output_cues))
                                 and validate_leg(leg, batch, output_cues) is True)
                 except Exception:
                     accepted = False
@@ -453,7 +547,8 @@ def translate_strict_document(source, cues, capabilities, *, validate_leg,
     """Translate a complete, independently validated immutable cue sequence.
 
     Each semantic leg has one actual engine/revision for all batches.
-    Validate the assembled intermediate before the next leg. No partial
+    Supported markup, placeholders, line breaks and speaker prefixes remain
+    outside inference. Validate the assembled intermediate before the next leg. No partial
     output, file persistence, model approval or delivery is performed.
     An optional trusted, job-scoped reader may offer exact-leg cache entries;
     each hit is independently validated. No cache writes are performed.
@@ -490,7 +585,7 @@ def strict_leg_cache_key(leg, cues, ready, *, namespace_revision, glossary_revis
             or not ((leg.source.group == "en" and leg.target == ARABIC)
                     or (leg.source.group not in ("ar", "en") and leg.target == ENGLISH))):
         raise StrictTranslationError("translation_cache_context")
-    payload = [STRICT_POLICY, "leg-cache-v1", namespace_revision, glossary_revision,
+    payload = [STRICT_POLICY, "leg-cache-v2-structure", namespace_revision, glossary_revision,
                [leg.source.code, leg.source.group, leg.source.script],
                [leg.target.code, leg.target.group, leg.target.script],
                ready.engine, ready.revision,
@@ -549,6 +644,8 @@ def _read_validated_leg(reader, leg, current, ready, validate_leg,
         output = result.cues[offset:offset + len(batch)]
         try:
             accepted = (valid_batch(output)
+                        and all(_preserved_structure(a.text, b.text)
+                                for a, b in zip(batch, output))
                         and _apply_arabic_glossary(leg, batch, output, arabic_glossary) == output
                         and validate_leg(leg, batch, output) is True)
         except Exception:
@@ -569,9 +666,20 @@ def _apply_arabic_glossary(leg, source_cues, output_cues, glossary):
         return output_cues
     amended = []
     for source, output in zip(source_cues, output_cues):
-        text = glossary.lookup(source.text)
-        amended.append(output if text is None else Cue(
-            output.cue_id, output.start_ms, output.end_ms, text))
+        before = _structure_parts(source.text)
+        after = _structure_parts(output.text)
+        if _structure_signature(before) != _structure_signature(after):
+            raise ValueError("Invalid protected structure")
+        pieces = []
+        for (protected, original), (_, translated) in zip(before, after):
+            value = None if protected else glossary.lookup(original)
+            if value is not None:
+                if _structure_parts(value) != ((False, value),):
+                    raise ValueError("Glossary introduced protected structure")
+                translated = value
+            pieces.append(translated)
+        amended.append(Cue(output.cue_id, output.start_ms, output.end_ms,
+                           "".join(pieces)))
     return tuple(amended)
 
 def _snapshot_english_corpus(corpus, cues, glossary, check):
@@ -583,13 +691,16 @@ def _snapshot_english_corpus(corpus, cues, glossary, check):
     base = glossary if glossary is not None else ArabicGlossarySnapshot({})
     hits = {}
     total = 0
-    for text in dict.fromkeys(cue.text for cue in cues):
+    for text in dict.fromkeys(text for cue in cues
+                             for protected, text in _structure_parts(cue.text)
+                             if not protected):
         check()
         if base.lookup(text) is not None:
             continue
         try:
             target = corpus.lookup(text, "en")
             if (not isinstance(target, str) or len(target) > MAX_BATCH_CHARS
+                    or _structure_parts(target) != ((False, target),)
                     or not usable_translation(text, target, "en")):
                 continue
             total += len(text.encode("utf-8")) + len(target.encode("utf-8"))
