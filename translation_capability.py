@@ -7,7 +7,7 @@ approval, legacy memory lookup, hidden pivot or direct foreign-to-Arabic fallbac
 """
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import Callable, Protocol
 import re
 import hashlib
 import json
@@ -318,7 +318,7 @@ def _batches(cues):
 
 
 def _execute_strict(source, cues, capabilities, *, validate_leg,
-                    cancelled, validate_document=None):
+                    cancelled, validate_document=None, cache_reader=None):
     try:
         plan = strict_caption_legs(source)
     except ValueError:
@@ -363,6 +363,14 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
         for adapter, ready in adapters:
             # Start each alternate from the unchanged complete input of this
             # leg, never reuse a prefix produced by a different engine.
+            if cache_reader is not None:
+                cached = _read_validated_leg(cache_reader, leg, current, ready,
+                                             validate_leg, validate_document, check)
+                if cached is not None:
+                    route.append(RouteLeg(leg.source, leg.target,
+                                          ready.engine + ":" + ready.revision))
+                    current = cached
+                    break
             output = []
             output_bytes = 0
             for batch in _batches(current):
@@ -423,19 +431,24 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
 
 
 def translate_strict_document(source, cues, capabilities, *, validate_leg,
-                              validate_document, cancelled=lambda: False):
+                              validate_document, cancelled=lambda: False,
+                              cache_reader=None):
     """Translate a complete, independently validated immutable cue sequence.
 
     Each semantic leg has one actual engine/revision for all batches.
     Validate the assembled intermediate before the next leg. No partial
-    output, file persistence, cache, model approval or delivery is performed.
+    output, file persistence, model approval or delivery is performed.
+    An optional trusted, job-scoped reader may offer exact-leg cache entries;
+    each hit is independently validated. No cache writes are performed.
     Original Arabic is returned unchanged; its independent input validation
     remains the caller's responsibility. Cancellation is cooperative.
     """
-    if not _document_valid(cues) or not callable(validate_document):
+    if (not _document_valid(cues) or not callable(validate_document)
+            or (cache_reader is not None and type(cache_reader) is not StrictLegCacheReader)):
         raise StrictTranslationError("translation_invalid_input")
     return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
-                           validate_document=validate_document, cancelled=cancelled)
+                           validate_document=validate_document, cancelled=cancelled,
+                           cache_reader=cache_reader)
 
 
 def strict_leg_cache_key(leg, cues, ready, *, namespace_revision, glossary_revision):
@@ -460,3 +473,67 @@ def strict_leg_cache_key(leg, cues, ready, *, namespace_revision, glossary_revis
                [[c.cue_id, c.start_ms, c.end_ms, c.text] for c in cues]]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=True,
                                     separators=(",", ":")).encode("ascii")).hexdigest()
+
+@dataclass(frozen=True)
+class StrictLegCacheEntry:
+    key: str = field(repr=False)
+    result: CapabilityResult = field(repr=False)
+
+
+@dataclass(frozen=True)
+class StrictLegCacheReader:
+    """Trusted, job-scoped lookup only; storage and durable writes are separate."""
+    lookup: Callable[[str], StrictLegCacheEntry | None] = field(repr=False)
+    namespace_revision: str = field(repr=False)
+    glossary_revision: str = field(repr=False)
+
+    def __post_init__(self):
+        if (not callable(self.lookup)
+                or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                           for v in (self.namespace_revision, self.glossary_revision))):
+            raise ValueError("Invalid strict cache reader context")
+
+
+def _read_validated_leg(reader, leg, current, ready, validate_leg,
+                        validate_document, check):
+    """A miss, corrupt entry or failed validation falls back to live inference.
+
+    Lookup is supplied by a trusted caller and must already obey the job's
+    resource/timeout policy. No persistent store or legacy memory is opened.
+    """
+    check()
+    key = strict_leg_cache_key(leg, current, ready,
+                               namespace_revision=reader.namespace_revision,
+                               glossary_revision=reader.glossary_revision)
+    try:
+        entry = reader.lookup(key)
+    except Exception:
+        entry = None
+    check()
+    if type(entry) is not StrictLegCacheEntry or entry.key != key:
+        return None
+    result = entry.result
+    if (type(result) is not CapabilityResult
+            or result.status is not CapabilityStatus.OK
+            or result.engine != ready.engine or result.revision != ready.revision
+            or not _document_valid(result.cues)
+            or _cue_mapping(result.cues) != _cue_mapping(current)):
+        return None
+    offset = 0
+    for batch in _batches(current):
+        check()
+        output = result.cues[offset:offset + len(batch)]
+        try:
+            accepted = valid_batch(output) and validate_leg(leg, batch, output) is True
+        except Exception:
+            accepted = False
+        check()
+        if not accepted:
+            return None
+        offset += len(batch)
+    try:
+        accepted = validate_document(leg, current, result.cues) is True
+    except Exception:
+        accepted = False
+    check()
+    return result.cues if accepted else None

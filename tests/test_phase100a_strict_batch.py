@@ -199,3 +199,71 @@ class StrictLegCacheTests(TestCase):
             key(route=LegRequest(FRENCH, ARABIC))
         with self.assertRaisesRegex(StrictTranslationError, "^translation_cache_context$"):
             key(namespace="unverified")
+
+    def test_validated_pivot_cache_reads_exact_intermediate_and_skips_inference(self):
+        from translation_capability import (LegRequest, StrictLegCacheEntry,
+                                            StrictLegCacheReader, strict_leg_cache_key)
+        intermediate = tuple(replace(c, text=t) for c, t in zip(CUES, ("Hello", "Thanks")))
+        arabic = tuple(replace(c, text=t) for c, t in zip(CUES, ("مرحبا", "شكرا")))
+        context = {"namespace_revision": "c"*64, "glossary_revision": "d"*64}
+        first_key = strict_leg_cache_key(LegRequest(FRENCH, ENGLISH), CUES,
+                                         CapabilityResult(CapabilityStatus.READY, "argos", REV),
+                                         **context)
+        second_key = strict_leg_cache_key(LegRequest(ENGLISH, ARABIC), intermediate,
+                                          CapabilityResult(CapabilityStatus.READY, "opus", REV),
+                                          **context)
+        entries = {
+            first_key: StrictLegCacheEntry(first_key, CapabilityResult(
+                CapabilityStatus.OK, "argos", REV, intermediate)),
+            second_key: StrictLegCacheEntry(second_key, CapabilityResult(
+                CapabilityStatus.OK, "opus", REV, arabic)),
+        }
+        lookup = Mock(side_effect=entries.get)
+        first = adapter(FRENCH, ENGLISH, ("Hello", "Thanks"))
+        second = adapter(ENGLISH, ARABIC, ("مرحبا", "شكرا"), engine="opus")
+        validated = []
+
+        def validate(leg, before, after):
+            validated.append((leg, before, after))
+            return True
+
+        reader = StrictLegCacheReader(lookup, **context)
+        result = translate_strict_document(FRENCH, CUES, (first, second),
+                                           validate_leg=lambda *x: True,
+                                           validate_document=validate,
+                                           cache_reader=reader)
+        self.assertEqual([c.args[0] for c in lookup.call_args_list], [first_key, second_key])
+        self.assertEqual(validated, [(LegRequest(FRENCH, ENGLISH), CUES, intermediate),
+                                     (LegRequest(ENGLISH, ARABIC), intermediate, arabic)])
+        self.assertEqual(result.cues, arabic)
+        self.assertEqual([r.engine_reference for r in result.route], ["argos:" + REV, "opus:" + REV])
+        first.translate_bounded_batch.assert_not_called()
+        second.translate_bounded_batch.assert_not_called()
+        lookup.reset_mock()
+        self.assertIs(translate_strict_document(ARABIC, arabic, (), validate_leg=validate,
+                                                 validate_document=validate,
+                                                 cache_reader=reader).cues, arabic)
+        lookup.assert_not_called()
+
+    def test_rejected_cache_entry_falls_back_to_qualified_engine(self):
+        from translation_capability import StrictLegCacheEntry, StrictLegCacheReader
+        original = tuple(replace(c, text="Hello") for c in CUES)
+        correct = tuple(replace(c, text="مرحبا") for c in original)
+        wrong_mapping = (replace(correct[0], start_ms=99), correct[1])
+        invalid_semantics = tuple(replace(c, text="invalid") for c in correct)
+        for output, revision, key_matches in ((wrong_mapping, REV, True),
+                                                (correct, "b"*64, True),
+                                                (correct, REV, False),
+                                                (invalid_semantics, REV, True)):
+            engine = adapter(ENGLISH, ARABIC, ("مرحبا", "مرحبا"), engine="opus")
+            reader = StrictLegCacheReader(
+                lambda key: StrictLegCacheEntry(key if key_matches else "0"*64,
+                                                CapabilityResult(CapabilityStatus.OK, "opus",
+                                                                 revision, output)),
+                "c"*64, "d"*64)
+            result = translate_strict_document(
+                ENGLISH, original, (engine,), validate_leg=lambda *args: True,
+                validate_document=lambda leg, before, after: after == correct,
+                cache_reader=reader)
+            self.assertEqual(result.cues, correct)
+            engine.translate_bounded_batch.assert_called_once_with(ENGLISH, ARABIC, original)
