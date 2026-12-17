@@ -460,3 +460,45 @@ class StrictLegCacheTests(TestCase):
             self.assertEqual(lookup.call_count, int(revision == current.revision))
             self.assertEqual(engine.translate_bounded_batch.call_count,
                              int(revision != current.revision))
+
+    def test_protected_formatting_stays_outside_both_translation_legs(self):
+        from strict_glossary import ArabicGlossarySnapshot
+        original = (Cue(7, 100, 900, "Jean: <i>Bonjour</i> {name}\n- Merci %s"),)
+        first = adapter(FRENCH, ENGLISH, ("Hello", "Thanks"))
+        second = adapter(ENGLISH, ARABIC, ("مرحبا", "شكرا"), engine="opus")
+        glossary = ArabicGlossarySnapshot({"hello": "أهلا"})
+        intermediate = []
+
+        def validate_document(leg, before, after):
+            if leg.target == ENGLISH:
+                intermediate.extend(after)
+            return True
+
+        result = translate_strict_document(
+            FRENCH, original, (first, second), validate_leg=lambda *args: True,
+            validate_document=validate_document, arabic_glossary=glossary)
+        self.assertEqual(tuple(c.text for c in first.translate_bounded_batch.call_args.args[2]),
+                         ("Bonjour", "Merci"))
+        self.assertEqual(tuple(c.text for c in second.translate_bounded_batch.call_args.args[2]),
+                         ("Hello", "Thanks"))
+        self.assertEqual(intermediate[0].text, "Jean: <i>Hello</i> {name}\n- Thanks %s")
+        self.assertEqual(result.cues, (replace(original[0],
+                         text="Jean: <i>أهلا</i> {name}\n- شكرا %s"),))
+        self.assertEqual(len(result.route), 2)
+
+    def test_corrupt_structure_cache_and_engine_are_rejected(self):
+        from translation_capability import StrictLegCacheReader, StrictLegCacheEntry
+        original = (Cue(9, 100, 500, "<i>Hello</i>\n- Thanks"),)
+        wrong = (replace(original[0], text="مرحبا\n- شكرا"),)
+        lookup = Mock(side_effect=lambda key: StrictLegCacheEntry(
+            key, CapabilityResult(CapabilityStatus.OK, "opus", REV, wrong)))
+        primary = adapter(ENGLISH, ARABIC, ("<b>مرحبا</b>", "شكرا"), engine="opus")
+        alternate = adapter(ENGLISH, ARABIC, ("أهلا", "شكرا"), revision="b"*64)
+        result = translate_strict_document(
+            ENGLISH, original, (primary, alternate), validate_leg=lambda *args: True,
+            validate_document=lambda *args: True,
+            cache_reader=StrictLegCacheReader(lookup, "c"*64, "d"*64))
+        self.assertEqual(result.cues, (replace(original[0], text="<i>أهلا</i>\n- شكرا"),))
+        self.assertEqual(result.route[-1].engine_reference, "argos:" + "b"*64)
+        primary.translate_bounded_batch.assert_called_once()
+        alternate.translate_bounded_batch.assert_called_once()
