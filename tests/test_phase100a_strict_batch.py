@@ -324,3 +324,70 @@ class StrictLegCacheTests(TestCase):
             self.assertEqual(tuple(c.text for c in result.cues), ("أهلا", "أهلا"))
             engine.translate_bounded_batch.assert_called_once()
             self.assertEqual(lookup.call_count, int(revision == glossary.revision))
+
+    def test_personal_glossary_only_applies_to_english_arabic_leg(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from personal_glossary import PersonalGlossary
+        from strict_glossary import ArabicGlossarySnapshot
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "personal.json"
+            path.write_text(json.dumps({"languages": {
+                "fr": {"Bonjour": "ترجمة فرنسية مباشرة"},
+                "en": {"Hello": "أهلا بك"}}}), encoding="utf-8")
+            personal = PersonalGlossary(path)
+            general = ArabicGlossarySnapshot({"hello": "مرحبا", "thanks": "شكرا"})
+            glossary = personal.snapshot_strict_arabic(general)
+            self.assertEqual(glossary.lookup("Hello"), personal.lookup("Hello", "en"))
+            self.assertEqual(glossary.lookup("HELLO"), "مرحبا")
+            self.assertIsNone(glossary.lookup("Bonjour"))
+            self.assertIsNone(glossary.lookup("Hello world"))
+            self.assertEqual(personal.lookup("Bonjour", "fr"), "ترجمة فرنسية مباشرة")
+            first = adapter(FRENCH, ENGLISH, ("Hello", "Thanks"))
+            second = adapter(ENGLISH, ARABIC, ("مرحبا", "شكرا جزيلا"), engine="opus")
+            result = translate_strict_document(
+                FRENCH, CUES, (first, second), validate_leg=lambda *args: True,
+                validate_document=lambda *args: True, arabic_glossary=glossary)
+            self.assertEqual(tuple(c.text for c in second.translate_bounded_batch.call_args.args[2]),
+                             ("Hello", "Thanks"))
+            self.assertEqual(tuple(c.text for c in result.cues), ("أهلا بك", "شكرا"))
+            self.assertEqual([(c.cue_id, c.start_ms, c.end_ms) for c in result.cues],
+                             [(c.cue_id, c.start_ms, c.end_ms) for c in CUES])
+            self.assertIs(translate_strict_document(
+                ARABIC, result.cues, (), validate_leg=lambda *args: True,
+                validate_document=lambda *args: True, arabic_glossary=glossary).cues, result.cues)
+
+    def test_personal_snapshot_revision_isolation_prevents_stale_cache_use(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from personal_glossary import PersonalGlossary
+        from strict_glossary import ArabicGlossarySnapshot
+        from translation_capability import StrictLegCacheReader
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "personal.json"
+            general = ArabicGlossarySnapshot({"hello": "مرحبا"})
+            path.write_text(json.dumps({"languages": {"en": {"Hello": "أهلا"}}}),
+                            encoding="utf-8")
+            before = PersonalGlossary(path).snapshot_strict_arabic(general)
+            path.write_text(json.dumps({"languages": {"en": {"Hello": "أهلا بك"}}}),
+                            encoding="utf-8")
+            after = PersonalGlossary(path).snapshot_strict_arabic(general)
+            self.assertNotEqual(before.revision, after.revision)
+            self.assertNotEqual(general.revision, after.revision)
+            self.assertEqual(before.lookup("Hello"), "أهلا")
+            self.assertEqual(after.lookup("Hello"), "أهلا بك")
+            original = tuple(replace(c, text="Hello") for c in CUES)
+            engine = adapter(ENGLISH, ARABIC, ("مرحبا", "مرحبا"), engine="opus")
+            lookup = Mock()
+            result = translate_strict_document(
+                ENGLISH, original, (engine,), validate_leg=lambda *args: True,
+                validate_document=lambda *args: True,
+                cache_reader=StrictLegCacheReader(lookup, "c"*64, before.revision),
+                arabic_glossary=after)
+            lookup.assert_not_called()
+            engine.translate_bounded_batch.assert_called_once()
+            self.assertEqual(tuple(c.text for c in result.cues), ("أهلا بك", "أهلا بك"))
