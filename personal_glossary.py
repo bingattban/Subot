@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from strict_glossary import ArabicGlossarySnapshot
 
 class PersonalGlossary:
     def __init__(self, path):
@@ -30,3 +31,16 @@ class PersonalGlossary:
         return ' '.join(text.split())
     def lookup(self, text, lang):
         return self.entries.get((lang, self.normalize(text)))
+
+    def snapshot_strict_arabic(self, general):
+        """Build a job-local snapshot without changing legacy dictionary data.
+
+        The existing file has Arabic-target entries for multiple languages.
+        Only the English source is eligible in the strict Arabic-output leg.
+        Other source entries remain available to the unchanged legacy callers.
+        """
+        if type(general) is not ArabicGlossarySnapshot:
+            raise ValueError("Invalid general glossary snapshot")
+        english = {text: target for (lang, text), target in self.entries.items()
+                   if lang == "en"}
+        return general.with_personal_english(english)
