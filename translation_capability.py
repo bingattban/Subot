@@ -14,6 +14,7 @@ import json
 
 from language_policy import LanguageEvidence, STRICT_POLICY
 from media_contracts import RouteLeg, _language
+from strict_glossary import ArabicGlossarySnapshot
 
 ENGLISH = LanguageEvidence("en", "en", "en")
 ARABIC = LanguageEvidence("ar", "ar", "ar")
@@ -318,7 +319,8 @@ def _batches(cues):
 
 
 def _execute_strict(source, cues, capabilities, *, validate_leg,
-                    cancelled, validate_document=None, cache_reader=None):
+                    cancelled, validate_document=None, cache_reader=None,
+                    arabic_glossary=None):
     try:
         plan = strict_caption_legs(source)
     except ValueError:
@@ -365,7 +367,8 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
             # leg, never reuse a prefix produced by a different engine.
             if cache_reader is not None:
                 cached = _read_validated_leg(cache_reader, leg, current, ready,
-                                             validate_leg, validate_document, check)
+                                             validate_leg, validate_document, check,
+                                             arabic_glossary)
                 if cached is not None:
                     route.append(RouteLeg(leg.source, leg.target,
                                           ready.engine + ":" + ready.revision))
@@ -387,16 +390,19 @@ def _execute_strict(source, cues, capabilities, *, validate_leg,
                         or _cue_mapping(result.cues) != _cue_mapping(batch)):
                     break
                 try:
+                    output_cues = _apply_arabic_glossary(leg, batch, result.cues,
+                                                         arabic_glossary)
                     output_bytes += sum(len(c.text.encode("utf-8", errors="strict"))
-                                        for c in result.cues)
+                                        for c in output_cues)
                     accepted = (output_bytes <= MAX_DOCUMENT_BYTES
-                                and validate_leg(leg, batch, result.cues) is True)
+                                and valid_batch(output_cues)
+                                and validate_leg(leg, batch, output_cues) is True)
                 except Exception:
                     accepted = False
                 check()
                 if not accepted:
                     break
-                output.extend(result.cues)
+                output.extend(output_cues)
             else:
                 assembled = tuple(output)
                 if (_document_valid(assembled)
@@ -432,7 +438,7 @@ def translate_strict_batch(source, cues, capabilities, *, validate_leg,
 
 def translate_strict_document(source, cues, capabilities, *, validate_leg,
                               validate_document, cancelled=lambda: False,
-                              cache_reader=None):
+                              cache_reader=None, arabic_glossary=None):
     """Translate a complete, independently validated immutable cue sequence.
 
     Each semantic leg has one actual engine/revision for all batches.
@@ -440,15 +446,23 @@ def translate_strict_document(source, cues, capabilities, *, validate_leg,
     output, file persistence, model approval or delivery is performed.
     An optional trusted, job-scoped reader may offer exact-leg cache entries;
     each hit is independently validated. No cache writes are performed.
+    An optional immutable snapshot applies existing exact-phrase Arabic rules
+    only to the English-to-Arabic leg; cached output must agree with it.
     Original Arabic is returned unchanged; its independent input validation
     remains the caller's responsibility. Cancellation is cooperative.
     """
     if (not _document_valid(cues) or not callable(validate_document)
-            or (cache_reader is not None and type(cache_reader) is not StrictLegCacheReader)):
+            or (cache_reader is not None and type(cache_reader) is not StrictLegCacheReader)
+            or (arabic_glossary is not None and type(arabic_glossary) is not ArabicGlossarySnapshot)):
         raise StrictTranslationError("translation_invalid_input")
+    # Do not reuse entries from a different glossary revision. The current
+    # read-only adapter has no composite memory revision or durable writes.
+    if (cache_reader is not None and arabic_glossary is not None
+            and cache_reader.glossary_revision != arabic_glossary.revision):
+        cache_reader = None
     return _execute_strict(source, cues, capabilities, validate_leg=validate_leg,
                            validate_document=validate_document, cancelled=cancelled,
-                           cache_reader=cache_reader)
+                           cache_reader=cache_reader, arabic_glossary=arabic_glossary)
 
 
 def strict_leg_cache_key(leg, cues, ready, *, namespace_revision, glossary_revision):
@@ -495,7 +509,7 @@ class StrictLegCacheReader:
 
 
 def _read_validated_leg(reader, leg, current, ready, validate_leg,
-                        validate_document, check):
+                        validate_document, check, arabic_glossary=None):
     """A miss, corrupt entry or failed validation falls back to live inference.
 
     Lookup is supplied by a trusted caller and must already obey the job's
@@ -524,7 +538,9 @@ def _read_validated_leg(reader, leg, current, ready, validate_leg,
         check()
         output = result.cues[offset:offset + len(batch)]
         try:
-            accepted = valid_batch(output) and validate_leg(leg, batch, output) is True
+            accepted = (valid_batch(output)
+                        and _apply_arabic_glossary(leg, batch, output, arabic_glossary) == output
+                        and validate_leg(leg, batch, output) is True)
         except Exception:
             accepted = False
         check()
@@ -537,3 +553,13 @@ def _read_validated_leg(reader, leg, current, ready, validate_leg,
         accepted = False
     check()
     return result.cues if accepted else None
+
+def _apply_arabic_glossary(leg, source_cues, output_cues, glossary):
+    if glossary is None or leg.source.group != "en" or leg.target != ARABIC:
+        return output_cues
+    amended = []
+    for source, output in zip(source_cues, output_cues):
+        text = glossary.lookup(source.text)
+        amended.append(output if text is None else Cue(
+            output.cue_id, output.start_ms, output.end_ms, text))
+    return tuple(amended)
